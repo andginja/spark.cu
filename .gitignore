@@ -1,0 +1,11 @@
+build/
+*.o
+*.so
+*.bin
+*.safetensors
+*.json.bak
+__pycache__/
+*.pyc
+.DS_Store
+results/
+*.log

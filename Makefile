@@ -1,0 +1,92 @@
+# spark.cu Makefile — Bare-Metal C++17 + CUDA 13 (sm_121a, Grace ARMv9 aarch64)
+
+CXX      ?= g++
+NVCC     ?= $(shell command -v nvcc 2>/dev/null || echo /usr/local/cuda/bin/nvcc)
+ARCH     ?= sm_121a
+
+BUILD_DIR := build
+SRC_DIR   := src
+TEST_DIR  := tests
+
+CXXFLAGS  := -std=c++17 -O3 -Wall -Wextra -pthread -I$(SRC_DIR)
+LDFLAGS   := -pthread
+
+# CUDA build modes:
+#   Default (EXACT=0): IEEE-accurate Blackwell sm_121a (-O3, hardware fmaf, NO --use_fast_math
+#                      so tanhf in clamped_relu2 stays exact on GB10!)
+#   EXACT=1:           strict non-FMA verification mode (--fmad=false)
+EXACT ?= 0
+
+NVCC_COMMON := -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -I$(SRC_DIR) -Xcompiler -Wall,-Wextra,-pthread
+NVCC_FAST   := $(NVCC_COMMON)
+NVCC_EXACT  := $(NVCC_COMMON) -DCHONK_EXACT_MATH=1 --fmad=false
+
+ifeq ($(EXACT),1)
+    NVCCFLAGS := $(NVCC_EXACT)
+else
+    NVCCFLAGS := $(NVCC_FAST)
+endif
+
+CORE_SRCS   := $(SRC_DIR)/safetensors.cpp
+HOST_SRCS   := $(SRC_DIR)/tekken.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/scheduler.cpp
+CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetensors.hpp \
+               $(SRC_DIR)/think_guard.hpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/vision.hpp \
+               $(SRC_DIR)/image_decode.hpp $(SRC_DIR)/suffix_automaton.hpp
+KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
+               $(SRC_DIR)/kernels_gdp.cuh $(SRC_DIR)/kernels_dsa.cuh $(SRC_DIR)/kernels_misc.cuh \
+               $(SRC_DIR)/kernels_sm121_prefill.cuh $(SRC_DIR)/prefill_fp8.cuh \
+               $(SRC_DIR)/kernels_mxfp4_w25.cuh $(SRC_DIR)/kernels_moe_adaptive.cuh \
+               $(SRC_DIR)/kernels_q3nl_linear.cuh
+
+.PHONY: all host cuda bench engine spark-cu test_host test_spec_tree test_suffix_automaton clean
+
+all: engine
+
+host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_suffix_automaton
+
+cuda: bench engine
+
+bench: $(BUILD_DIR)/bench_mxfp4_fp8 $(BUILD_DIR)/bench_mxfp4_fp8_exact
+
+engine: $(BUILD_DIR)/spark-cu
+spark-cu: $(BUILD_DIR)/spark-cu
+test_spec_tree: $(BUILD_DIR)/test_spec_tree
+test_suffix_automaton: $(BUILD_DIR)/test_suffix_automaton
+
+$(BUILD_DIR):
+	@mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/test_loader: $(TEST_DIR)/test_loader.cpp $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_loader.cpp $(CORE_SRCS) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_tekken: $(TEST_DIR)/test_tekken.cpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_tekken.cpp $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/test_http_server: $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
+
+test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server
+	./$(BUILD_DIR)/test_loader
+	./$(BUILD_DIR)/test_tekken
+	./$(BUILD_DIR)/test_http_server
+
+$(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/bench_mxfp4_fp8_exact: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCC_EXACT) $< -o $@
+
+$(BUILD_DIR)/spark-cu: $(SRC_DIR)/main.cpp $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(CORE_SRCS) $(HOST_SRCS) $(SRC_DIR)/model.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/http_server.hpp $(CORE_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(SRC_DIR)/main.cpp $(CORE_SRCS) $(HOST_SRCS) -lcublas -lcublasLt -o $@
+
+$(BUILD_DIR)/bench_prefill_v2: $(TEST_DIR)/bench_prefill_v2.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -lcublas -lcublasLt -o $@
+
+$(BUILD_DIR)/test_spec_tree: $(TEST_DIR)/test_spec_tree.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_suffix_automaton: $(TEST_DIR)/test_suffix_automaton.cpp $(SRC_DIR)/suffix_automaton.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+
+clean:
+	rm -rf $(BUILD_DIR)
