@@ -47,7 +47,7 @@ struct BatchStepOutput {
     int32_t token_id = -1;                 // primary sampled token
     int32_t mtp_proposed = 0;              // optional speculative draft count
     int32_t mtp_accepted = 0;              // optional accepted draft count
-    int32_t extra_tokens[8] = {};          // optional additional accepted MTP/PL tokens (in order after token_id)
+    int32_t extra_tokens[16] = {};         // optional additional accepted MTP/PL/DFlash2 tokens (in order after token_id)
     int32_t num_extra_tokens = 0;
 };
 

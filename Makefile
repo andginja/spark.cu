@@ -17,7 +17,8 @@ LDFLAGS   := -pthread
 #   EXACT=1:           strict non-FMA verification mode (--fmad=false)
 EXACT ?= 0
 
-NVCC_COMMON := -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -I$(SRC_DIR) -Xcompiler -Wall,-Wextra,-pthread
+ARCH_NUM    := $(patsubst sm_%,%,$(ARCH))
+NVCC_COMMON := -gencode arch=compute_$(ARCH_NUM),code=$(ARCH) -O3 -std=c++17 -I$(SRC_DIR) -Xcompiler -Wall,-Wextra,-pthread
 NVCC_FAST   := $(NVCC_COMMON)
 NVCC_EXACT  := $(NVCC_COMMON) -DCHONK_EXACT_MATH=1 --fmad=false
 
@@ -34,9 +35,9 @@ CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetens
                $(SRC_DIR)/image_decode.hpp $(SRC_DIR)/suffix_automaton.hpp
 KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
                $(SRC_DIR)/kernels_gdp.cuh $(SRC_DIR)/kernels_dsa.cuh $(SRC_DIR)/kernels_misc.cuh \
-               $(SRC_DIR)/kernels_sm121_prefill.cuh $(SRC_DIR)/prefill_fp8.cuh \
+               $(SRC_DIR)/kernels_sm121_prefill.cuh $(SRC_DIR)/prefill_fp8.cuh $(SRC_DIR)/prefill_nvfp4.cuh \
                $(SRC_DIR)/kernels_mxfp4_w25.cuh $(SRC_DIR)/kernels_moe_adaptive.cuh \
-               $(SRC_DIR)/kernels_q3nl_linear.cuh
+               $(SRC_DIR)/kernels_q3nl_linear.cuh $(SRC_DIR)/kernels_dflash2.cuh
 
 .PHONY: all host cuda bench engine spark-cu test_host test_spec_tree test_suffix_automaton clean
 

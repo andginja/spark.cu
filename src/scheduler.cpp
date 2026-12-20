@@ -533,33 +533,102 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 continue;
             }
 
-            if (out_ptr->mtp_proposed > 0 || out_ptr->mtp_accepted > 0) {
-                std::lock_guard<std::mutex> lk(slot.state->mu);
-                slot.state->stats.mtp_proposed += out_ptr->mtp_proposed;
-                slot.state->stats.mtp_accepted += out_ptr->mtp_accepted;
-            }
-
             // Advance kv_pos for the `last_token` that step_batch just consumed into KV cache
             slot.desc.kv_pos += 1;
 
+            int32_t batch_toks[17];
+            int n_batch = 0;
+            const char* finish_reason = nullptr;
+            bool finish_cancelled = false;
+
+            auto accept_round_token = [&](int32_t tok) -> bool {
+                if (!slot.state->client_alive.load(std::memory_order_acquire)) {
+                    finish_reason = "stop";
+                    finish_cancelled = true;
+                    return false;
+                }
+                if (tok == eos_id) {
+                    finish_reason = "stop";
+                    finish_cancelled = false;
+                    return false;
+                }
+
+                slot.desc.generated_tokens += 1;
+                slot.desc.last_token = tok;
+                total_completion_tokens_.fetch_add(1, std::memory_order_relaxed);
+
+                if (slot.state->req.on_token) {
+                    bool keep = slot.state->req.on_token(tok);
+                    if (!keep) {
+                        slot.state->client_alive.store(false, std::memory_order_release);
+                        finish_reason = "stop";
+                        finish_cancelled = true;
+                        return false;
+                    }
+                } else {
+                    batch_toks[n_batch++] = tok;
+                }
+
+                if (slot.use_think_guard) {
+                    ThinkGuardAction act = slot.think_guard.on_token(tok);
+                    slot.desc.think_end_logit_bias = act.think_end_logit_bias;
+                    slot.desc.force_close_think = act.force_close_think;
+                    if (act.force_stop) {
+                        finish_reason = "stop";
+                        finish_cancelled = false;
+                        return false;
+                    }
+                } else {
+                    slot.desc.think_end_logit_bias = 0.0f;
+                    slot.desc.force_close_think = false;
+                }
+
+                if (slot.desc.generated_tokens >= slot.desc.sampling.max_tokens) {
+                    finish_reason = "length";
+                    finish_cancelled = false;
+                    return false;
+                }
+                return true;
+            };
+
             // Guarantee [/THINK] emission if Think-Guard demanded hard close on previous token
-            int32_t primary_tok = slot.desc.force_close_think ? think_end_id : out_ptr->token_id;
             const bool forced_close = slot.desc.force_close_think;
+            int32_t primary_tok = forced_close ? think_end_id : out_ptr->token_id;
 
-            if (!process_emitted_token(slot, primary_tok)) {
-                continue;
-            }
-
-            // If backend emitted additional accepted MTP/PL tokens (and we didn't override primary_tok)
-            if (!forced_close && out_ptr->num_extra_tokens > 0) {
-                const int32_t n_extra = std::min<int32_t>(8, out_ptr->num_extra_tokens);
+            if (accept_round_token(primary_tok) && !forced_close && out_ptr->num_extra_tokens > 0) {
+                const int32_t n_extra = std::min<int32_t>(16, out_ptr->num_extra_tokens);
                 for (int32_t e = 0; e < n_extra; ++e) {
                     slot.desc.kv_pos += 1;
                     int32_t etok = slot.desc.force_close_think ? think_end_id : out_ptr->extra_tokens[e];
-                    if (!process_emitted_token(slot, etok)) {
+                    if (!accept_round_token(etok)) {
                         break;
                     }
                 }
+            }
+
+            // Coalesce all n_emit tokens + MTP telemetry into ONE mutex lock and ONE cv.notify_one()!
+            const bool has_mtp_stats = (out_ptr->mtp_proposed > 0 || out_ptr->mtp_accepted > 0);
+            if (n_batch > 0 || has_mtp_stats) {
+                {
+                    std::lock_guard<std::mutex> lk(slot.state->mu);
+                    if (has_mtp_stats) {
+                        slot.state->stats.mtp_proposed += out_ptr->mtp_proposed;
+                        slot.state->stats.mtp_accepted += out_ptr->mtp_accepted;
+                    }
+                    if (n_batch > 0) {
+                        for (int k = 0; k < n_batch; ++k) {
+                            slot.state->pending_tokens.push_back(batch_toks[k]);
+                        }
+                        slot.state->stats.completion_tokens = slot.desc.generated_tokens;
+                    }
+                }
+                if (n_batch > 0 && finish_reason == nullptr) {
+                    slot.state->cv.notify_one();
+                }
+            }
+
+            if (finish_reason != nullptr) {
+                finish_slot(slot, finish_reason, finish_cancelled);
             }
         }
 

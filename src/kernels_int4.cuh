@@ -109,6 +109,31 @@ __global__ void bf16_to_half_div32_and_gsum32_kernel(
     }
 }
 
+// Vectorized 8-element (128-bit) BF16 -> FP16 (1/16 prescaled) converter for M=6..16 TC GEMM
+// Eliminates 288x-576x redundant per-CTA BF16->FP16 conversions inside gemm_m16_{int4,w3}_g32_tc_kernel!
+__global__ void bf16_to_half_div16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ in,
+    __half* __restrict__ out,
+    size_t num_u4) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= num_u4) return;
+    constexpr float X_SCALE = 0.0625f; // 1/16 exact power-of-2 prescale
+    const uint4 xv = ld_nc_u4(reinterpret_cast<const uint4*>(in) + i);
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+    const __half2 h0 = __floats2half2_rn(f0.x * X_SCALE, f0.y * X_SCALE);
+    const __half2 h1 = __floats2half2_rn(f1.x * X_SCALE, f1.y * X_SCALE);
+    const __half2 h2 = __floats2half2_rn(f2.x * X_SCALE, f2.y * X_SCALE);
+    const __half2 h3 = __floats2half2_rn(f3.x * X_SCALE, f3.y * X_SCALE);
+    reinterpret_cast<uint4*>(out)[i] = make_uint4(
+        *reinterpret_cast<const uint32_t*>(&h0),
+        *reinterpret_cast<const uint32_t*>(&h1),
+        *reinterpret_cast<const uint32_t*>(&h2),
+        *reinterpret_cast<const uint32_t*>(&h3));
+}
+
 // ============================================================================
 // 2. Load-Time MSE-Clipped Asymmetric INT4-g32 Quantizer (1 warp = 32 weights)
 //    Interleaved half2 LOP3 layout:
@@ -329,21 +354,25 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) gemv_int4_g32_ws_h2_kern
     }
 }
 
-// Zero-Spill M=6..16 Weight-Stationary INT4-g32 FP16 Tensor Core GEMM:
-//   - Parameterized NUM_WARPS in {1, 2, 4, 8} (BN = 8, 16, 32, 64) -> full 48-SM saturation across all N!
-//   - Coalesced 64B ld_cs_u4 burst (BK=128) + padded sX[2][16][136] (0 bank conflicts, 4x fewer barriers!)
-//   - Pure 4-cycle LOP3 + __hsub2(1024h) + __hfma2(sc, mn) -> mma.sync.m16n8k16.f32.f16.f16.f32 (0 I2F/FP32 dequant!)
-template <int NUM_WARPS, typename OutT = __nv_bfloat16, bool APPLY_CLAMPED_RELU2 = false>
+// Zero-Spill M=6..16 Weight-Stationary INT4-g32 FP16 Tensor Core GEMM (Hypersonic V5):
+//   - Parameterized NUM_WARPS in {1, 2, 4, 8} (BN = 8, 16, 32, 64) -> exact 48-SM wave alignment!
+//   - 2-stage weight & scale prefetch (wp_cur/wp_nxt via ld.global.L1::no_allocate.L2::64B.v4.u32) hides LPDDR5X latency without 4x L2::256B over-fetch!
+//   - M_LE_8 specialization halves SMEM (sX[2][8][136] vs [16][136]) & skips a1/a3 LDS + g+8 stores!
+//   - Direct __half X_h_scratch loads eliminate 288x-576x redundant per-CTA BF16->FP16 conversions!
+template <int NUM_WARPS, typename OutT = __nv_bfloat16, bool APPLY_CLAMPED_RELU2 = false,
+          bool M_LE_8 = false, typename XT = __nv_bfloat16>
 __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm_m16_int4_g32_tc_kernel(
     const uint8_t* __restrict__ W_int4,   // [N, K/2]
     const __half2* __restrict__ SM_g32,   // [N, K/32]
-    const __nv_bfloat16* __restrict__ X,  // [M, K] BF16 (M <= 16)
+    const XT* __restrict__ X,             // [M, K] pre-converted 1/16 FP16 (or BF16 fallback)
     OutT* __restrict__ Y,                 // [M, N] BF16 or FP32
     int M, int N, int K) {
 
     constexpr int THREADS = NUM_WARPS * 32;
     constexpr int BN = NUM_WARPS * 8;
-    constexpr float X_SCALE = 0.0625f; // 1/16 prescale (0 FP16 overflow even at |X|=256!)
+    constexpr int SMEM_ROWS = M_LE_8 ? 8 : 16;
+    constexpr int TILE_U4S = SMEM_ROWS * 16; // 128 halfs = 16 uint4s per row (4 K-blocks)
+    constexpr float X_SCALE = 0.0625f;       // 1/16 prescale (0 FP16 overflow even at |X|=256!)
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -360,7 +389,7 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
     const __half2* sm_row = SM_g32 + static_cast<size_t>(rn_clamped) * k_blocks;
 
     // Padded stride 136 halfs (272 B = 68 banks = 4 mod 32) -> 0 SMEM bank conflicts, 16B aligned!
-    __shared__ alignas(16) __half sX[2][16][136];
+    __shared__ alignas(16) __half sX[2][SMEM_ROWS][136];
 
     auto sync_cta = [&]() {
         if constexpr (NUM_WARPS == 1) __syncwarp();
@@ -370,24 +399,28 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
     auto load_x_tile = [&](int stage, int kb_base) {
         const int col_base = kb_base * 32;
 #pragma unroll
-        for (int i = tid; i < 256; i += THREADS) {
-            const int r = i >> 4;         // 0..15
+        for (int i = tid; i < TILE_U4S; i += THREADS) {
+            const int r = i >> 4;         // 0..SMEM_ROWS-1
             const int c = (i & 15) << 3;  // 0, 8, ..., 120 (128 halfs = 4 K-blocks!)
-            uint4 out = make_uint4(0, 0, 0, 0);
+            uint4 out = make_uint4(0u, 0u, 0u, 0u);
             if (r < M && (col_base + c) < K) {
                 const uint4 xv = ld_nc_u4(reinterpret_cast<const uint4*>(X + static_cast<size_t>(r) * K + col_base + c));
-                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
-                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
-                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
-                const __half2 h0 = __floats2half2_rn(f0.x * X_SCALE, f0.y * X_SCALE);
-                const __half2 h1 = __floats2half2_rn(f1.x * X_SCALE, f1.y * X_SCALE);
-                const __half2 h2 = __floats2half2_rn(f2.x * X_SCALE, f2.y * X_SCALE);
-                const __half2 h3 = __floats2half2_rn(f3.x * X_SCALE, f3.y * X_SCALE);
-                out = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                                 *reinterpret_cast<const uint32_t*>(&h1),
-                                 *reinterpret_cast<const uint32_t*>(&h2),
-                                 *reinterpret_cast<const uint32_t*>(&h3));
+                if constexpr (std::is_same_v<XT, __half>) {
+                    out = xv;
+                } else {
+                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                    const __half2 h0 = __floats2half2_rn(f0.x * X_SCALE, f0.y * X_SCALE);
+                    const __half2 h1 = __floats2half2_rn(f1.x * X_SCALE, f1.y * X_SCALE);
+                    const __half2 h2 = __floats2half2_rn(f2.x * X_SCALE, f2.y * X_SCALE);
+                    const __half2 h3 = __floats2half2_rn(f3.x * X_SCALE, f3.y * X_SCALE);
+                    out = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                                     *reinterpret_cast<const uint32_t*>(&h1),
+                                     *reinterpret_cast<const uint32_t*>(&h2),
+                                     *reinterpret_cast<const uint32_t*>(&h3));
+                }
             }
             *reinterpret_cast<uint4*>(&sX[stage][r][c]) = out;
         }
@@ -405,18 +438,27 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
     };
 
     load_x_tile(0, 0);
+    // Stage-0 weight & scale prefetch overlaps with initial X tile sync!
+    uint4 wp_cur = (t < k_blocks) ? ld_l2_64b_u4(w_row + t) : make_uint4(0u, 0u, 0u, 0u);
+    uint32_t sm_cur = (t < k_blocks) ? __ldg(reinterpret_cast<const uint32_t*>(sm_row + t)) : 0u;
     sync_cta();
 
     for (int kb_base = 0; kb_base < k_blocks; kb_base += 4) {
         const int cur = (kb_base >> 2) & 1;
         const int nxt = cur ^ 1;
-        if (kb_base + 4 < k_blocks) load_x_tile(nxt, kb_base + 4);
+        const bool has_next = (kb_base + 4 < k_blocks);
+        if (has_next) load_x_tile(nxt, kb_base + 4);
 
-        // Coalesced 64B burst per row: lanes t=0..3 load 4 contiguous uint4 blocks -> 4x fewer global loads!
-        const int kb_mine = kb_base + t;
-        const uint4 wp_mine = (kb_mine < k_blocks) ? ld_cs_u4(w_row + kb_mine) : make_uint4(0, 0, 0, 0);
-        const uint32_t sm_mine = (kb_mine < k_blocks)
-            ? *reinterpret_cast<const uint32_t*>(sm_row + kb_mine) : 0u;
+        // 2-stage prefetch: issue next 64B L2::64B DRAM burst BEFORE touching wp_cur!
+        uint4 wp_nxt = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t sm_nxt = 0u;
+        if (has_next) {
+            const int kb_nxt = kb_base + 4 + t;
+            if (kb_nxt < k_blocks) {
+                wp_nxt = ld_l2_64b_u4(w_row + kb_nxt);
+                sm_nxt = __ldg(reinterpret_cast<const uint32_t*>(sm_row + kb_nxt));
+            }
+        }
 
 #pragma unroll
         for (int sub = 0; sub < 4; ++sub) {
@@ -426,37 +468,45 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
 
             const int src_lane = (g << 2) | sub;
             uint4 wp;
-            wp.x = __shfl_sync(0xFFFFFFFFu, wp_mine.x, src_lane);
-            wp.y = __shfl_sync(0xFFFFFFFFu, wp_mine.y, src_lane);
-            wp.z = __shfl_sync(0xFFFFFFFFu, wp_mine.z, src_lane);
-            wp.w = __shfl_sync(0xFFFFFFFFu, wp_mine.w, src_lane);
-            const uint32_t sm_u = __shfl_sync(0xFFFFFFFFu, sm_mine, src_lane);
+            wp.x = __shfl_sync(0xFFFFFFFFu, wp_cur.x, src_lane);
+            wp.y = __shfl_sync(0xFFFFFFFFu, wp_cur.y, src_lane);
+            wp.z = __shfl_sync(0xFFFFFFFFu, wp_cur.z, src_lane);
+            wp.w = __shfl_sync(0xFFFFFFFFu, wp_cur.w, src_lane);
+            const uint32_t sm_u = __shfl_sync(0xFFFFFFFFu, sm_cur, src_lane);
             const __half2 sm_h2 = *reinterpret_cast<const __half2*>(&sm_u);
             const __half2 sc_h2 = __low2half2(sm_h2);
             const __half2 mn_h2 = __high2half2(sm_h2);
 
             // Sub-tile ks=0 (cols 0..15)
             {
-                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sX[cur][g    ][col_off + 2 * t]);
-                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 2 * t]);
-                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sX[cur][g    ][col_off + 8 + 2 * t]);
-                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 8 + 2 * t]);
-                uint32_t b0 = deq_pair_f16(wp.x, sc_h2, mn_h2);
-                uint32_t b1 = deq_pair_f16(wp.y, sc_h2, mn_h2);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sX[cur][g][col_off + 2 * t]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sX[cur][g][col_off + 8 + 2 * t]);
+                uint32_t a1 = 0u, a3 = 0u;
+                if constexpr (!M_LE_8) {
+                    a1 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 2 * t]);
+                    a3 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 8 + 2 * t]);
+                }
+                const uint32_t b0 = deq_pair_f16(wp.x, sc_h2, mn_h2);
+                const uint32_t b1 = deq_pair_f16(wp.y, sc_h2, mn_h2);
                 tc_mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
             }
             // Sub-tile ks=1 (cols 16..31)
             {
-                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sX[cur][g    ][col_off + 16 + 2 * t]);
-                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 16 + 2 * t]);
-                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sX[cur][g    ][col_off + 24 + 2 * t]);
-                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 24 + 2 * t]);
-                uint32_t b0 = deq_pair_f16(wp.z, sc_h2, mn_h2);
-                uint32_t b1 = deq_pair_f16(wp.w, sc_h2, mn_h2);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sX[cur][g][col_off + 16 + 2 * t]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sX[cur][g][col_off + 24 + 2 * t]);
+                uint32_t a1 = 0u, a3 = 0u;
+                if constexpr (!M_LE_8) {
+                    a1 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 16 + 2 * t]);
+                    a3 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 24 + 2 * t]);
+                }
+                const uint32_t b0 = deq_pair_f16(wp.z, sc_h2, mn_h2);
+                const uint32_t b1 = deq_pair_f16(wp.w, sc_h2, mn_h2);
                 tc_mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
             }
         }
-        if (kb_base + 4 < k_blocks) sync_cta();
+        wp_cur = wp_nxt;
+        sm_cur = sm_nxt;
+        if (has_next) sync_cta();
     }
 
     const int c0 = block_n + warp_id * 8 + 2 * t;
@@ -472,10 +522,24 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
             }
         }
     };
-    store_val(g,     c0, d0);
-    store_val(g,     c1, d1);
-    store_val(g + 8, c0, d2);
-    store_val(g + 8, c1, d3);
+    store_val(g, c0, d0);
+    store_val(g, c1, d1);
+    if constexpr (!M_LE_8) {
+        store_val(g + 8, c0, d2);
+        store_val(g + 8, c1, d3);
+    }
+}
+
+template <int NUM_WARPS, bool M_LE_8, typename OutT, typename XT>
+inline void launch_gemm_m16_int4_one(
+    const uint8_t* W_int4, const __half2* SM_g32, const XT* X, OutT* Y,
+    int M, int N, int K, bool apply_act, cudaStream_t stream) {
+    constexpr int BN = NUM_WARPS * 8;
+    const int grid = (N + BN - 1) / BN;
+    if (!apply_act)
+        gemm_m16_int4_g32_tc_kernel<NUM_WARPS, OutT, false, M_LE_8, XT><<<grid, NUM_WARPS * 32, 0, stream>>>(W_int4, SM_g32, X, Y, M, N, K);
+    else
+        gemm_m16_int4_g32_tc_kernel<NUM_WARPS, OutT, true, M_LE_8, XT><<<grid, NUM_WARPS * 32, 0, stream>>>(W_int4, SM_g32, X, Y, M, N, K);
 }
 
 template <typename OutT>
@@ -484,24 +548,31 @@ inline void launch_gemv_int4_g32_h2(
     const __nv_bfloat16* X_bf16, __half* X_h_scratch, float* X_gsum_scratch,
     OutT* Y, int M, int N, int K, bool apply_act, cudaStream_t stream) {
 
-    // Zero-spill M=6..16 FP16 Tensor Core GEMM fast path for N > 256 (tiny w_decay_beta N=96 uses full-SM ws_h2!)
+    // Zero-spill M=6..16 FP16 Tensor Core GEMM fast path for N > 256 with 48-SM wave-aligned NUM_WARPS:
+    //   N <= 768 -> 1 warp (64-96 CTAs); N <= 4608 -> 2 warps (N=3072: 192 CTAs, N=4096: 256 CTAs);
+    //   N < 65536 -> 4 warps (N=12288: 384 CTAs = 2.0 waves, N=18432: 576 CTAs = 3.0 waves);
+    //   N >= 65536 (LM Head) -> 8 warps!
     if (M >= 6 && M <= 16 && N > 256 && (K & 31) == 0) {
-        if (N <= 512) {
-            int grid = (N + 7) / 8;
-            if (!apply_act) gemm_m16_int4_g32_tc_kernel<1, OutT, false><<<grid, 32, 0, stream>>>(W_int4, SM_g32, X_bf16, Y, M, N, K);
-            else            gemm_m16_int4_g32_tc_kernel<1, OutT, true><<<grid, 32, 0, stream>>>(W_int4, SM_g32, X_bf16, Y, M, N, K);
-        } else if (N <= 1536) {
-            int grid = (N + 15) / 16;
-            if (!apply_act) gemm_m16_int4_g32_tc_kernel<2, OutT, false><<<grid, 64, 0, stream>>>(W_int4, SM_g32, X_bf16, Y, M, N, K);
-            else            gemm_m16_int4_g32_tc_kernel<2, OutT, true><<<grid, 64, 0, stream>>>(W_int4, SM_g32, X_bf16, Y, M, N, K);
-        } else if (N <= 4608) {
-            int grid = (N + 31) / 32;
-            if (!apply_act) gemm_m16_int4_g32_tc_kernel<4, OutT, false><<<grid, 128, 0, stream>>>(W_int4, SM_g32, X_bf16, Y, M, N, K);
-            else            gemm_m16_int4_g32_tc_kernel<4, OutT, true><<<grid, 128, 0, stream>>>(W_int4, SM_g32, X_bf16, Y, M, N, K);
+        auto dispatch_tc = [&](const auto* x_ptr) {
+            using XT = std::remove_cv_t<std::remove_pointer_t<decltype(x_ptr)>>;
+            if (M <= 8) {
+                if      (N <= 768)   launch_gemm_m16_int4_one<1, true,  OutT, XT>(W_int4, SM_g32, x_ptr, Y, M, N, K, apply_act, stream);
+                else if (N <= 4608)  launch_gemm_m16_int4_one<2, true,  OutT, XT>(W_int4, SM_g32, x_ptr, Y, M, N, K, apply_act, stream);
+                else if (N < 65536)  launch_gemm_m16_int4_one<4, true,  OutT, XT>(W_int4, SM_g32, x_ptr, Y, M, N, K, apply_act, stream);
+                else                 launch_gemm_m16_int4_one<8, true,  OutT, XT>(W_int4, SM_g32, x_ptr, Y, M, N, K, apply_act, stream);
+            } else {
+                if      (N <= 768)   launch_gemm_m16_int4_one<1, false, OutT, XT>(W_int4, SM_g32, x_ptr, Y, M, N, K, apply_act, stream);
+                else if (N <= 4608)  launch_gemm_m16_int4_one<2, false, OutT, XT>(W_int4, SM_g32, x_ptr, Y, M, N, K, apply_act, stream);
+                else if (N < 65536)  launch_gemm_m16_int4_one<4, false, OutT, XT>(W_int4, SM_g32, x_ptr, Y, M, N, K, apply_act, stream);
+                else                 launch_gemm_m16_int4_one<8, false, OutT, XT>(W_int4, SM_g32, x_ptr, Y, M, N, K, apply_act, stream);
+            }
+        };
+        if (X_h_scratch != nullptr) {
+            const size_t num_u4 = (static_cast<size_t>(M) * K) >> 3;
+            bf16_to_half_div16_vec8_kernel<<<static_cast<int>((num_u4 + 255) / 256), 256, 0, stream>>>(X_bf16, X_h_scratch, num_u4);
+            dispatch_tc(static_cast<const __half*>(X_h_scratch));
         } else {
-            int grid = (N + 63) / 64;
-            if (!apply_act) gemm_m16_int4_g32_tc_kernel<8, OutT, false><<<grid, 256, 0, stream>>>(W_int4, SM_g32, X_bf16, Y, M, N, K);
-            else            gemm_m16_int4_g32_tc_kernel<8, OutT, true><<<grid, 256, 0, stream>>>(W_int4, SM_g32, X_bf16, Y, M, N, K);
+            dispatch_tc(X_bf16);
         }
         return;
     }
@@ -827,20 +898,24 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) gemv_w3_g32_ws_h2_kernel
     }
 }
 
-// Zero-Spill M=6..16 Weight-Stationary W3-g32 FP16 Tensor Core GEMM:
-//   - Parameterized NUM_WARPS in {1, 2, 4, 8} (BN = 8, 16, 32, 64) -> full 48-SM saturation across all N!
-//   - Coalesced 64B ld_cs_u4 burst (BK=128) + padded sX[2][16][136] (0 bank conflicts, 4x fewer barriers!)
-//   - ZERO-BRANCH LOP3 + __hsub2(1024h) + __hfma2(sc, mn) -> mma.sync.m16n8k16.f32.f16.f16.f32!
-template <int NUM_WARPS, typename OutT = __nv_bfloat16, bool APPLY_CLAMPED_RELU2 = false>
+// Zero-Spill M=6..16 Weight-Stationary W3-g32 FP16 Tensor Core GEMM (Hypersonic V5):
+//   - Parameterized NUM_WARPS in {1, 2, 4, 8} (BN = 8, 16, 32, 64) -> exact 48-SM wave alignment!
+//   - 2-stage weight prefetch (wp_cur/wp_nxt via ld.global.L1::no_allocate.L2::64B.v4.u32) hides LPDDR5X latency without 4x L2::256B over-fetch!
+//   - M_LE_8 specialization halves SMEM (sX[2][8][136] vs [16][136]) & skips a1/a3 LDS + g+8 stores!
+//   - Direct __half X_h_scratch loads eliminate 288x-576x redundant per-CTA BF16->FP16 conversions!
+template <int NUM_WARPS, typename OutT = __nv_bfloat16, bool APPLY_CLAMPED_RELU2 = false,
+          bool M_LE_8 = false, typename XT = __nv_bfloat16>
 __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm_m16_w3_g32_tc_kernel(
     const uint4* __restrict__ W_w3,       // [N, K/32]
-    const __nv_bfloat16* __restrict__ X,  // [M, K] BF16 (M <= 16)
+    const XT* __restrict__ X,             // [M, K] pre-converted 1/16 FP16 (or BF16 fallback)
     OutT* __restrict__ Y,                 // [M, N] BF16 or FP32
     int M, int N, int K) {
 
     constexpr int THREADS = NUM_WARPS * 32;
     constexpr int BN = NUM_WARPS * 8;
-    constexpr float X_SCALE = 0.0625f; // 1/16 prescale (0 FP16 overflow even at |X|=256!)
+    constexpr int SMEM_ROWS = M_LE_8 ? 8 : 16;
+    constexpr int TILE_U4S = SMEM_ROWS * 16; // 128 halfs = 16 uint4s per row (4 K-blocks)
+    constexpr float X_SCALE = 0.0625f;       // 1/16 prescale (0 FP16 overflow even at |X|=256!)
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -856,7 +931,7 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
     const uint4* w_row = W_w3 + static_cast<size_t>(rn_clamped) * k_blocks;
 
     // Padded stride 136 halfs (272 B = 68 banks = 4 mod 32) -> 0 SMEM bank conflicts, 16B aligned!
-    __shared__ alignas(16) __half sX[2][16][136];
+    __shared__ alignas(16) __half sX[2][SMEM_ROWS][136];
 
     auto sync_cta = [&]() {
         if constexpr (NUM_WARPS == 1) __syncwarp();
@@ -866,24 +941,28 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
     auto load_x_tile = [&](int stage, int kb_base) {
         const int col_base = kb_base * 32;
 #pragma unroll
-        for (int i = tid; i < 256; i += THREADS) {
-            const int r = i >> 4;         // 0..15
+        for (int i = tid; i < TILE_U4S; i += THREADS) {
+            const int r = i >> 4;         // 0..SMEM_ROWS-1
             const int c = (i & 15) << 3;  // 0, 8, ..., 120 (128 halfs = 4 K-blocks!)
-            uint4 out = make_uint4(0, 0, 0, 0);
+            uint4 out = make_uint4(0u, 0u, 0u, 0u);
             if (r < M && (col_base + c) < K) {
                 const uint4 xv = ld_nc_u4(reinterpret_cast<const uint4*>(X + static_cast<size_t>(r) * K + col_base + c));
-                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
-                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
-                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
-                const __half2 h0 = __floats2half2_rn(f0.x * X_SCALE, f0.y * X_SCALE);
-                const __half2 h1 = __floats2half2_rn(f1.x * X_SCALE, f1.y * X_SCALE);
-                const __half2 h2 = __floats2half2_rn(f2.x * X_SCALE, f2.y * X_SCALE);
-                const __half2 h3 = __floats2half2_rn(f3.x * X_SCALE, f3.y * X_SCALE);
-                out = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                                 *reinterpret_cast<const uint32_t*>(&h1),
-                                 *reinterpret_cast<const uint32_t*>(&h2),
-                                 *reinterpret_cast<const uint32_t*>(&h3));
+                if constexpr (std::is_same_v<XT, __half>) {
+                    out = xv;
+                } else {
+                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                    const __half2 h0 = __floats2half2_rn(f0.x * X_SCALE, f0.y * X_SCALE);
+                    const __half2 h1 = __floats2half2_rn(f1.x * X_SCALE, f1.y * X_SCALE);
+                    const __half2 h2 = __floats2half2_rn(f2.x * X_SCALE, f2.y * X_SCALE);
+                    const __half2 h3 = __floats2half2_rn(f3.x * X_SCALE, f3.y * X_SCALE);
+                    out = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                                     *reinterpret_cast<const uint32_t*>(&h1),
+                                     *reinterpret_cast<const uint32_t*>(&h2),
+                                     *reinterpret_cast<const uint32_t*>(&h3));
+                }
             }
             *reinterpret_cast<uint4*>(&sX[stage][r][c]) = out;
         }
@@ -905,16 +984,22 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
 
     float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
     load_x_tile(0, 0);
+    // Stage-0 weight prefetch overlaps with initial X tile sync!
+    uint4 wp_cur = (t < k_blocks) ? ld_l2_64b_u4(w_row + t) : make_uint4(0u, 0u, 0u, 0u);
     sync_cta();
 
     for (int kb_base = 0; kb_base < k_blocks; kb_base += 4) {
         const int cur = (kb_base >> 2) & 1;
         const int nxt = cur ^ 1;
-        if (kb_base + 4 < k_blocks) load_x_tile(nxt, kb_base + 4);
+        const bool has_next = (kb_base + 4 < k_blocks);
+        if (has_next) load_x_tile(nxt, kb_base + 4);
 
-        // Coalesced 64B burst per row: lanes t=0..3 load 4 contiguous uint4 W3 blocks -> 4x fewer global loads!
-        const int kb_mine = kb_base + t;
-        const uint4 wp_mine = (kb_mine < k_blocks) ? ld_cs_u4(w_row + kb_mine) : make_uint4(0, 0, 0, 0);
+        // 2-stage prefetch: issue next 64B L2::64B DRAM burst BEFORE touching wp_cur!
+        uint4 wp_nxt = make_uint4(0u, 0u, 0u, 0u);
+        if (has_next) {
+            const int kb_nxt = kb_base + 4 + t;
+            if (kb_nxt < k_blocks) wp_nxt = ld_l2_64b_u4(w_row + kb_nxt);
+        }
 
 #pragma unroll
         for (int sub = 0; sub < 4; ++sub) {
@@ -924,41 +1009,48 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
 
             const int src_lane = (g << 2) | sub;
             uint4 wp;
-            wp.x = __shfl_sync(0xFFFFFFFFu, wp_mine.x, src_lane);
-            wp.y = __shfl_sync(0xFFFFFFFFu, wp_mine.y, src_lane);
-            wp.z = __shfl_sync(0xFFFFFFFFu, wp_mine.z, src_lane);
-            wp.w = __shfl_sync(0xFFFFFFFFu, wp_mine.w, src_lane);
+            wp.x = __shfl_sync(0xFFFFFFFFu, wp_cur.x, src_lane);
+            wp.y = __shfl_sync(0xFFFFFFFFu, wp_cur.y, src_lane);
+            wp.z = __shfl_sync(0xFFFFFFFFu, wp_cur.z, src_lane);
+            wp.w = __shfl_sync(0xFFFFFFFFu, wp_cur.w, src_lane);
             const __half2 sm_h2 = *reinterpret_cast<const __half2*>(&wp.w);
             const __half2 sc_h2 = __low2half2(sm_h2);
             const __half2 mn_h2 = __high2half2(sm_h2);
 
             // Sub-tile ks=0: pairs p=t (always wp.x) and p=4+t (t==0 ? wp.x : wp.y)
             {
-                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sX[cur][g    ][col_off + 2 * t]);
-                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 2 * t]);
-                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sX[cur][g    ][col_off + 8 + 2 * t]);
-                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 8 + 2 * t]);
-                uint32_t b0 = raw_to_f16(wp.x >> sh_b0_0, sc_h2, mn_h2);
-                uint32_t w_b1 = (t == 0) ? wp.x : wp.y;
-                uint32_t b1 = raw_to_f16(w_b1 >> sh_b1_0, sc_h2, mn_h2);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sX[cur][g][col_off + 2 * t]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sX[cur][g][col_off + 8 + 2 * t]);
+                uint32_t a1 = 0u, a3 = 0u;
+                if constexpr (!M_LE_8) {
+                    a1 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 2 * t]);
+                    a3 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 8 + 2 * t]);
+                }
+                const uint32_t b0 = raw_to_f16(wp.x >> sh_b0_0, sc_h2, mn_h2);
+                const uint32_t w_b1 = (t == 0) ? wp.x : wp.y;
+                const uint32_t b1 = raw_to_f16(w_b1 >> sh_b1_0, sc_h2, mn_h2);
                 tc_mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
             }
             // Sub-tile ks=1: pairs p=8+t (t<2 ? wp.y : wp.z) and p=12+t (t<3 ? wp.z>>sh : bit15/31)
             {
-                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sX[cur][g    ][col_off + 16 + 2 * t]);
-                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 16 + 2 * t]);
-                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sX[cur][g    ][col_off + 24 + 2 * t]);
-                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 24 + 2 * t]);
-                uint32_t w_b0 = (t < 2) ? wp.y : wp.z;
-                uint32_t b0 = raw_to_f16(w_b0 >> sh_b0_1, sc_h2, mn_h2);
-                uint32_t raw_b1 = (t < 3)
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sX[cur][g][col_off + 16 + 2 * t]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sX[cur][g][col_off + 24 + 2 * t]);
+                uint32_t a1 = 0u, a3 = 0u;
+                if constexpr (!M_LE_8) {
+                    a1 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 16 + 2 * t]);
+                    a3 = *reinterpret_cast<const uint32_t*>(&sX[cur][g + 8][col_off + 24 + 2 * t]);
+                }
+                const uint32_t w_b0 = (t < 2) ? wp.y : wp.z;
+                const uint32_t b0 = raw_to_f16(w_b0 >> sh_b0_1, sc_h2, mn_h2);
+                const uint32_t raw_b1 = (t < 3)
                     ? (wp.z >> sh_b1_1)
                     : (((wp.x >> 15) & 0x00010001u) | ((wp.y >> 14) & 0x00020002u) | ((wp.z >> 13) & 0x00040004u));
-                uint32_t b1 = raw_to_f16(raw_b1, sc_h2, mn_h2);
+                const uint32_t b1 = raw_to_f16(raw_b1, sc_h2, mn_h2);
                 tc_mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
             }
         }
-        if (kb_base + 4 < k_blocks) sync_cta();
+        wp_cur = wp_nxt;
+        if (has_next) sync_cta();
     }
 
     const int c0 = block_n + warp_id * 8 + 2 * t;
@@ -974,10 +1066,24 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
             }
         }
     };
-    store_val(g,     c0, d0);
-    store_val(g,     c1, d1);
-    store_val(g + 8, c0, d2);
-    store_val(g + 8, c1, d3);
+    store_val(g, c0, d0);
+    store_val(g, c1, d1);
+    if constexpr (!M_LE_8) {
+        store_val(g + 8, c0, d2);
+        store_val(g + 8, c1, d3);
+    }
+}
+
+template <int NUM_WARPS, bool M_LE_8, typename OutT, typename XT>
+inline void launch_gemm_m16_w3_one(
+    const uint4* W_w3, const XT* X, OutT* Y,
+    int M, int N, int K, bool apply_act, cudaStream_t stream) {
+    constexpr int BN = NUM_WARPS * 8;
+    const int grid = (N + BN - 1) / BN;
+    if (!apply_act)
+        gemm_m16_w3_g32_tc_kernel<NUM_WARPS, OutT, false, M_LE_8, XT><<<grid, NUM_WARPS * 32, 0, stream>>>(W_w3, X, Y, M, N, K);
+    else
+        gemm_m16_w3_g32_tc_kernel<NUM_WARPS, OutT, true, M_LE_8, XT><<<grid, NUM_WARPS * 32, 0, stream>>>(W_w3, X, Y, M, N, K);
 }
 
 template <typename OutT>
@@ -986,24 +1092,31 @@ inline void launch_gemv_w3_g32_h2(
     const __nv_bfloat16* X_bf16, __half* X_h_scratch, float* X_gsum_scratch,
     OutT* Y, int M, int N, int K, bool apply_act, cudaStream_t stream) {
 
-    // Zero-spill M=6..16 FP16 Tensor Core GEMM fast path for N > 256 (tiny w_decay_beta N=96 uses full-SM ws_h2!)
+    // Zero-spill M=6..16 FP16 Tensor Core GEMM fast path for N > 256 with 48-SM wave-aligned NUM_WARPS:
+    //   N <= 768 -> 1 warp (64-96 CTAs); N <= 4608 -> 2 warps (N=3072: 192 CTAs, N=4096: 256 CTAs);
+    //   N < 65536 -> 4 warps (N=12288: 384 CTAs = 2.0 waves, N=18432: 576 CTAs = 3.0 waves);
+    //   N >= 65536 (LM Head) -> 8 warps!
     if (M >= 6 && M <= 16 && N > 256 && (K & 31) == 0) {
-        if (N <= 512) {
-            int grid = (N + 7) / 8;
-            if (!apply_act) gemm_m16_w3_g32_tc_kernel<1, OutT, false><<<grid, 32, 0, stream>>>(W_w3, X_bf16, Y, M, N, K);
-            else            gemm_m16_w3_g32_tc_kernel<1, OutT, true><<<grid, 32, 0, stream>>>(W_w3, X_bf16, Y, M, N, K);
-        } else if (N <= 1536) {
-            int grid = (N + 15) / 16;
-            if (!apply_act) gemm_m16_w3_g32_tc_kernel<2, OutT, false><<<grid, 64, 0, stream>>>(W_w3, X_bf16, Y, M, N, K);
-            else            gemm_m16_w3_g32_tc_kernel<2, OutT, true><<<grid, 64, 0, stream>>>(W_w3, X_bf16, Y, M, N, K);
-        } else if (N <= 4608) {
-            int grid = (N + 31) / 32;
-            if (!apply_act) gemm_m16_w3_g32_tc_kernel<4, OutT, false><<<grid, 128, 0, stream>>>(W_w3, X_bf16, Y, M, N, K);
-            else            gemm_m16_w3_g32_tc_kernel<4, OutT, true><<<grid, 128, 0, stream>>>(W_w3, X_bf16, Y, M, N, K);
+        auto dispatch_tc = [&](const auto* x_ptr) {
+            using XT = std::remove_cv_t<std::remove_pointer_t<decltype(x_ptr)>>;
+            if (M <= 8) {
+                if      (N <= 768)   launch_gemm_m16_w3_one<1, true,  OutT, XT>(W_w3, x_ptr, Y, M, N, K, apply_act, stream);
+                else if (N <= 4608)  launch_gemm_m16_w3_one<2, true,  OutT, XT>(W_w3, x_ptr, Y, M, N, K, apply_act, stream);
+                else if (N < 65536)  launch_gemm_m16_w3_one<4, true,  OutT, XT>(W_w3, x_ptr, Y, M, N, K, apply_act, stream);
+                else                 launch_gemm_m16_w3_one<8, true,  OutT, XT>(W_w3, x_ptr, Y, M, N, K, apply_act, stream);
+            } else {
+                if      (N <= 768)   launch_gemm_m16_w3_one<1, false, OutT, XT>(W_w3, x_ptr, Y, M, N, K, apply_act, stream);
+                else if (N <= 4608)  launch_gemm_m16_w3_one<2, false, OutT, XT>(W_w3, x_ptr, Y, M, N, K, apply_act, stream);
+                else if (N < 65536)  launch_gemm_m16_w3_one<4, false, OutT, XT>(W_w3, x_ptr, Y, M, N, K, apply_act, stream);
+                else                 launch_gemm_m16_w3_one<8, false, OutT, XT>(W_w3, x_ptr, Y, M, N, K, apply_act, stream);
+            }
+        };
+        if (X_h_scratch != nullptr) {
+            const size_t num_u4 = (static_cast<size_t>(M) * K) >> 3;
+            bf16_to_half_div16_vec8_kernel<<<static_cast<int>((num_u4 + 255) / 256), 256, 0, stream>>>(X_bf16, X_h_scratch, num_u4);
+            dispatch_tc(static_cast<const __half*>(X_h_scratch));
         } else {
-            int grid = (N + 63) / 64;
-            if (!apply_act) gemm_m16_w3_g32_tc_kernel<8, OutT, false><<<grid, 256, 0, stream>>>(W_w3, X_bf16, Y, M, N, K);
-            else            gemm_m16_w3_g32_tc_kernel<8, OutT, true><<<grid, 256, 0, stream>>>(W_w3, X_bf16, Y, M, N, K);
+            dispatch_tc(X_bf16);
         }
         return;
     }

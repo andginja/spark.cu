@@ -20,6 +20,27 @@
 
 namespace chonk::kernels {
 
+// Streaming evict-first 128-bit store: prevents 75.5 MB wide-residual streams from polluting L2 during prefill!
+__device__ __forceinline__ void st_cs_u4(uint4* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *ptr = v;
+#endif
+}
+
+// Uniform-branch cache policy for wide-residual streams:
+//   - Prefill (T >= 256): evict-first (.cs) prevents 75 MB streams from thrashing L2
+//   - Decode  (T <  256): normal L1/L2-cached access keeps 73-295 KB streams hot in L2!
+__device__ __forceinline__ uint4 ld_wr_u4(const uint4* ptr, int T) {
+    return (T >= 256) ? ld_cs_u4(ptr) : *ptr;
+}
+__device__ __forceinline__ void st_wr_u4(uint4* ptr, uint4 v, int T) {
+    if (T >= 256) st_cs_u4(ptr, v);
+    else          *ptr = v;
+}
+
 // ============================================================================
 // 1. Embedding Lookup -> 3-Stream BF16 Wide Residual Broadcast (SPEC.md §5.1)
 //    Grid = (T), Block = 256 threads
@@ -65,7 +86,7 @@ __global__ void embedding_lookup_bf16_kernel(
 
 // ============================================================================
 // 2. RMSNorm (BF16 -> BF16, plain weight w, eps = 1e-5, SPEC.md §5.2)
-//    Grid = (T), Block = 256 threads (8 warps)
+//    Grid = (T), Block = 256 or 384 threads (up to 12 warps)
 // ============================================================================
 __global__ void rmsnorm_bf16_kernel(
     const __nv_bfloat16* __restrict__ X, // [T, D]
@@ -93,14 +114,15 @@ __global__ void rmsnorm_bf16_kernel(
     for (int offset = 16; offset > 0; offset >>= 1) {
         sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, offset);
     }
-    __shared__ float warp_sums[8];
+    __shared__ float warp_sums[12];
     if (lane == 0) warp_sums[warp] = sum_sq;
     __syncthreads();
 
     __shared__ float inv_rms;
     if (tid == 0) {
         float tot = 0.0f;
-        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += warp_sums[w];
+        const int nwarps = blockDim.x >> 5;
+        for (int w = 0; w < nwarps; ++w) tot += warp_sums[w];
         inv_rms = rsqrtf(tot / static_cast<float>(D) + eps);
     }
     __syncthreads();
@@ -113,9 +135,113 @@ __global__ void rmsnorm_bf16_kernel(
 }
 
 // ============================================================================
+// 2b. Fused FP32 -> BF16-rounded RMSNorm -> BF16 (0-ULP bit-exact to f32_to_bf16 + rmsnorm_bf16!)
+//     Eliminates 28x MoE latent intermediate BF16 DRAM round-trip (D=768, T up to 4096).
+//     Grid = (T), Block = 192, 256, or 384 threads (up to 12 warps)
+// ============================================================================
+__global__ void f32_to_rmsnorm_bf16_kernel(
+    const float* __restrict__ X_f32,     // [T, D] FP32
+    const __nv_bfloat16* __restrict__ W, // [D] BF16
+    __nv_bfloat16* __restrict__ Y,       // [T, D] BF16
+    int D,
+    float eps,
+    int T) {
+
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* x_row = X_f32 + static_cast<size_t>(t) * D;
+    __nv_bfloat16* y_row = Y + static_cast<size_t>(t) * D;
+
+    __shared__ float warp_sums[12];
+    __shared__ float inv_rms;
+
+    if ((D & 3) == 0 && D <= static_cast<int>(blockDim.x) * 8 && blockDim.x <= 384) {
+        const int n_f4 = D >> 2;
+        const float4* x_f4 = reinterpret_cast<const float4*>(x_row);
+        float v_reg[8];
+        float sum_sq = 0.0f;
+        int k = 0;
+        for (int i = tid; i < n_f4; i += blockDim.x) {
+            const float4 xv = ld_nc_f4(x_f4 + i);
+            const float r0 = __bfloat162float(__float2bfloat16_rn(xv.x));
+            const float r1 = __bfloat162float(__float2bfloat16_rn(xv.y));
+            const float r2 = __bfloat162float(__float2bfloat16_rn(xv.z));
+            const float r3 = __bfloat162float(__float2bfloat16_rn(xv.w));
+            v_reg[k++] = r0;
+            v_reg[k++] = r1;
+            v_reg[k++] = r2;
+            v_reg[k++] = r3;
+            sum_sq = fmaf(r0, r0, fmaf(r1, r1, fmaf(r2, r2, fmaf(r3, r3, sum_sq))));
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, offset);
+        }
+        if (lane == 0) warp_sums[warp] = sum_sq;
+        __syncthreads();
+
+        if (tid == 0) {
+            float tot = 0.0f;
+            const int nwarps = blockDim.x >> 5;
+            for (int w = 0; w < nwarps; ++w) tot += warp_sums[w];
+            inv_rms = rsqrtf(tot / static_cast<float>(D) + eps);
+        }
+        __syncthreads();
+
+        const float s = inv_rms;
+        const uint2* w_u2 = reinterpret_cast<const uint2*>(W);
+        uint2* y_u2 = reinterpret_cast<uint2*>(y_row);
+        k = 0;
+        for (int i = tid; i < n_f4; i += blockDim.x) {
+            const uint2 wv = w_u2[i];
+            const float2 wf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+            const float2 wf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+            const __nv_bfloat162 b0 = __floats2bfloat162_rn(v_reg[k] * s * wf0.x, v_reg[k + 1] * s * wf0.y);
+            const __nv_bfloat162 b1 = __floats2bfloat162_rn(v_reg[k + 2] * s * wf1.x, v_reg[k + 3] * s * wf1.y);
+            k += 4;
+            y_u2[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0),
+                                 *reinterpret_cast<const uint32_t*>(&b1));
+        }
+        return;
+    }
+
+    // Generic scalar fallback
+    float sum_sq = 0.0f;
+    for (int d = tid; d < D; d += blockDim.x) {
+        float v = __bfloat162float(__float2bfloat16_rn(x_row[d]));
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, offset);
+    }
+    if (lane == 0) warp_sums[warp] = sum_sq;
+    __syncthreads();
+
+    if (tid == 0) {
+        float tot = 0.0f;
+        const int nwarps = blockDim.x >> 5;
+        for (int w = 0; w < nwarps; ++w) tot += warp_sums[w];
+        inv_rms = rsqrtf(tot / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+
+    const float s = inv_rms;
+    for (int d = tid; d < D; d += blockDim.x) {
+        float v = __bfloat162float(__float2bfloat16_rn(x_row[d])) * s * __bfloat162float(W[d]);
+        y_row[d] = __float2bfloat16_rn(v);
+    }
+}
+
+// ============================================================================
 // 3. LayerNorm (BF16 -> BF16, weight + bias, eps = 1e-6, SPEC.md §5.2)
 //    Used for DSA Indexer q_input_norm (D=3072) and k_norm (D=128).
-//    Grid = (T), Block = 256 threads (or 128 for D=128)
+//    Upgraded to 1-pass uint4 register-resident (3x fewer DRAM reads, supports 128/256/384 threads!).
+//    Grid = (T), Block = 128, 256, or 384 threads
 // ============================================================================
 __global__ void layernorm_bf16_kernel(
     const __nv_bfloat16* __restrict__ X, // [T, D]
@@ -135,6 +261,91 @@ __global__ void layernorm_bf16_kernel(
     const __nv_bfloat16* x_row = X + static_cast<size_t>(t) * D;
     __nv_bfloat16* y_row = Y + static_cast<size_t>(t) * D;
 
+    __shared__ float warp_tmp[12];
+    __shared__ float mean_s;
+    __shared__ float inv_std_s;
+
+    // Fast 128-bit uint4 single-pass register-resident path (covers D=128 & D=3072 at 128/256/384 threads!)
+    if ((D & 7) == 0 && D <= static_cast<int>(blockDim.x) * 16 && blockDim.x <= 384) {
+        const int n_u4 = D >> 3;
+        const uint4* x_u4 = reinterpret_cast<const uint4*>(x_row);
+        float x_reg[16];
+        float sum = 0.0f;
+        int k = 0;
+        for (int i = tid; i < n_u4; i += blockDim.x) {
+            const uint4 xv = ld_nc_u4(x_u4 + i);
+            const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xw[w]));
+                x_reg[k++] = f2.x;
+                x_reg[k++] = f2.y;
+                sum += f2.x + f2.y;
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xFFFFFFFFu, sum, offset);
+        }
+        if (lane == 0) warp_tmp[warp] = sum;
+        __syncthreads();
+
+        if (tid == 0) {
+            float tot = 0.0f;
+            const int nwarps = blockDim.x >> 5;
+            for (int w = 0; w < nwarps; ++w) tot += warp_tmp[w];
+            mean_s = tot / static_cast<float>(D);
+        }
+        __syncthreads();
+
+        const float mu = mean_s;
+        float sum_sq = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            const float diff = x_reg[j] - mu;
+            sum_sq = fmaf(diff, diff, sum_sq);
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, offset);
+        }
+        if (lane == 0) warp_tmp[warp] = sum_sq;
+        __syncthreads();
+
+        if (tid == 0) {
+            float tot = 0.0f;
+            const int nwarps = blockDim.x >> 5;
+            for (int w = 0; w < nwarps; ++w) tot += warp_tmp[w];
+            inv_std_s = rsqrtf(tot / static_cast<float>(D) + eps);
+        }
+        __syncthreads();
+
+        const float inv_std = inv_std_s;
+        const uint4* w_u4 = reinterpret_cast<const uint4*>(W);
+        const uint4* b_u4 = reinterpret_cast<const uint4*>(B);
+        uint4* y_u4 = reinterpret_cast<uint4*>(y_row);
+        int idx_r = 0;
+        for (int i = tid; i < n_u4; i += blockDim.x) {
+            const uint4 wv = ld_nc_u4(w_u4 + i);
+            const uint4 bv = ld_nc_u4(b_u4 + i);
+            const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+            const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
+            uint32_t ow[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ww[w]));
+                const float2 bf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bw[w]));
+                const float ox = fmaf((x_reg[idx_r    ] - mu) * inv_std, wf.x, bf.x);
+                const float oy = fmaf((x_reg[idx_r + 1] - mu) * inv_std, wf.y, bf.y);
+                idx_r += 2;
+                const __nv_bfloat162 o2 = __floats2bfloat162_rn(ox, oy);
+                ow[w] = *reinterpret_cast<const uint32_t*>(&o2);
+            }
+            y_u4[i] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        }
+        return;
+    }
+
+    // Generic scalar fallback
     float sum = 0.0f;
     for (int d = tid; d < D; d += blockDim.x) {
         sum += __bfloat162float(x_row[d]);
@@ -143,14 +354,13 @@ __global__ void layernorm_bf16_kernel(
     for (int offset = 16; offset > 0; offset >>= 1) {
         sum += __shfl_xor_sync(0xFFFFFFFFu, sum, offset);
     }
-    __shared__ float warp_tmp[8];
     if (lane == 0) warp_tmp[warp] = sum;
     __syncthreads();
 
-    __shared__ float mean_s;
     if (tid == 0) {
         float tot = 0.0f;
-        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += warp_tmp[w];
+        const int nwarps = blockDim.x >> 5;
+        for (int w = 0; w < nwarps; ++w) tot += warp_tmp[w];
         mean_s = tot / static_cast<float>(D);
     }
     __syncthreads();
@@ -168,10 +378,10 @@ __global__ void layernorm_bf16_kernel(
     if (lane == 0) warp_tmp[warp] = sum_sq;
     __syncthreads();
 
-    __shared__ float inv_std_s;
     if (tid == 0) {
         float tot = 0.0f;
-        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += warp_tmp[w];
+        const int nwarps = blockDim.x >> 5;
+        for (int w = 0; w < nwarps; ++w) tot += warp_tmp[w];
         inv_std_s = rsqrtf(tot / static_cast<float>(D) + eps);
     }
     __syncthreads();
@@ -189,7 +399,9 @@ __global__ void layernorm_bf16_kernel(
 //    alpha_s = cast_bf16(sigmoid(f32(read_logit[s])))
 //    mix = cast_bf16(sum_{s=0..2} f32(alpha_s) * f32(X[t, s]))
 //    Y = RMSNorm(mix, norm_w, eps=1e-5)
-//    Grid = (T), Block = 256 threads (12 elems/thread for D=3072 -> 0 global temp R/W!)
+//    Supports BOTH blockDim.x == 384 (1 uint4/thread, 0% idle warps, mf_reg[8])
+//    AND blockDim.x == 256 (backwards-compat), with evict-first ld_cs_u4 on streams!
+//    Grid = (T), Block = 256 or 384 threads
 // ============================================================================
 __global__ void wide_residual_read_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ streams,    // [T, 3, D]
@@ -221,7 +433,68 @@ __global__ void wide_residual_read_rmsnorm_kernel(
 
     const float a0 = alpha[0], a1 = alpha[1], a2 = alpha[2];
 
-    // Fast 128-bit uint4 vectorized register-resident path for D <= 4096 & (D & 7) == 0 (8x fewer DRAM ops!)
+    __shared__ float warp_sums[12];
+    __shared__ float inv_rms;
+
+    // 384-thread optimal fast path (D=3072 -> exact 1 uint4/thread, 0% idle warps, halved mf_reg[8]!)
+    if (blockDim.x == 384 && (D & 7) == 0 && D <= 3072) {
+        const int n_u4 = D >> 3;
+        const uint4* s0_u4 = reinterpret_cast<const uint4*>(s0);
+        const uint4* s1_u4 = reinterpret_cast<const uint4*>(s1);
+        const uint4* s2_u4 = reinterpret_cast<const uint4*>(s2);
+        float mf_reg[8];
+        float sum_sq = 0.0f;
+        if (tid < n_u4) {
+            const uint4 v0 = ld_wr_u4(s0_u4 + tid, T);
+            const uint4 v1 = ld_wr_u4(s1_u4 + tid, T);
+            const uint4 v2 = ld_wr_u4(s2_u4 + tid, T);
+            const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
+            const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
+            const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a0w[w]));
+                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a1w[w]));
+                float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a2w[w]));
+                float mx = __bfloat162float(__float2bfloat16_rn(fmaf(a0, f0.x, fmaf(a1, f1.x, a2 * f2.x))));
+                float my = __bfloat162float(__float2bfloat16_rn(fmaf(a0, f0.y, fmaf(a1, f1.y, a2 * f2.y))));
+                mf_reg[2 * w + 0] = mx;
+                mf_reg[2 * w + 1] = my;
+                sum_sq = fmaf(mx, mx, fmaf(my, my, sum_sq));
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, offset);
+        }
+        if (lane == 0) warp_sums[warp] = sum_sq;
+        __syncthreads();
+
+        if (tid == 0) {
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 12; ++w) tot += warp_sums[w];
+            inv_rms = rsqrtf(tot / static_cast<float>(D) + eps);
+        }
+        __syncthreads();
+
+        if (tid < n_u4) {
+            const float s = inv_rms;
+            const uint4 nw = ld_nc_u4(reinterpret_cast<const uint4*>(norm_w) + tid);
+            const uint32_t nww[4] = {nw.x, nw.y, nw.z, nw.w};
+            uint32_t ow[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nww[w]));
+                __nv_bfloat162 b2 = __floats2bfloat162_rn(mf_reg[2 * w] * s * wf.x, mf_reg[2 * w + 1] * s * wf.y);
+                ow[w] = *reinterpret_cast<const uint32_t*>(&b2);
+            }
+            reinterpret_cast<uint4*>(y_row)[tid] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        }
+        return;
+    }
+
+    // 256-thread vectorized register-resident path (backwards-compat) & generic fallback
     float mf_reg[16];
     float sum_sq = 0.0f;
     if ((D & 7) == 0 && D <= 4096 && blockDim.x == 256) {
@@ -231,9 +504,9 @@ __global__ void wide_residual_read_rmsnorm_kernel(
         const uint4* s2_u4 = reinterpret_cast<const uint4*>(s2);
         int k = 0;
         for (int i = tid; i < n_u4; i += 256) {
-            const uint4 v0 = s0_u4[i];
-            const uint4 v1 = s1_u4[i];
-            const uint4 v2 = s2_u4[i];
+            const uint4 v0 = ld_wr_u4(s0_u4 + i, T);
+            const uint4 v1 = ld_wr_u4(s1_u4 + i, T);
+            const uint4 v2 = ld_wr_u4(s2_u4 + i, T);
             const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
             const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
             const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
@@ -264,14 +537,13 @@ __global__ void wide_residual_read_rmsnorm_kernel(
     for (int offset = 16; offset > 0; offset >>= 1) {
         sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, offset);
     }
-    __shared__ float warp_sums[8];
     if (lane == 0) warp_sums[warp] = sum_sq;
     __syncthreads();
 
-    __shared__ float inv_rms;
     if (tid == 0) {
         float tot = 0.0f;
-        for (int w = 0; w < 8; ++w) tot += warp_sums[w];
+        const int nwarps = blockDim.x >> 5;
+        for (int w = 0; w < nwarps; ++w) tot += warp_sums[w];
         inv_rms = rsqrtf(tot / static_cast<float>(D) + eps);
     }
     __syncthreads();
@@ -307,7 +579,9 @@ __global__ void wide_residual_read_rmsnorm_kernel(
 // ============================================================================
 // 4b. Fused Dual Wide-Residual Read + RMSNorm (reads s0,s1,s2 ONCE for Shortcut + Attention!)
 //     Eliminates 28 redundant WideResidual launches per token!
-//     Grid = (T), Block = 256 threads
+//     Supports BOTH blockDim.x == 384 (1 uint4/thread, mfa/mfb[8]) AND blockDim.x == 256,
+//     with evict-first ld_cs_u4 on streams!
+//     Grid = (T), Block = 256 or 384 threads
 // ============================================================================
 __global__ void wide_residual_dual_read_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ streams,      // [T, 3, D]
@@ -345,17 +619,85 @@ __global__ void wide_residual_dual_read_rmsnorm_kernel(
     const float aa0 = alpha_a[0], aa1 = alpha_a[1], aa2 = alpha_a[2];
     const float ab0 = alpha_b[0], ab1 = alpha_b[1], ab2 = alpha_b[2];
 
-    float mfa[16], mfb[16];
-    float sq_a = 0.0f, sq_b = 0.0f;
     const int n_u4 = D >> 3;
     const uint4* s0_u4 = reinterpret_cast<const uint4*>(s0);
     const uint4* s1_u4 = reinterpret_cast<const uint4*>(s1);
     const uint4* s2_u4 = reinterpret_cast<const uint4*>(s2);
+
+    __shared__ float ws_a[12], ws_b[12];
+    __shared__ float inv_a, inv_b;
+
+    if (blockDim.x == 384 && D <= 3072) {
+        float mfa[8], mfb[8];
+        float sq_a = 0.0f, sq_b = 0.0f;
+        if (tid < n_u4) {
+            const uint4 v0 = ld_wr_u4(s0_u4 + tid, T);
+            const uint4 v1 = ld_wr_u4(s1_u4 + tid, T);
+            const uint4 v2 = ld_wr_u4(s2_u4 + tid, T);
+            const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
+            const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
+            const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a0w[w]));
+                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a1w[w]));
+                float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a2w[w]));
+                float max_ = __bfloat162float(__float2bfloat16_rn(fmaf(aa0, f0.x, fmaf(aa1, f1.x, aa2 * f2.x))));
+                float may_ = __bfloat162float(__float2bfloat16_rn(fmaf(aa0, f0.y, fmaf(aa1, f1.y, aa2 * f2.y))));
+                float mbx_ = __bfloat162float(__float2bfloat16_rn(fmaf(ab0, f0.x, fmaf(ab1, f1.x, ab2 * f2.x))));
+                float mby_ = __bfloat162float(__float2bfloat16_rn(fmaf(ab0, f0.y, fmaf(ab1, f1.y, ab2 * f2.y))));
+                mfa[2 * w + 0] = max_; mfb[2 * w + 0] = mbx_;
+                mfa[2 * w + 1] = may_; mfb[2 * w + 1] = mby_;
+                sq_a = fmaf(max_, max_, fmaf(may_, may_, sq_a));
+                sq_b = fmaf(mbx_, mbx_, fmaf(mby_, mby_, sq_b));
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sq_a += __shfl_xor_sync(0xFFFFFFFFu, sq_a, offset);
+            sq_b += __shfl_xor_sync(0xFFFFFFFFu, sq_b, offset);
+        }
+        if (lane == 0) { ws_a[warp] = sq_a; ws_b[warp] = sq_b; }
+        __syncthreads();
+
+        if (tid == 0) {
+            float ta = 0.0f, tb = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 12; ++w) { ta += ws_a[w]; tb += ws_b[w]; }
+            inv_a = rsqrtf(ta / static_cast<float>(D) + eps);
+            inv_b = rsqrtf(tb / static_cast<float>(D) + eps);
+        }
+        __syncthreads();
+
+        if (tid < n_u4) {
+            const float sa = inv_a, sb = inv_b;
+            const uint4 nwa = ld_nc_u4(reinterpret_cast<const uint4*>(norm_w_a) + tid);
+            const uint4 nwb = ld_nc_u4(reinterpret_cast<const uint4*>(norm_w_b) + tid);
+            const uint32_t wa_arr[4] = {nwa.x, nwa.y, nwa.z, nwa.w};
+            const uint32_t wb_arr[4] = {nwb.x, nwb.y, nwb.z, nwb.w};
+            uint32_t oa[4], ob[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wa_arr[w]));
+                float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb_arr[w]));
+                __nv_bfloat162 ba = __floats2bfloat162_rn(mfa[2 * w] * sa * fa.x, mfa[2 * w + 1] * sa * fa.y);
+                __nv_bfloat162 bb = __floats2bfloat162_rn(mfb[2 * w] * sb * fb.x, mfb[2 * w + 1] * sb * fb.y);
+                oa[w] = *reinterpret_cast<const uint32_t*>(&ba);
+                ob[w] = *reinterpret_cast<const uint32_t*>(&bb);
+            }
+            reinterpret_cast<uint4*>(ya_row)[tid] = make_uint4(oa[0], oa[1], oa[2], oa[3]);
+            reinterpret_cast<uint4*>(yb_row)[tid] = make_uint4(ob[0], ob[1], ob[2], ob[3]);
+        }
+        return;
+    }
+
+    float mfa[16], mfb[16];
+    float sq_a = 0.0f, sq_b = 0.0f;
     int k = 0;
-    for (int i = tid; i < n_u4; i += 256) {
-        const uint4 v0 = s0_u4[i];
-        const uint4 v1 = s1_u4[i];
-        const uint4 v2 = s2_u4[i];
+    for (int i = tid; i < n_u4; i += blockDim.x) {
+        const uint4 v0 = ld_wr_u4(s0_u4 + i, T);
+        const uint4 v1 = ld_wr_u4(s1_u4 + i, T);
+        const uint4 v2 = ld_wr_u4(s2_u4 + i, T);
         const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
         const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
         const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
@@ -379,14 +721,13 @@ __global__ void wide_residual_dual_read_rmsnorm_kernel(
         sq_a += __shfl_xor_sync(0xFFFFFFFFu, sq_a, offset);
         sq_b += __shfl_xor_sync(0xFFFFFFFFu, sq_b, offset);
     }
-    __shared__ float ws_a[8], ws_b[8];
     if (lane == 0) { ws_a[warp] = sq_a; ws_b[warp] = sq_b; }
     __syncthreads();
 
-    __shared__ float inv_a, inv_b;
     if (tid == 0) {
         float ta = 0.0f, tb = 0.0f;
-        for (int w = 0; w < 8; ++w) { ta += ws_a[w]; tb += ws_b[w]; }
+        const int nwarps = blockDim.x >> 5;
+        for (int w = 0; w < nwarps; ++w) { ta += ws_a[w]; tb += ws_b[w]; }
         inv_a = rsqrtf(ta / static_cast<float>(D) + eps);
         inv_b = rsqrtf(tb / static_cast<float>(D) + eps);
     }
@@ -398,7 +739,7 @@ __global__ void wide_residual_dual_read_rmsnorm_kernel(
     uint4* ya_u4 = reinterpret_cast<uint4*>(ya_row);
     uint4* yb_u4 = reinterpret_cast<uint4*>(yb_row);
     k = 0;
-    for (int i = tid; i < n_u4; i += 256) {
+    for (int i = tid; i < n_u4; i += blockDim.x) {
         const uint4 nwa = ld_nc_u4(nwa_u4 + i);
         const uint4 nwb = ld_nc_u4(nwb_u4 + i);
         const uint32_t wa_arr[4] = {nwa.x, nwa.y, nwa.z, nwa.w};
@@ -421,9 +762,9 @@ __global__ void wide_residual_dual_read_rmsnorm_kernel(
 
 // ============================================================================
 // 4c. Fused Wide-Residual Write + Next Read + RMSNorm (Zero re-read of updated streams!)
-//     Updates streams[t,0..2] in registers, writes back, AND produces next RMSNorm output!
-//     Eliminates 28+ redundant WideResidual launches per token!
-//     Grid = (T), Block = 256 threads
+//     Updates streams[t,0..2] in registers, writes back via st_cs_u4, AND produces next RMSNorm!
+//     Supports BOTH blockDim.x == 384 (1 uint4/thread, mf_reg[8]) AND blockDim.x == 256!
+//     Grid = (T), Block = 256 or 384 threads
 // ============================================================================
 __global__ void wide_residual_write_and_read_rmsnorm_kernel(
     __nv_bfloat16* __restrict__ streams,              // [T, 3, D] in/out
@@ -467,19 +808,99 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
     const float g0 = gamma[0], g1 = gamma[1], g2 = gamma[2];
     const float a0 = alpha[0], a1 = alpha[1], a2 = alpha[2];
 
-    float mf_reg[16];
-    float sum_sq = 0.0f;
     const int n_u4 = D >> 3;
     uint4* s0_u4 = reinterpret_cast<uint4*>(s0);
     uint4* s1_u4 = reinterpret_cast<uint4*>(s1);
     uint4* s2_u4 = reinterpret_cast<uint4*>(s2);
     const uint4* u_u4 = reinterpret_cast<const uint4*>(u_row);
     const uint4* e_u4 = e_row ? reinterpret_cast<const uint4*>(e_row) : nullptr;
+
+    __shared__ float warp_sums[12];
+    __shared__ float inv_rms;
+
+    if (blockDim.x == 384 && D <= 3072) {
+        float mf_reg[8];
+        float sum_sq = 0.0f;
+        if (tid < n_u4) {
+            const uint4 v0 = ld_wr_u4(s0_u4 + tid, T);
+            const uint4 v1 = ld_wr_u4(s1_u4 + tid, T);
+            const uint4 v2 = ld_wr_u4(s2_u4 + tid, T);
+            const uint4 uv = u_u4[tid];
+            const uint4 ev = e_u4 ? e_u4[tid] : make_uint4(0, 0, 0, 0);
+            const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
+            const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
+            const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
+            const uint32_t uw[4]  = {uv.x, uv.y, uv.z, uv.w};
+            const uint32_t ew[4]  = {ev.x, ev.y, ev.z, ev.w};
+            uint32_t o0w[4], o1w[4], o2w[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a0w[w]));
+                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a1w[w]));
+                float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a2w[w]));
+                float2 uf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uw[w]));
+                if (e_u4 != nullptr) {
+                    float2 ef = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ew[w]));
+                    uf.x += ef.x; uf.y += ef.y;
+                }
+                __nv_bfloat162 ns0 = __floats2bfloat162_rn(fmaf(uf.x, b0, f0.x * g0), fmaf(uf.y, b0, f0.y * g0));
+                __nv_bfloat162 ns1 = __floats2bfloat162_rn(fmaf(uf.x, b1, f1.x * g1), fmaf(uf.y, b1, f1.y * g1));
+                __nv_bfloat162 ns2 = __floats2bfloat162_rn(fmaf(uf.x, b2, f2.x * g2), fmaf(uf.y, b2, f2.y * g2));
+                o0w[w] = *reinterpret_cast<const uint32_t*>(&ns0);
+                o1w[w] = *reinterpret_cast<const uint32_t*>(&ns1);
+                o2w[w] = *reinterpret_cast<const uint32_t*>(&ns2);
+
+                float2 n0f = __bfloat1622float2(ns0);
+                float2 n1f = __bfloat1622float2(ns1);
+                float2 n2f = __bfloat1622float2(ns2);
+                float mx = __bfloat162float(__float2bfloat16_rn(fmaf(a0, n0f.x, fmaf(a1, n1f.x, a2 * n2f.x))));
+                float my = __bfloat162float(__float2bfloat16_rn(fmaf(a0, n0f.y, fmaf(a1, n1f.y, a2 * n2f.y))));
+                mf_reg[2 * w + 0] = mx;
+                mf_reg[2 * w + 1] = my;
+                sum_sq = fmaf(mx, mx, fmaf(my, my, sum_sq));
+            }
+            st_wr_u4(s0_u4 + tid, make_uint4(o0w[0], o0w[1], o0w[2], o0w[3]), T);
+            st_wr_u4(s1_u4 + tid, make_uint4(o1w[0], o1w[1], o1w[2], o1w[3]), T);
+            st_wr_u4(s2_u4 + tid, make_uint4(o2w[0], o2w[1], o2w[2], o2w[3]), T);
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, offset);
+        }
+        if (lane == 0) warp_sums[warp] = sum_sq;
+        __syncthreads();
+
+        if (tid == 0) {
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 12; ++w) tot += warp_sums[w];
+            inv_rms = rsqrtf(tot / static_cast<float>(D) + eps);
+        }
+        __syncthreads();
+
+        if (tid < n_u4) {
+            const float s = inv_rms;
+            const uint4 nw = ld_nc_u4(reinterpret_cast<const uint4*>(norm_w) + tid);
+            const uint32_t nww[4] = {nw.x, nw.y, nw.z, nw.w};
+            uint32_t ow[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nww[w]));
+                __nv_bfloat162 b2 = __floats2bfloat162_rn(mf_reg[2 * w] * s * wf.x, mf_reg[2 * w + 1] * s * wf.y);
+                ow[w] = *reinterpret_cast<const uint32_t*>(&b2);
+            }
+            reinterpret_cast<uint4*>(y_row)[tid] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        }
+        return;
+    }
+
+    float mf_reg[16];
+    float sum_sq = 0.0f;
     int k = 0;
-    for (int i = tid; i < n_u4; i += 256) {
-        const uint4 v0 = s0_u4[i];
-        const uint4 v1 = s1_u4[i];
-        const uint4 v2 = s2_u4[i];
+    for (int i = tid; i < n_u4; i += blockDim.x) {
+        const uint4 v0 = ld_wr_u4(s0_u4 + i, T);
+        const uint4 v1 = ld_wr_u4(s1_u4 + i, T);
+        const uint4 v2 = ld_wr_u4(s2_u4 + i, T);
         const uint4 uv = u_u4[i];
         const uint4 ev = e_u4 ? e_u4[i] : make_uint4(0, 0, 0, 0);
         const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
@@ -514,22 +935,21 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
             mf_reg[k++] = my;
             sum_sq = fmaf(mx, mx, fmaf(my, my, sum_sq));
         }
-        s0_u4[i] = make_uint4(o0w[0], o0w[1], o0w[2], o0w[3]);
-        s1_u4[i] = make_uint4(o1w[0], o1w[1], o1w[2], o1w[3]);
-        s2_u4[i] = make_uint4(o2w[0], o2w[1], o2w[2], o2w[3]);
+        st_wr_u4(s0_u4 + i, make_uint4(o0w[0], o0w[1], o0w[2], o0w[3]), T);
+        st_wr_u4(s1_u4 + i, make_uint4(o1w[0], o1w[1], o1w[2], o1w[3]), T);
+        st_wr_u4(s2_u4 + i, make_uint4(o2w[0], o2w[1], o2w[2], o2w[3]), T);
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, offset);
     }
-    __shared__ float warp_sums[8];
     if (lane == 0) warp_sums[warp] = sum_sq;
     __syncthreads();
 
-    __shared__ float inv_rms;
     if (tid == 0) {
         float tot = 0.0f;
-        for (int w = 0; w < 8; ++w) tot += warp_sums[w];
+        const int nwarps = blockDim.x >> 5;
+        for (int w = 0; w < nwarps; ++w) tot += warp_sums[w];
         inv_rms = rsqrtf(tot / static_cast<float>(D) + eps);
     }
     __syncthreads();
@@ -538,7 +958,7 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
     const uint4* nw_u4 = reinterpret_cast<const uint4*>(norm_w);
     uint4* y_u4 = reinterpret_cast<uint4*>(y_row);
     k = 0;
-    for (int i = tid; i < n_u4; i += 256) {
+    for (int i = tid; i < n_u4; i += blockDim.x) {
         const uint4 nw = ld_nc_u4(nw_u4 + i);
         const uint32_t nww[4] = {nw.x, nw.y, nw.z, nw.w};
         uint32_t ow[4];
@@ -554,12 +974,259 @@ __global__ void wide_residual_write_and_read_rmsnorm_kernel(
 }
 
 // ============================================================================
+// 4d. Fused Wide-Residual Write + Next DUAL Read + RMSNorm (for SHORTCUT_MOE_* boundaries!)
+//     Fuses block i's wide_residual_write_bf16 + block i+1's wide_residual_dual_read_rmsnorm!
+//     Eliminates a full 75.5 MB DRAM pass of d_streams_ at every SHORTCUT_MOE_* boundary!
+//     Supports BOTH blockDim.x == 384 (1 uint4/thread, mfa/mfb[8]) AND blockDim.x == 256!
+//     Grid = (T), Block = 256 or 384 threads
+// ============================================================================
+__global__ void wide_residual_write_and_dual_read_rmsnorm_kernel(
+    __nv_bfloat16* __restrict__ streams,              // [T, 3, D] in/out
+    const __nv_bfloat16* __restrict__ update,         // [T, D]
+    const __nv_bfloat16* __restrict__ extra_update,   // [T, D] or nullptr
+    const __nv_bfloat16* __restrict__ write_logit,    // [3]
+    const __nv_bfloat16* __restrict__ retention_logit,// [3]
+    float max_forget,                                 // 0.1f
+    const __nv_bfloat16* __restrict__ read_logit_a,   // [3] (next shortcut)
+    const __nv_bfloat16* __restrict__ norm_w_a,       // [D]
+    __nv_bfloat16* __restrict__ Y_out_a,              // [T, D]
+    const __nv_bfloat16* __restrict__ read_logit_b,   // [3] (next attention/GDP)
+    const __nv_bfloat16* __restrict__ norm_w_b,       // [D]
+    __nv_bfloat16* __restrict__ Y_out_b,              // [T, D]
+    int D,
+    float eps,
+    int T) {
+
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float beta[3], gamma[3], alpha_a[3], alpha_b[3];
+    if (tid < 3) {
+        float wl = __bfloat162float(write_logit[tid]);
+        float rl = __bfloat162float(retention_logit[tid]);
+        float la = __bfloat162float(read_logit_a[tid]);
+        float lb = __bfloat162float(read_logit_b[tid]);
+        beta[tid]    = 2.0f / (1.0f + expf(-wl));
+        gamma[tid]   = 1.0f - max_forget / (1.0f + expf(rl));
+        alpha_a[tid] = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-la))));
+        alpha_b[tid] = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-lb))));
+    }
+    __syncthreads();
+
+    __nv_bfloat16* s0 = streams + (static_cast<size_t>(t) * 3 + 0) * D;
+    __nv_bfloat16* s1 = streams + (static_cast<size_t>(t) * 3 + 1) * D;
+    __nv_bfloat16* s2 = streams + (static_cast<size_t>(t) * 3 + 2) * D;
+    const __nv_bfloat16* u_row = update + static_cast<size_t>(t) * D;
+    const __nv_bfloat16* e_row = extra_update ? (extra_update + static_cast<size_t>(t) * D) : nullptr;
+    __nv_bfloat16* ya_row = Y_out_a + static_cast<size_t>(t) * D;
+    __nv_bfloat16* yb_row = Y_out_b + static_cast<size_t>(t) * D;
+
+    const float b0 = beta[0], b1 = beta[1], b2 = beta[2];
+    const float g0 = gamma[0], g1 = gamma[1], g2 = gamma[2];
+    const float aa0 = alpha_a[0], aa1 = alpha_a[1], aa2 = alpha_a[2];
+    const float ab0 = alpha_b[0], ab1 = alpha_b[1], ab2 = alpha_b[2];
+
+    const int n_u4 = D >> 3;
+    uint4* s0_u4 = reinterpret_cast<uint4*>(s0);
+    uint4* s1_u4 = reinterpret_cast<uint4*>(s1);
+    uint4* s2_u4 = reinterpret_cast<uint4*>(s2);
+    const uint4* u_u4 = reinterpret_cast<const uint4*>(u_row);
+    const uint4* e_u4 = e_row ? reinterpret_cast<const uint4*>(e_row) : nullptr;
+
+    __shared__ float ws_a[12], ws_b[12];
+    __shared__ float inv_a, inv_b;
+
+    if (blockDim.x == 384 && D <= 3072) {
+        float mfa[8], mfb[8];
+        float sq_a = 0.0f, sq_b = 0.0f;
+        if (tid < n_u4) {
+            const uint4 v0 = ld_wr_u4(s0_u4 + tid, T);
+            const uint4 v1 = ld_wr_u4(s1_u4 + tid, T);
+            const uint4 v2 = ld_wr_u4(s2_u4 + tid, T);
+            const uint4 uv = u_u4[tid];
+            const uint4 ev = e_u4 ? e_u4[tid] : make_uint4(0, 0, 0, 0);
+            const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
+            const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
+            const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
+            const uint32_t uw[4]  = {uv.x, uv.y, uv.z, uv.w};
+            const uint32_t ew[4]  = {ev.x, ev.y, ev.z, ev.w};
+            uint32_t o0w[4], o1w[4], o2w[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a0w[w]));
+                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a1w[w]));
+                float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a2w[w]));
+                float2 uf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uw[w]));
+                if (e_u4 != nullptr) {
+                    float2 ef = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ew[w]));
+                    uf.x += ef.x; uf.y += ef.y;
+                }
+                __nv_bfloat162 ns0 = __floats2bfloat162_rn(fmaf(uf.x, b0, f0.x * g0), fmaf(uf.y, b0, f0.y * g0));
+                __nv_bfloat162 ns1 = __floats2bfloat162_rn(fmaf(uf.x, b1, f1.x * g1), fmaf(uf.y, b1, f1.y * g1));
+                __nv_bfloat162 ns2 = __floats2bfloat162_rn(fmaf(uf.x, b2, f2.x * g2), fmaf(uf.y, b2, f2.y * g2));
+                o0w[w] = *reinterpret_cast<const uint32_t*>(&ns0);
+                o1w[w] = *reinterpret_cast<const uint32_t*>(&ns1);
+                o2w[w] = *reinterpret_cast<const uint32_t*>(&ns2);
+
+                float2 n0f = __bfloat1622float2(ns0);
+                float2 n1f = __bfloat1622float2(ns1);
+                float2 n2f = __bfloat1622float2(ns2);
+                float max_ = __bfloat162float(__float2bfloat16_rn(fmaf(aa0, n0f.x, fmaf(aa1, n1f.x, aa2 * n2f.x))));
+                float may_ = __bfloat162float(__float2bfloat16_rn(fmaf(aa0, n0f.y, fmaf(aa1, n1f.y, aa2 * n2f.y))));
+                float mbx_ = __bfloat162float(__float2bfloat16_rn(fmaf(ab0, n0f.x, fmaf(ab1, n1f.x, ab2 * n2f.x))));
+                float mby_ = __bfloat162float(__float2bfloat16_rn(fmaf(ab0, n0f.y, fmaf(ab1, n1f.y, ab2 * n2f.y))));
+                mfa[2 * w + 0] = max_; mfb[2 * w + 0] = mbx_;
+                mfa[2 * w + 1] = may_; mfb[2 * w + 1] = mby_;
+                sq_a = fmaf(max_, max_, fmaf(may_, may_, sq_a));
+                sq_b = fmaf(mbx_, mbx_, fmaf(mby_, mby_, sq_b));
+            }
+            st_wr_u4(s0_u4 + tid, make_uint4(o0w[0], o0w[1], o0w[2], o0w[3]), T);
+            st_wr_u4(s1_u4 + tid, make_uint4(o1w[0], o1w[1], o1w[2], o1w[3]), T);
+            st_wr_u4(s2_u4 + tid, make_uint4(o2w[0], o2w[1], o2w[2], o2w[3]), T);
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sq_a += __shfl_xor_sync(0xFFFFFFFFu, sq_a, offset);
+            sq_b += __shfl_xor_sync(0xFFFFFFFFu, sq_b, offset);
+        }
+        if (lane == 0) { ws_a[warp] = sq_a; ws_b[warp] = sq_b; }
+        __syncthreads();
+
+        if (tid == 0) {
+            float ta = 0.0f, tb = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 12; ++w) { ta += ws_a[w]; tb += ws_b[w]; }
+            inv_a = rsqrtf(ta / static_cast<float>(D) + eps);
+            inv_b = rsqrtf(tb / static_cast<float>(D) + eps);
+        }
+        __syncthreads();
+
+        if (tid < n_u4) {
+            const float sa = inv_a, sb = inv_b;
+            const uint4 nwa = ld_nc_u4(reinterpret_cast<const uint4*>(norm_w_a) + tid);
+            const uint4 nwb = ld_nc_u4(reinterpret_cast<const uint4*>(norm_w_b) + tid);
+            const uint32_t wa_arr[4] = {nwa.x, nwa.y, nwa.z, nwa.w};
+            const uint32_t wb_arr[4] = {nwb.x, nwb.y, nwb.z, nwb.w};
+            uint32_t oa[4], ob[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wa_arr[w]));
+                float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb_arr[w]));
+                __nv_bfloat162 ba = __floats2bfloat162_rn(mfa[2 * w] * sa * fa.x, mfa[2 * w + 1] * sa * fa.y);
+                __nv_bfloat162 bb = __floats2bfloat162_rn(mfb[2 * w] * sb * fb.x, mfb[2 * w + 1] * sb * fb.y);
+                oa[w] = *reinterpret_cast<const uint32_t*>(&ba);
+                ob[w] = *reinterpret_cast<const uint32_t*>(&bb);
+            }
+            reinterpret_cast<uint4*>(ya_row)[tid] = make_uint4(oa[0], oa[1], oa[2], oa[3]);
+            reinterpret_cast<uint4*>(yb_row)[tid] = make_uint4(ob[0], ob[1], ob[2], ob[3]);
+        }
+        return;
+    }
+
+    float mfa[16], mfb[16];
+    float sq_a = 0.0f, sq_b = 0.0f;
+    int k = 0;
+    for (int i = tid; i < n_u4; i += blockDim.x) {
+        const uint4 v0 = ld_wr_u4(s0_u4 + i, T);
+        const uint4 v1 = ld_wr_u4(s1_u4 + i, T);
+        const uint4 v2 = ld_wr_u4(s2_u4 + i, T);
+        const uint4 uv = u_u4[i];
+        const uint4 ev = e_u4 ? e_u4[i] : make_uint4(0, 0, 0, 0);
+        const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
+        const uint32_t a1w[4] = {v1.x, v1.y, v1.z, v1.w};
+        const uint32_t a2w[4] = {v2.x, v2.y, v2.z, v2.w};
+        const uint32_t uw[4]  = {uv.x, uv.y, uv.z, uv.w};
+        const uint32_t ew[4]  = {ev.x, ev.y, ev.z, ev.w};
+        uint32_t o0w[4], o1w[4], o2w[4];
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a0w[w]));
+            float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a1w[w]));
+            float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a2w[w]));
+            float2 uf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uw[w]));
+            if (e_u4 != nullptr) {
+                float2 ef = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ew[w]));
+                uf.x += ef.x; uf.y += ef.y;
+            }
+            __nv_bfloat162 ns0 = __floats2bfloat162_rn(fmaf(uf.x, b0, f0.x * g0), fmaf(uf.y, b0, f0.y * g0));
+            __nv_bfloat162 ns1 = __floats2bfloat162_rn(fmaf(uf.x, b1, f1.x * g1), fmaf(uf.y, b1, f1.y * g1));
+            __nv_bfloat162 ns2 = __floats2bfloat162_rn(fmaf(uf.x, b2, f2.x * g2), fmaf(uf.y, b2, f2.y * g2));
+            o0w[w] = *reinterpret_cast<const uint32_t*>(&ns0);
+            o1w[w] = *reinterpret_cast<const uint32_t*>(&ns1);
+            o2w[w] = *reinterpret_cast<const uint32_t*>(&ns2);
+
+            float2 n0f = __bfloat1622float2(ns0);
+            float2 n1f = __bfloat1622float2(ns1);
+            float2 n2f = __bfloat1622float2(ns2);
+            float max_ = __bfloat162float(__float2bfloat16_rn(fmaf(aa0, n0f.x, fmaf(aa1, n1f.x, aa2 * n2f.x))));
+            float may_ = __bfloat162float(__float2bfloat16_rn(fmaf(aa0, n0f.y, fmaf(aa1, n1f.y, aa2 * n2f.y))));
+            float mbx_ = __bfloat162float(__float2bfloat16_rn(fmaf(ab0, n0f.x, fmaf(ab1, n1f.x, ab2 * n2f.x))));
+            float mby_ = __bfloat162float(__float2bfloat16_rn(fmaf(ab0, n0f.y, fmaf(ab1, n1f.y, ab2 * n2f.y))));
+            mfa[k] = max_; mfb[k] = mbx_; ++k;
+            mfa[k] = may_; mfb[k] = mby_; ++k;
+            sq_a = fmaf(max_, max_, fmaf(may_, may_, sq_a));
+            sq_b = fmaf(mbx_, mbx_, fmaf(mby_, mby_, sq_b));
+        }
+        st_wr_u4(s0_u4 + i, make_uint4(o0w[0], o0w[1], o0w[2], o0w[3]), T);
+        st_wr_u4(s1_u4 + i, make_uint4(o1w[0], o1w[1], o1w[2], o1w[3]), T);
+        st_wr_u4(s2_u4 + i, make_uint4(o2w[0], o2w[1], o2w[2], o2w[3]), T);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sq_a += __shfl_xor_sync(0xFFFFFFFFu, sq_a, offset);
+        sq_b += __shfl_xor_sync(0xFFFFFFFFu, sq_b, offset);
+    }
+    if (lane == 0) { ws_a[warp] = sq_a; ws_b[warp] = sq_b; }
+    __syncthreads();
+
+    if (tid == 0) {
+        float ta = 0.0f, tb = 0.0f;
+        const int nwarps = blockDim.x >> 5;
+        for (int w = 0; w < nwarps; ++w) { ta += ws_a[w]; tb += ws_b[w]; }
+        inv_a = rsqrtf(ta / static_cast<float>(D) + eps);
+        inv_b = rsqrtf(tb / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+
+    const float sa = inv_a, sb = inv_b;
+    const uint4* nwa_u4 = reinterpret_cast<const uint4*>(norm_w_a);
+    const uint4* nwb_u4 = reinterpret_cast<const uint4*>(norm_w_b);
+    uint4* ya_u4 = reinterpret_cast<uint4*>(ya_row);
+    uint4* yb_u4 = reinterpret_cast<uint4*>(yb_row);
+    k = 0;
+    for (int i = tid; i < n_u4; i += blockDim.x) {
+        const uint4 nwa = ld_nc_u4(nwa_u4 + i);
+        const uint4 nwb = ld_nc_u4(nwb_u4 + i);
+        const uint32_t wa_arr[4] = {nwa.x, nwa.y, nwa.z, nwa.w};
+        const uint32_t wb_arr[4] = {nwb.x, nwb.y, nwb.z, nwb.w};
+        uint32_t oa[4], ob[4];
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wa_arr[w]));
+            float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb_arr[w]));
+            __nv_bfloat162 ba = __floats2bfloat162_rn(mfa[k] * sa * fa.x, mfa[k + 1] * sa * fa.y);
+            __nv_bfloat162 bb = __floats2bfloat162_rn(mfb[k] * sb * fb.x, mfb[k + 1] * sb * fb.y);
+            oa[w] = *reinterpret_cast<const uint32_t*>(&ba);
+            ob[w] = *reinterpret_cast<const uint32_t*>(&bb);
+            k += 2;
+        }
+        ya_u4[i] = make_uint4(oa[0], oa[1], oa[2], oa[3]);
+        yb_u4[i] = make_uint4(ob[0], ob[1], ob[2], ob[3]);
+    }
+}
+
+// ============================================================================
 // 5. 3-Stream Wide Residual Write (in-place on streams, exact SPEC.md §5.1)
 //    beta_s  = 2.0 * sigmoid(f32(write_logit[s]))
 //    gamma_s = 1.0 - max_forget * sigmoid(-f32(retention_logit[s]))
 //    u = f32(update) + (extra_update ? f32(extra_update) : 0)
 //    X'[t, s] = cast_bf16(gamma_s * f32(X[t, s]) + beta_s * u)
-//    Grid = (T), Block = 256 threads
+//    Supports BOTH blockDim.x == 384 (1 uint4/thread) AND blockDim.x == 256,
+//    with evict-first ld_cs_u4 / st_cs_u4 on streams!
+//    Grid = (T), Block = 256 or 384 threads
 // ============================================================================
 __global__ void wide_residual_write_bf16_kernel(
     __nv_bfloat16* __restrict__ streams,              // [T, 3, D] in/out
@@ -602,9 +1269,9 @@ __global__ void wide_residual_write_bf16_kernel(
         const uint4* u_u4 = reinterpret_cast<const uint4*>(u_row);
         const uint4* e_u4 = e_row ? reinterpret_cast<const uint4*>(e_row) : nullptr;
         for (int i = tid; i < n_u4; i += blockDim.x) {
-            const uint4 v0 = s0_u4[i];
-            const uint4 v1 = s1_u4[i];
-            const uint4 v2 = s2_u4[i];
+            const uint4 v0 = ld_wr_u4(s0_u4 + i, T);
+            const uint4 v1 = ld_wr_u4(s1_u4 + i, T);
+            const uint4 v2 = ld_wr_u4(s2_u4 + i, T);
             const uint4 uv = u_u4[i];
             const uint4 ev = e_u4 ? e_u4[i] : make_uint4(0, 0, 0, 0);
             const uint32_t a0w[4] = {v0.x, v0.y, v0.z, v0.w};
@@ -630,9 +1297,9 @@ __global__ void wide_residual_write_bf16_kernel(
                 o1w[w] = *reinterpret_cast<const uint32_t*>(&ns1);
                 o2w[w] = *reinterpret_cast<const uint32_t*>(&ns2);
             }
-            s0_u4[i] = make_uint4(o0w[0], o0w[1], o0w[2], o0w[3]);
-            s1_u4[i] = make_uint4(o1w[0], o1w[1], o1w[2], o1w[3]);
-            s2_u4[i] = make_uint4(o2w[0], o2w[1], o2w[2], o2w[3]);
+            st_wr_u4(s0_u4 + i, make_uint4(o0w[0], o0w[1], o0w[2], o0w[3]), T);
+            st_wr_u4(s1_u4 + i, make_uint4(o1w[0], o1w[1], o1w[2], o1w[3]), T);
+            st_wr_u4(s2_u4 + i, make_uint4(o2w[0], o2w[1], o2w[2], o2w[3]), T);
         }
     } else {
         for (int d = tid; d < D; d += blockDim.x) {

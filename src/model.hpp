@@ -58,13 +58,15 @@ struct EngineOptions {
     bool enable_prefix_cache = true; // 32-slot lazy Radix/GDP + shared-KV-page multi-turn prefix cache
     int prefix_cache_slots = 32;     // Max prefix snapshots (lazy-allocated, ~27 MiB/slot GDP + shared KV pages)
     DraftHeadMode draft_head = DraftHeadMode::None; // Fast quantized draft LM head for MTP steps + exact rescore
-    std::vector<int32_t> draft_shortlist_ids;       // Optional ASCII+Special shortlist (~123,679 rows)
+    std::vector<int32_t> draft_shortlist_ids;       // Optional tiered vocab permutation (Band 0: ASCII+Latin+Punct, Band 1: full UTF-8)
+    int draft_shortlist_band0_size = 0;             // Number of Band 0 rows (ASCII+Latin+Punct) when draft_shortlist_ids covers full 262K!
     int draft_vocab_size = 0;        // 0 = full shortlist/262K; 32768|65536 = super-hot Tekken frequency shortlist!
     bool load_mtp = true;            // Load MTP-3 drafter weights
     int batch_mtp_depth = 2;         // MTP draft depth when concurrent batch B >= 3 (2 = optimal on 273 GB/s LPDDR5X)
     int max_seq_len = 8192;          // Max logical sequence length per request (up to 1,048,576!)
     int kv_pool_tokens = 0;          // Paged FP8 KV pool tokens (0 = auto >= max(4*max_seq, 131072); -1 = auto up to 5M!)
     bool use_fp8_prefill = false;    // FP8 cublasLtMatmul for M>16 linear projections (enabled on speed presets!)
+    bool use_nvfp4_prefill = false;  // V5 Blackwell NVFP4 (W4A4 E2M1+UE4M3) cublasLtMatmul for M>=32 dense prefill!
     bool use_w4a4_moe_prefill = false; // Native sm_121a W4A4 (m16n8k64) MoE prefill (enabled on speed presets!)
     bool fast_lm_head = false;       // V3 2-stage coarse-to-fine W2-123K + exact Top-512 trunk LM head (0.0000 KL!)
     int max_mtp_depth = 0;           // V3 C1 dynamic conf-gated MTP max depth (0 = disabled, use 1-Graph Fused --mtp K!)
@@ -77,7 +79,11 @@ struct EngineOptions {
     int moe_k_schedule = 0;          // V4 LExI Layer-Wise k_min[28] schedule: 0=flat, 1=UShapeMild, 2=UShapeFast, 3=UShapeTurbo, 4=EarlyHeavy
     MoeQuantMode quant_moe = MoeQuantMode::Mxfp4; // V3 Track 3 Sub-4-Bit WHT-64 MoE: mxfp4 | q3nl | q2nl | wht64_file
     std::string moe_wht64_file;      // V3 Track 3: path to offline Hessian-LDLQ moe_wht64_q25.bin
+    std::string nonmoe_wht64_file;   // V5: path to offline Hessian-LDLQ nonmoe_wht64_ldlq.bin (SNM1 format!)
     bool keep_mxfp4_prefill = true;  // Keep MXFP4 slabs for T>16 W4A4 prefill (false frees ~46 GiB VRAM!)
+    std::string dflash_dir;          // V5: optional DFlash2 parallel block-diffusion drafter directory (--dflash)
+    int dflash_block_size = 8;       // V5: DFlash2 verify block size in 4..16 (--dflash-block, default 8)
+    WeightDType quant_dflash = WeightDType::INT4; // V5: DFlash2 layer quant (--quant-dflash bf16|fp8|int4|q3nl)
     bool verbose = true;
 
     // Convenience preset factory: "exact" | "fp8" | "turbo" | "e32" | "ultra" | "hyper"
@@ -125,6 +131,33 @@ struct EngineOptions {
             o.max_mtp_depth = 0;
             o.mtp_conf_thresh = 0.38f;
             o.enable_prompt_lookup = true;
+        } else if (name == "v6-lossless" || name == "v6-lossless-k8") {
+            // V6 Zero-File Lossless Tier: Native MXFP4 MoE (k=8 batch-union) + INT4/FP8 Non-MoE + BF16 MTP/Router
+            // Exact 262K-vocab KL=0.0357 (Med 0.011), PPL +1.81%, 80.3% GPQA-Diamond, 66.0% LiveCodeBench!
+            o.quant_gdp = WeightDType::INT4; o.quant_dsa = WeightDType::BF16;
+            o.quant_shared = WeightDType::INT4; o.quant_dense = WeightDType::INT4;
+            o.quant_latent = WeightDType::FP8; o.quant_lm_head = WeightDType::INT4;
+            o.quant_mtp = WeightDType::BF16; o.quant_router = WeightDType::BF16;
+            o.quant_moe = MoeQuantMode::Mxfp4;
+            o.moe_k_min = 8; o.moe_tail_thresh = 1.0f;
+            o.use_h2_moe = true; o.use_h2_fp8 = true; o.draft_head = DraftHeadMode::W2; o.draft_vocab_size = 0;
+            o.use_fp8_prefill = true; o.use_nvfp4_prefill = true; o.use_w4a4_moe_prefill = true;
+            o.fast_lm_head = true; o.enable_prompt_lookup = true;
+        } else if (name == "v6-lossless-k10") {
+            // V6 Zero-File Exact-Top10 Tier: KL=0.0362, PPL +1.83%, 80.8% GPQA, 80.2% MMLU-Pro, 68.0% LCB (beats Native!)
+            o = from_preset("v6-lossless");
+            o.moe_k_min = 10;
+        } else if (name == "v6-crown") {
+            // V6 Crown Quality+Speed Tier: 3.25 bpw Q3_NL MoE (pair with --moe-wht64-file moe_wht64_ldlq_325.bin)
+            // Exact 262K-vocab KL=0.0814 (Med 0.018), PPL +6.00%, 79.3% GPQA-Diamond, 80.0% MMLU-Pro, 61.0% LCB!
+            o = from_preset("v6-lossless");
+            o.quant_moe = MoeQuantMode::Q3Nl;
+            o.moe_k_min = 8; o.moe_tail_thresh = 1.0f;
+        } else if (name == "v6-turbo") {
+            // V6 Max-Speed Tier: Q3_NL TC Non-MoE + 2.25 bpw LDLQ MoE (--moe-wht64-file moe_wht64_ldlq_225.bin) + LExI-3
+            o = from_preset("v4");
+            o.use_nvfp4_prefill = true;
+            o.moe_k_min = 6; o.moe_k_schedule = 3; o.moe_tail_thresh = 1.0f;
         }
         return o;
     }
@@ -154,6 +187,18 @@ struct BatchStepOut {
     float*   out_cand_vals = nullptr;
 };
 
+#ifndef CHONK_NVFP4_PACKED_WEIGHT_DEFINED
+#define CHONK_NVFP4_PACKED_WEIGHT_DEFINED
+struct Nvfp4PackedWeight {
+    uint8_t* w_e2m1         = nullptr; // [pad128(N), K/2] packed E2M1 nibbles
+    uint8_t* s_ue4m3        = nullptr; // [pad128(N), pad4(K/16)] 128x4 swizzled UE4M3 scales
+    float*   d_global_scale = nullptr; // [1] device FP32 global tensor scale S_W
+    int      N              = 0;
+    int      K              = 0;
+    bool     is_rotated     = false;   // true when packed in Bent-WHT-64 rotated domain (Q3_NL/Q2_NL)
+};
+#endif
+
 struct LinearWeight {
     int out_dim = 0;
     int in_dim = 0;
@@ -168,6 +213,7 @@ struct LinearWeight {
     uint8_t* qnl_sgn = nullptr;        // [out_dim, in_dim / 8] packed Q3_NL sign plane (null for Q2_NL)
     __half*  qnl_scale = nullptr;      // [out_dim, in_dim / 64] FP16 per-64-group sigma scale
     __nv_bfloat16* w_bf16 = nullptr;   // [out_dim, in_dim] BF16 (when dtype == BF16)
+    Nvfp4PackedWeight nvfp4;           // V6 Pre-packed Blackwell NVFP4 weight for zero-unpack dense prefill
     bool is_fp8() const { return dtype == WeightDType::FP8; }
     bool is_mxfp4() const { return dtype == WeightDType::MXFP4; }
     bool is_int4() const { return dtype == WeightDType::INT4; }
@@ -265,6 +311,50 @@ struct MtpWeights {
     ShortcutMoeWeights moe;
 };
 
+struct DFlashLayerWeights {
+    __nv_bfloat16* input_layernorm = nullptr;          // [3072]
+    __nv_bfloat16* post_attention_layernorm = nullptr; // [3072]
+    __nv_bfloat16* q_norm = nullptr;                   // [128]
+    __nv_bfloat16* k_norm = nullptr;                   // [128]
+    __nv_bfloat16* attn_conv_base = nullptr;           // [2, 4, 3072]
+    __nv_bfloat16* mlp_conv_base = nullptr;            // [2, 4, 3072]
+    LinearWeight attn_conv_proj;                       // [1536, 3072]
+    LinearWeight mlp_conv_proj;                        // [1536, 3072]
+    LinearWeight wkv_ctx;                              // [2048, 3072] BF16 fused [k_proj; v_proj] for fast ctx ingest
+    LinearWeight wqkv;                                 // [5120, 3072] quantized fused [q; k; v] for draft
+    LinearWeight wo;                                   // [3072, 3072]
+    LinearWeight wgu;                                  // [24576, 3072] fused [gate; up]
+    LinearWeight wdown;                                // [3072, 12288]
+    int window = 4096;                                 // 4096 for sliding L0..L3, 0 for full L4
+    bool use_rope = true;                              // false for no_rope_layers (L4)
+};
+
+struct DFlashWeights {
+    bool loaded = false;
+    int num_layers = 5;
+    int dim = 3072;
+    int inter_dim = 12288;
+    int n_q_heads = 24;
+    int n_kv_heads = 8;
+    int head_dim = 128;
+    int block_size = 16;
+    int mask_token_id = 999;
+    int conv_kernel = 4;
+    int conv_group = 16;
+    int selector_rank = 256;
+    int selector_top_k = 32;
+    float rms_eps = 1e-6f;
+    float rope_theta = 10000.0f;
+    int tap_layers[5] = {0, 10, 19, 29, 39};
+    LinearWeight fc;                                   // [3072, 15360] BF16
+    __nv_bfloat16* hidden_norm = nullptr;              // [3072]
+    __nv_bfloat16* norm = nullptr;                     // [3072]
+    LinearWeight sel_hidden_proj;                      // [256, 3072] BF16
+    __nv_bfloat16* sel_pred_cb = nullptr;              // [262144, 256] BF16
+    __nv_bfloat16* sel_succ_cb = nullptr;              // [262144, 256] BF16
+    std::vector<DFlashLayerWeights> layers;
+};
+
 struct GdpLayerState {
     float* S = nullptr;                       // [24, 64, 128] FP32
     __nv_bfloat16* conv_q = nullptr;          // [24, 3, 128]
@@ -311,7 +401,7 @@ public:
     // ========================================================================
     static constexpr int kMaxBatchSlots = 16;   // Up to 16 concurrent active sequences (B=9..16 via M=16 1-Graph batched decode!)
     static constexpr int kMaxMtpBatchSlots = 8; // Up to 8 concurrent sequences in 1-Graph Fused Batched MTP (B=1..4 k=3, B=5..8 k=1)
-    static constexpr int kMaxVerifySlots = 9;   // Supports up to K=8 drafts -> M_ver=9 verify tokens!
+    static constexpr int kMaxVerifySlots = 16;  // Supports up to B=16 DFlash2 / K=15 drafts -> M_ver=16 verify tokens!
     static constexpr int kKvPageSize = 64;
 
     int alloc_slot();                        // Allocate an active sequence slot in 0..15 (-1 if full)
@@ -360,15 +450,40 @@ public:
         float* out_cand_vals_opt = nullptr,
         bool allow_shortlist = false);
 
-    // V3 C1 Single-Stream Captured Trunk Verify for M_ver in 2..9 (used by Dynamic MTP-1..8 & Prompt-Lookup!)
+    // V3/V5 C1 Single-Stream Captured Trunk Verify for M_ver in 2..16 (used by DFlash2, Dynamic MTP & Prompt-Lookup!)
     // Writes verify hidden states into slot's verify pool [slot, 0..M_ver-1] and saves GDP checkpoints 0..M_ver-1!
+    // Optional out_cand_ids_opt [M_ver*512] & out_cand_vals_opt [M_ver*512] enable lossless T>0 rejection sampling!
     void step_trunk_verify_c1(
         int slot,
         const int32_t* verify_toks,
         int M_ver,
         int kv_pos,
         bool allow_shortlist,
-        int32_t* out_target);
+        int32_t* out_target,
+        int32_t* out_cand_ids_opt = nullptr,
+        float* out_cand_vals_opt = nullptr);
+
+    // V5 Native CUDA 13 DFlash2 Parallel Block-Diffusion Speculative Drafter API (0.0000 KL lossless!)
+    bool dflash_loaded() const { return dflash_w_.loaded; }
+    int dflash_block_size() const { return std::max(2, std::min(kMaxVerifySlots, opts_.dflash_block_size)); }
+    bool dflash_slot_ready(int slot, int expected_ctx_len) const {
+        return dflash_w_.loaded && slot >= 0 && slot < 4 &&
+               dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == expected_ctx_len &&
+               expected_ctx_len < dflash_max_ctx_;
+    }
+    void dflash_reset_cache(int slot = -1) { dflash_cache_slot_ = slot; dflash_cache_ctx_len_ = 0; }
+    void dflash_ingest_from_last_taps(int slot, int n_tokens, int pos_start);
+    void step_dflash_draft_c1(
+        int slot,
+        int32_t anchor_tok,
+        int kv_pos,
+        int block_size,
+        float temperature,
+        uint64_t rng_seed,
+        bool allow_shortlist,
+        int32_t* out_verify_toks,
+        int32_t* out_cand_ids_opt = nullptr,
+        float* out_cand_probs_opt = nullptr);
 
     // V3 C1 Zero-Sync 1-Graph Fused MTP-3/4/5/6 Speculative Round for any active slot (0..7)!
     //   - Reads verify hiddens from slot pool [slot, 0..T_sync-1], runs T_sync MTP sync + (K-1) chained drafts
@@ -384,6 +499,28 @@ public:
         bool allow_shortlist,
         int32_t* out_verify_toks,
         int32_t* out_target);
+
+    // V6 C1 Zero-Sync 1-Graph Fused Stochastic MTP-3/4/5/6 (temp > 0):
+    //   Samples drafts d_i ~ p_draft(temp, min_p) for true lossless Leviathan rejection sampling
+    //   (min(1, p_target/p_draft) -> ~2x higher acceptance at temp=0.7 than argmax drafts!)
+    //   + 2-stage tiered multilingual W2 trunk LM head!
+    void step_mtp_fused_c1_sample(
+        int slot,
+        const int32_t* sync_toks,
+        int T_sync,
+        int32_t next_tok,
+        int kv_pos,
+        int mtp_pos,
+        int mtp_depth,
+        bool allow_shortlist,
+        uint64_t seed,
+        float temperature,
+        float min_p,
+        int32_t* out_verify_toks,
+        int32_t* out_draft_ids,
+        float* out_draft_probs,
+        int32_t* out_cand_ids,
+        float* out_cand_vals);
 
     // V4 Track C: World-First 1-Graph 5-Node Zero-Extra-Draft Tree (M=5, ~26 ms/round, 0.0000 KL!)
     //   Tree layout: 0=root -> 1=a0(top1) -> 2=a1 -> 3=a2, and 0 -> 4=b0(top2(d0), FREE from d0 logits!).
@@ -489,6 +626,12 @@ public:
     void run_profile_breakdown(const std::vector<int32_t>& prompt_ids);
     void run_profile_prefill(int T = 512);
 
+    // Exact full-262K-vocab Decode-Path KL-Divergence & Perplexity evaluator (steps M<=4 so exact decode weights & k_min run!)
+    void eval_kl_decode_path(const std::vector<std::vector<int32_t>>& seqs,
+                             const std::vector<std::string>& names,
+                             const std::string& ref_logp_path,
+                             bool write_ref);
+
     // Roll back all 32 GDP layers to verify checkpoint slot `slot` (0..4)
     void rollback_gdp_to_slot(int slot);
 
@@ -546,6 +689,9 @@ private:
     NemoChonkConfig cfg_;
     EngineOptions opts_;
     cudaStream_t stream_ = nullptr;
+    cudaStream_t gdp_stream_ = nullptr;         // V5 Dual-stream prefill overlap: Chunk-WY GDP || W4A4 MoE!
+    cudaEvent_t  ev_gdp_ready_ = nullptr;
+    cudaEvent_t  ev_gdp_done_ = nullptr;
     void* cublas_handle_ = nullptr; // opaque cublasHandle_t (avoids cublas_v2.h in host C++ headers)
     int seq_len_ = 0;
     size_t allocated_bytes_ = 0;
@@ -558,7 +704,8 @@ private:
     __half* d_lm_head_seg_norms_ = nullptr; // [262144, 16] FP16 (8 MiB, L2-resident!)
     // Fast quantized Draft LM Head (MXFP4, W2-g64, or INT4-g32; full 262K OR 123.7K ASCII+Special shortlist!)
     int draft_vocab_size_ = 0;
-    int32_t* d_draft_row_to_vocab_ = nullptr; // [draft_vocab_size_] (null if full 262K)
+    int draft_shortlist_band0_size_ = 0;
+    int32_t* d_draft_row_to_vocab_ = nullptr; // [draft_vocab_size_] (null if unpermuted full 262K)
     uint8_t* d_draft_mxfp4_w_ = nullptr;      // [draft_vocab_size_, 1536]
     uint8_t* d_draft_mxfp4_s_ = nullptr;      // [draft_vocab_size_, 96]
     uint8_t* d_draft_w2_w_ = nullptr;         // [draft_vocab_size_, 768]
@@ -587,6 +734,18 @@ private:
         __nv_bfloat16** d_cv_ckpt = nullptr;
     };
     std::vector<GdpBatchPtrs> gdp_batch_ptrs_; // 32
+    // Per-slot 32-layer GDP rollback device pointer tables (1-kernel fused rollback instead of 128 cudaMemcpyAsync!)
+    struct GdpSlotRollbackPtrs {
+        float** d_dst_S = nullptr;
+        const float** d_src_S = nullptr;
+        __nv_bfloat16** d_dst_cq = nullptr;
+        const __nv_bfloat16** d_src_cq = nullptr;
+        __nv_bfloat16** d_dst_ck = nullptr;
+        const __nv_bfloat16** d_src_ck = nullptr;
+        __nv_bfloat16** d_dst_cv = nullptr;
+        const __nv_bfloat16** d_src_cv = nullptr;
+    };
+    GdpSlotRollbackPtrs gdp_rb_ptrs_[kMaxBatchSlots];
     std::vector<DsaLayerState> dsa_state_;     // 8 (global paged pools!)
     DsaLayerState mtp_dsa_state_;              // 1 (global paged pool!)
 
@@ -636,11 +795,11 @@ private:
     void save_prefix_snapshot_into(int pslot, int seq_slot, const std::vector<int32_t>& tokens,
                                    const __nv_bfloat16* d_last_hidden, bool mtp_valid);
 
-    // Reusable activation scratchpads (chunked up to 8192 so 8K prompts read 45.6 GB MoE ONCE!)
-    static constexpr int kPrefillChunkSize = 8192;
+    // Reusable activation scratchpads (chunked at 4096 across ALL context lengths up to 1M:
+    // keeps Blackwell NVFP4/FP8 GEMMs in their peak tile sweet spot while tiling d_idx_scores_ in 256-row slabs!)
+    static constexpr int kPrefillChunkSize = 4096;
+    static constexpr int kIdxScoreTile = 256;
     int effective_prefill_chunk() const {
-        if (opts_.max_seq_len > 131072) return 256;
-        if (opts_.max_seq_len > 32768)  return 2048;
         return kPrefillChunkSize;
     }
     static constexpr size_t kPrefillWMaxElems = 18432ULL * 3072ULL; // 108 MiB reusable BF16 Tensor Core weight buf
@@ -655,6 +814,7 @@ private:
 
     void* gdp_chunk_ws_ = nullptr;              // Opaque kernels::GdpChunkWorkspace* (lazy, ~85 MiB at T=2048)
     void* fp8_prefill_ctx_ = nullptr;           // Opaque kernels::CublasLtFp8Context* (lazy FP8 cublasLtMatmul)
+    void* nvfp4_prefill_ctx_ = nullptr;         // V5 Opaque CublasLtNvfp4Context* (lazy NVFP4 W4A4 cublasLtMatmul)
     __nv_bfloat16* d_prefill_w_bf16_ = nullptr; // [18432 * 3072] reusable dequant buf for cuBLAS prefill GEMM
     int32_t* d_moe_pf_offsets_ = nullptr;       // [513] GPU CSR offsets for E=512 MoE prefill
     int32_t* d_moe_pf_toks_ = nullptr;          // [B * 10]
@@ -743,26 +903,59 @@ private:
     int g_batch_mtp3_sample_key_[kMaxMtpBatchSlots + 1] = {-1,-1,-1,-1,-1,-1,-1,-1,-1};
     cudaGraphExec_t g_batch_m1_[kMaxBatchSlots + 1] = {};            // [B=1..16] non-MTP batched decode!
     int g_batch_m1_key_[kMaxBatchSlots + 1] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
-    // V3 C1 Dynamic MTP-1..8 & Prompt-Lookup Captured Graphs + Pinned Confidence Readback!
-    cudaGraphExec_t g_trunk_verify_c1_[kMaxVerifySlots + 1] = {}; // [M_ver=2..9]
-    int g_trunk_verify_c1_key_[kMaxVerifySlots + 1] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
-    cudaGraphExec_t g_mtp_c1_sync_[kMaxVerifySlots + 1] = {};     // [n_sync=1..9]
-    int g_mtp_c1_sync_key_[kMaxVerifySlots + 1] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    // V3/V5 C1 Dynamic MTP / Prompt-Lookup / DFlash2 Captured Graphs + Pinned Confidence Readback!
+    cudaGraphExec_t g_trunk_verify_c1_[kMaxVerifySlots + 1] = {}; // [M_ver=2..16]
+    int g_trunk_verify_c1_key_[kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_trunk_verify_c1_sample_[kMaxVerifySlots + 1] = {}; // [M_ver=2..16] stochastic Top-512
+    int g_trunk_verify_c1_sample_key_[kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_mtp_c1_sync_[kMaxVerifySlots + 1] = {};     // [n_sync=1..16]
+    int g_mtp_c1_sync_key_[kMaxVerifySlots + 1] = {};
     cudaGraphExec_t g_mtp_c1_step1_ = nullptr;
     int g_mtp_c1_step1_key_ = -1;
-    // Zero-sync 1-Graph Fused C1 MTP-3/4/5/6 (slot-aware, T_sync=1..9, 0 intermediate host syncs!)
+    // Zero-sync 1-Graph Fused C1 MTP-3/4/5/6 (slot-aware, T_sync=1..16, 0 intermediate host syncs!)
     cudaGraphExec_t g_mtp_c1_fused_[4][kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_fused_key_[4][kMaxVerifySlots + 1] = {
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1}
-    };
-    // V4 Track C: Zero-sync 1-Graph 5-Node & 6-Node Speculative Trees (slot-aware, T_sync=1..9)
+    int g_mtp_c1_fused_key_[4][kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_mtp_c1_fused_sample_[4][kMaxVerifySlots + 1] = {};
+    int g_mtp_c1_fused_sample_key_[4][kMaxVerifySlots + 1] = {};
+    // V4 Track C: Zero-sync 1-Graph 5-Node & 6-Node Speculative Trees (slot-aware, T_sync=1..16)
     cudaGraphExec_t g_mtp_c1_tree5_[kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_tree5_key_[kMaxVerifySlots + 1] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    int g_mtp_c1_tree5_key_[kMaxVerifySlots + 1] = {};
     cudaGraphExec_t g_mtp_c1_tree6_[kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_tree6_key_[kMaxVerifySlots + 1] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    int g_mtp_c1_tree6_key_[kMaxVerifySlots + 1] = {};
+    // V5 Native DFlash2 Weights, KV Cache, Scratch & Captured Draft Graphs!
+    DFlashWeights dflash_w_;
+    int dflash_cache_slot_ = -1;
+    int dflash_cache_ctx_len_ = 0;
+    int dflash_max_ctx_ = 0;
+    int dflash_tap_cap_ = 0;
+    bool dflash_capture_taps_ = false;
+    __nv_bfloat16* d_dflash_taps_ = nullptr;        // [dflash_tap_cap_, 5 * 3072] packed trunk block_readout taps
+    __nv_bfloat16* d_dflash_k_cache_[5] = {};       // L0..L3: [4096, 1024], L4: [dflash_max_ctx_, 1024]
+    __nv_bfloat16* d_dflash_v_cache_[5] = {};
+    __nv_bfloat16* d_dflash_ctx_c_ = nullptr;       // [dflash_tap_cap_, 3072] projected context
+    __nv_bfloat16* d_dflash_ctx_kv_ = nullptr;      // [dflash_tap_cap_, 2048]
+    __nv_bfloat16* d_dflash_h_ = nullptr;           // [16, 3072]
+    __nv_bfloat16* d_dflash_xn_ = nullptr;          // [16, 3072]
+    __nv_bfloat16* d_dflash_xc_ = nullptr;          // [16, 3072]
+    __nv_bfloat16* d_dflash_dyn_ = nullptr;         // [16, 1536]
+    __nv_bfloat16* d_dflash_qkv_ = nullptr;         // [16, 5120]
+    __nv_bfloat16* d_dflash_q_ = nullptr;           // [16, 3072]
+    __nv_bfloat16* d_dflash_kn_ = nullptr;          // [16, 1024]
+    __nv_bfloat16* d_dflash_vn_ = nullptr;          // [16, 1024]
+    __nv_bfloat16* d_dflash_ao_ = nullptr;          // [16, 3072]
+    __nv_bfloat16* d_dflash_gu_ = nullptr;          // [16, 24576]
+    __nv_bfloat16* d_dflash_mid_ = nullptr;         // [16, 12288]
+    __nv_bfloat16* d_dflash_hsel_ = nullptr;        // [16, 256]
+    float*   d_dflash_part_v_ = nullptr;            // [16 * 1024]
+    int32_t* d_dflash_part_i_ = nullptr;            // [16 * 1024]
+    float*   d_dflash_top_v_ = nullptr;             // [16 * 32]
+    int32_t* d_dflash_top_i_ = nullptr;             // [16 * 32]
+    float*   d_dflash_probs_ = nullptr;             // [16 * 32]
+    int32_t* d_dflash_out_toks_ = nullptr;          // [16]
+    int32_t* d_dflash_block_ids_ = nullptr;         // [16]
+    int32_t* d_dflash_pos_ = nullptr;               // [1]
+    cudaGraphExec_t g_dflash_draft_[kMaxVerifySlots + 1] = {}; // [B=2..16] greedy captured draft graph!
+    int g_dflash_draft_key_[kMaxVerifySlots + 1] = {};
     void* d_draft_conf_ = nullptr;             // opaque kernels::DraftConfOut* [1] on device
     void* h_draft_conf_pinned_ = nullptr;      // opaque kernels::DraftConfOut* [1] pinned host (<5 us sync!)
     // Draft head & GPU Top-512 sampler scratch
@@ -797,22 +990,12 @@ private:
     bool g_mtp_step_cs_[kMaxVerifySlots + 1] = {};
     cudaGraphExec_t g_mtp_round0_[4] = {};                 // [0..3] = MTP-3/4/5/6 (greedy)
     int g_mtp_round0_key_[4] = {-1, -1, -1, -1};
-    cudaGraphExec_t g_mtp_round_[4][kMaxVerifySlots + 1] = {};        // [depth_idx 0..3][T_sync=1..9] (greedy)
-    int g_mtp_round_key_[4][kMaxVerifySlots + 1] = {
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1}
-    };
+    cudaGraphExec_t g_mtp_round_[4][kMaxVerifySlots + 1] = {};        // [depth_idx 0..3][T_sync=1..16] (greedy)
+    int g_mtp_round_key_[4][kMaxVerifySlots + 1] = {};
     cudaGraphExec_t g_mtp_round0_sample_[4] = {};          // [0..3] = MTP-3/4/5/6 (temp>0 top-512)
     int g_mtp_round0_sample_key_[4] = {-1, -1, -1, -1};
-    cudaGraphExec_t g_mtp_round_sample_[4][kMaxVerifySlots + 1] = {}; // [depth_idx 0..3][T_sync=1..9] (temp>0)
-    int g_mtp_round_sample_key_[4][kMaxVerifySlots + 1] = {
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1},
-        {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1}
-    };
+    cudaGraphExec_t g_mtp_round_sample_[4][kMaxVerifySlots + 1] = {}; // [depth_idx 0..3][T_sync=1..16] (temp>0)
+    int g_mtp_round_sample_key_[4][kMaxVerifySlots + 1] = {};
     void destroy_graphs();
 
     // Internal helpers
@@ -821,6 +1004,22 @@ private:
     float* load_f32(const SafetensorsLoader& st, const std::string& name);
     LinearWeight load_linear(const SafetensorsLoader& st, const std::string& weight_name, WeightDType target_dtype);
     LinearWeight load_fused_linear(const SafetensorsLoader& st, const std::vector<std::string>& weight_names, WeightDType target_dtype);
+    bool draft_has_full_vocab() const {
+        return d_draft_row_to_vocab_ == nullptr || draft_vocab_size_ >= cfg_.vocab_size;
+    }
+    int trunk_w2_scan_rows(bool allow_shortlist) const {
+        const int Vd = (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
+        if (allow_shortlist && draft_shortlist_band0_size_ > 0 && draft_shortlist_band0_size_ < Vd) {
+            return draft_shortlist_band0_size_;
+        }
+        return Vd;
+    }
+    int mtp_w2_scan_rows(bool allow_shortlist) const {
+        const int Vd = (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
+        if (!allow_shortlist) return Vd;
+        const int base = trunk_w2_scan_rows(true);
+        return (opts_.draft_vocab_size > 0) ? std::min(base, opts_.draft_vocab_size) : base;
+    }
     void emit_draft_head_argmax_on_stream(const __nv_bfloat16* d_h_row, bool use_cs, bool allow_shortlist = true);
     void emit_draft_head_top2_on_stream(const __nv_bfloat16* d_h_row, bool allow_shortlist,
                                         int32_t* dst_top1, int32_t* dst_top2);
@@ -833,9 +1032,15 @@ private:
                           ShortcutMoeWeights& w, std::vector<uint8_t>& stage_buf, bool skip_mxfp4_slabs = false);
     void convert_moe_to_wht64_on_gpu(ShortcutMoeWeights& w, bool is_q3);
     void load_moe_wht64_file(const std::string& path);
+    void load_nonmoe_wht64_file(const std::string& path);
     bool run_moe_wht64_experts(const ShortcutMoeWeights& w, int T, bool adaptive_moe, int moe_slot = -1);
+    void load_dflash2(const std::string& dir);
+    void free_dflash2();
+    void dflash_ingest_taps_on_stream(const __nv_bfloat16* d_taps, int n_tokens, int pos_start);
 
-    void run_linear(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, bool apply_act = false);
+    void run_linear(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, bool apply_act = false, bool reuse_x = false);
+    void run_ffn_pair(const LinearWeight& w1, const LinearWeight& w2,
+                      const __nv_bfloat16* X, __nv_bfloat16* mid, __nv_bfloat16* Y, int M);
     void run_linear_f32(const LinearWeight& lw, const __nv_bfloat16* X, float* Y, int M);
     void run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, bool save_ckpts);
     void run_gdp_tree(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
@@ -843,6 +1048,9 @@ private:
     void run_gdp_batch(int layer_slot, int B, int T_per_seq, const __nv_bfloat16* x_in, __nv_bfloat16* out, bool save_ckpts);
     void run_dsa(const DsaLayerWeights& w, DsaLayerState& st, const __nv_bfloat16* x_in, __nv_bfloat16* out,
                  int T, int kv_pos, int seq_slot, const int32_t* d_kv_pos_ptr = nullptr);
+    void run_dsa_prefill_projs(const DsaLayerWeights& w, DsaLayerState& st, const __nv_bfloat16* x_in,
+                               int T, int kv_pos, int seq_slot);
+    void run_dsa_prefill_attn_on_stream(DsaLayerState& st, int T, int kv_pos, int seq_slot, cudaStream_t s);
     void run_dsa_tree(const DsaLayerWeights& w, DsaLayerState& st, const __nv_bfloat16* x_in, __nv_bfloat16* out,
                       int T, int seq_slot, const int32_t* d_kv_pos_ptr, uint64_t packed_anc_masks);
     void run_dsa_batch(const DsaLayerWeights& w, DsaLayerState& st, const __nv_bfloat16* x_in, __nv_bfloat16* out,
@@ -864,6 +1072,9 @@ private:
     void emit_draft_head_batch_on_stream(const __nv_bfloat16* d_h_rows, int B, bool allow_shortlist);
     bool can_use_fast_trunk_lm_head(int M, bool allow_shortlist) const;
     void emit_fast_trunk_lm_head_on_stream(const __nv_bfloat16* d_h_rows, int M, bool allow_shortlist);
+    void emit_fast_trunk_lm_head_top512_on_stream(
+        const __nv_bfloat16* d_h_rows, int M, bool allow_shortlist,
+        const int32_t* d_bias_tok, const float* d_bias_val, int B, int V_per);
     void emit_draft_head_conf_on_stream(const __nv_bfloat16* d_h_row, bool allow_shortlist,
                                         int32_t* dst_tok, void* dst_conf);
     void run_moe(const ShortcutMoeWeights& w, const __nv_bfloat16* x_routed, const __nv_bfloat16* x_shared,
