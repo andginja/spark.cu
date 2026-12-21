@@ -403,7 +403,10 @@ void ContinuousBatchScheduler::scheduler_loop() {
                                           ? pr.prefill_ms
                                           : static_cast<double>(std::max<int64_t>(0, t_pre1 - t_pre0)) / 1000.0;
 
-            const int32_t p_len = static_cast<int32_t>(next_st->req.prompt_ids.size());
+            // Decode must continue at the length the backend really prefilled: image placeholders are expanded there.
+            const int32_t p_len = (pr.prompt_tokens > 0)
+                                      ? pr.prompt_tokens
+                                      : static_cast<int32_t>(next_st->req.prompt_ids.size());
             total_prompt_tokens_.fetch_add(static_cast<uint64_t>(p_len), std::memory_order_relaxed);
             total_cached_prefix_tokens_.fetch_add(
                 static_cast<uint64_t>(std::max<int32_t>(0, pr.cached_prefix_tokens)),
