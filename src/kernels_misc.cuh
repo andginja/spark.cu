@@ -1955,6 +1955,17 @@ __global__ void rescore_candidates_mxfp4_kernel(
     }
 }
 
+// 1-instruction Blackwell PTX LOP3: (a & b) | c (0xEA truth table) — local name avoids ODR clash with kernels_int4.cuh
+__device__ __forceinline__ uint32_t misc_lop3_and_or(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+#else
+    return (a & b) | c;
+#endif
+}
+
 __global__ void rescore_candidates_int4_g32_kernel(
     const uint8_t* __restrict__ W_int4,  // [V, 1536] packed LOP3 INT4
     const __half2* __restrict__ SM_g32,  // [V, 96] (.x = scale, .y = min)
@@ -1965,8 +1976,31 @@ __global__ void rescore_candidates_int4_g32_kernel(
     int num_cands,
     float* __restrict__ out_scores = nullptr) {
 
-    const int c_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (num_cands <= 0) return;
+
     const int lane = threadIdx.x & 31;
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int num_warps = blockDim.x >> 5;
+
+    // Cooperatively pre-scale h[3072] -> 1/32 FP16 + FP32 group-32 sums ONCE per CTA in SMEM
+    // (0-ULP bit-exact to bf16_to_half_div32_and_gsum32_kernel in kernels_int4.cuh!).
+    // Padded stride 40 halfs (80 B = 5 uint4s = 20 banks) -> 0 bank conflicts on 128-bit LDS!
+    __shared__ alignas(16) __half s_xh[96][40];
+    __shared__ float s_gsum[96];
+
+    for (int blk = warp_in_cta; blk < 96; blk += num_warps) {
+        const float v = __bfloat162float(__ldg(h + blk * 32 + lane));
+        s_xh[blk][lane] = __float2half_rn(v * 0.03125f);
+        float s = v;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, offset);
+        }
+        if (lane == 0) s_gsum[blk] = s;
+    }
+    __syncthreads();
+
+    const int c_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (c_idx >= num_cands) return;
     const int row = cand_ids[c_idx];
     if (row < 0 || row >= V) {
@@ -1976,32 +2010,128 @@ __global__ void rescore_candidates_int4_g32_kernel(
 
     const uint4* w_row = reinterpret_cast<const uint4*>(W_int4 + static_cast<size_t>(row) * 1536);
     const __half2* sm_row = SM_g32 + static_cast<size_t>(row) * 96;
-    const uint4* h8 = reinterpret_cast<const uint4*>(h);
+    const __half2 k1024 = __float2half2_rn(1024.0f);
     float acc = 0.0f;
     for (int blk = lane; blk < 96; blk += 32) {
         const uint4 wp = ld_nc_u4(w_row + blk);
         const float2 sm = __half22float2(__ldg(sm_row + blk));
+        const float sc32 = sm.x * 32.0f; // Undo 1/32 s_xh pre-scale
+        const float mn   = sm.y;
         const uint32_t words[4] = {wp.x, wp.y, wp.z, wp.w};
-        float qdot = 0.0f, xsum = 0.0f;
+        const uint4* x8_blk = reinterpret_cast<const uint4*>(s_xh[blk]);
+        __half2 bdot = __float2half2_rn(0.0f);
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const uint32_t word = words[g];
-            const uint4 xv = ld_nc_u4(h8 + blk * 4 + g);
-            const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
-            const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
-            const float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
-            const float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
-            qdot = fmaf(static_cast<float>((word      ) & 0xFu), x0.x, qdot);
-            qdot = fmaf(static_cast<float>((word >> 16) & 0xFu), x0.y, qdot);
-            qdot = fmaf(static_cast<float>((word >>  4) & 0xFu), x1.x, qdot);
-            qdot = fmaf(static_cast<float>((word >> 20) & 0xFu), x1.y, qdot);
-            qdot = fmaf(static_cast<float>((word >>  8) & 0xFu), x2.x, qdot);
-            qdot = fmaf(static_cast<float>((word >> 24) & 0xFu), x2.y, qdot);
-            qdot = fmaf(static_cast<float>((word >> 12) & 0xFu), x3.x, qdot);
-            qdot = fmaf(static_cast<float>((word >> 28) & 0xFu), x3.y, qdot);
-            xsum += (x0.x + x0.y + x1.x + x1.y + x2.x + x2.y + x3.x + x3.y);
+            const uint4 xv = x8_blk[g];
+            const uint32_t r0 = misc_lop3_and_or(word,        0x000F000Fu, 0x64006400u);
+            const uint32_t r1 = misc_lop3_and_or(word >>  4,  0x000F000Fu, 0x64006400u);
+            const uint32_t r2 = misc_lop3_and_or(word >>  8,  0x000F000Fu, 0x64006400u);
+            const uint32_t r3 = misc_lop3_and_or(word >> 12,  0x000F000Fu, 0x64006400u);
+            const __half2 w0 = __hsub2(*reinterpret_cast<const __half2*>(&r0), k1024);
+            const __half2 w1 = __hsub2(*reinterpret_cast<const __half2*>(&r1), k1024);
+            const __half2 w2 = __hsub2(*reinterpret_cast<const __half2*>(&r2), k1024);
+            const __half2 w3 = __hsub2(*reinterpret_cast<const __half2*>(&r3), k1024);
+            bdot = __hfma2(w0, *reinterpret_cast<const __half2*>(&xv.x), bdot);
+            bdot = __hfma2(w1, *reinterpret_cast<const __half2*>(&xv.y), bdot);
+            bdot = __hfma2(w2, *reinterpret_cast<const __half2*>(&xv.z), bdot);
+            bdot = __hfma2(w3, *reinterpret_cast<const __half2*>(&xv.w), bdot);
         }
-        acc = fmaf(qdot, sm.x, fmaf(xsum, sm.y, acc));
+        const float gsum = s_gsum[blk];
+        const float2 d2 = __half22float2(bdot);
+        acc = fmaf(d2.x + d2.y, sc32, fmaf(gsum, mn, acc));
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);
+    if (lane == 0) {
+        if (packed_best != nullptr) atomic_max_logit_row(packed_best, acc, row, V);
+        if (out_scores != nullptr) out_scores[c_idx] = acc;
+    }
+}
+
+// Batched M-row INT4-g32 candidate rescore kernel (replaces M sequential launches with 1 launch!)
+// Launched with dim3((num_cands + 3) / 4, M), 128 threads (4 warps/CTA = 4 candidates/CTA).
+__global__ void rescore_candidates_int4_g32_batch_kernel(
+    const uint8_t* __restrict__ W_int4,             // [V, 1536] packed LOP3 INT4
+    const __half2* __restrict__ SM_g32,             // [V, 96] (.x = scale, .y = min)
+    const __nv_bfloat16* __restrict__ h_rows,       // [M, 3072] BF16
+    const int32_t* __restrict__ cand_ids_all,       // [M, num_cands]
+    uint64_t* __restrict__ packed_best_all,         // [M] pre-zeroed (nullable)
+    int M,
+    int V,
+    int num_cands,
+    float* __restrict__ out_scores_all = nullptr) { // optional [M, num_cands]
+
+    const int m = blockIdx.y;
+    if (m >= M || num_cands <= 0) return;
+
+    const __nv_bfloat16* h = h_rows + static_cast<size_t>(m) * 3072;
+    const int32_t* cand_ids = cand_ids_all + static_cast<size_t>(m) * num_cands;
+    uint64_t* packed_best = (packed_best_all != nullptr) ? (packed_best_all + m) : nullptr;
+    float* out_scores = (out_scores_all != nullptr) ? (out_scores_all + static_cast<size_t>(m) * num_cands) : nullptr;
+
+    const int lane = threadIdx.x & 31;
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int num_warps = blockDim.x >> 5;
+
+    // Cooperatively pre-scale h[3072] -> 1/32 FP16 + FP32 group-32 sums ONCE per CTA in SMEM
+    // (0-ULP bit-exact to bf16_to_half_div32_and_gsum32_kernel in kernels_int4.cuh!).
+    // Padded stride 40 halfs (80 B = 5 uint4s = 20 banks) -> 0 bank conflicts on 128-bit LDS!
+    __shared__ alignas(16) __half s_xh[96][40];
+    __shared__ float s_gsum[96];
+
+    for (int blk = warp_in_cta; blk < 96; blk += num_warps) {
+        const float v = __bfloat162float(__ldg(h + blk * 32 + lane));
+        s_xh[blk][lane] = __float2half_rn(v * 0.03125f);
+        float s = v;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, offset);
+        }
+        if (lane == 0) s_gsum[blk] = s;
+    }
+    __syncthreads();
+
+    const int c_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (c_idx >= num_cands) return;
+    const int row = cand_ids[c_idx];
+    if (row < 0 || row >= V) {
+        if (lane == 0 && out_scores != nullptr) out_scores[c_idx] = -INFINITY;
+        return;
+    }
+
+    const uint4* w_row = reinterpret_cast<const uint4*>(W_int4 + static_cast<size_t>(row) * 1536);
+    const __half2* sm_row = SM_g32 + static_cast<size_t>(row) * 96;
+    const __half2 k1024 = __float2half2_rn(1024.0f);
+    float acc = 0.0f;
+    for (int blk = lane; blk < 96; blk += 32) {
+        const uint4 wp = ld_nc_u4(w_row + blk);
+        const float2 sm = __half22float2(__ldg(sm_row + blk));
+        const float sc32 = sm.x * 32.0f; // Undo 1/32 s_xh pre-scale
+        const float mn   = sm.y;
+        const uint32_t words[4] = {wp.x, wp.y, wp.z, wp.w};
+        const uint4* x8_blk = reinterpret_cast<const uint4*>(s_xh[blk]);
+        __half2 bdot = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t word = words[g];
+            const uint4 xv = x8_blk[g];
+            const uint32_t r0 = misc_lop3_and_or(word,        0x000F000Fu, 0x64006400u);
+            const uint32_t r1 = misc_lop3_and_or(word >>  4,  0x000F000Fu, 0x64006400u);
+            const uint32_t r2 = misc_lop3_and_or(word >>  8,  0x000F000Fu, 0x64006400u);
+            const uint32_t r3 = misc_lop3_and_or(word >> 12,  0x000F000Fu, 0x64006400u);
+            const __half2 w0 = __hsub2(*reinterpret_cast<const __half2*>(&r0), k1024);
+            const __half2 w1 = __hsub2(*reinterpret_cast<const __half2*>(&r1), k1024);
+            const __half2 w2 = __hsub2(*reinterpret_cast<const __half2*>(&r2), k1024);
+            const __half2 w3 = __hsub2(*reinterpret_cast<const __half2*>(&r3), k1024);
+            bdot = __hfma2(w0, *reinterpret_cast<const __half2*>(&xv.x), bdot);
+            bdot = __hfma2(w1, *reinterpret_cast<const __half2*>(&xv.y), bdot);
+            bdot = __hfma2(w2, *reinterpret_cast<const __half2*>(&xv.z), bdot);
+            bdot = __hfma2(w3, *reinterpret_cast<const __half2*>(&xv.w), bdot);
+        }
+        const float gsum = s_gsum[blk];
+        const float2 d2 = __half22float2(bdot);
+        acc = fmaf(d2.x + d2.y, sc32, fmaf(gsum, mn, acc));
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);

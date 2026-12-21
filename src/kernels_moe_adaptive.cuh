@@ -256,7 +256,8 @@ __global__ void build_moe_dedup_union_m4_kernel(
     float*   __restrict__ d_unique_rw,    // [MAX_M * 10 * MAX_M]
     int T,
     int k_min = 6,
-    float tail_thresh = 0.075f) {
+    float tail_thresh = 0.075f,
+    float mass_thresh = 0.0f) {
 
     static_assert(MAX_M <= 8, "build_moe_dedup_union_m4_kernel uses uint8_t token mask (MAX_M <= 8)");
 
@@ -280,7 +281,8 @@ __global__ void build_moe_dedup_union_m4_kernel(
     __syncwarp();
 
     const int km = (k_min < 1) ? 1 : ((k_min > 10) ? 10 : k_min);
-    const bool prune_active = (km < 10 && tail_thresh > 0.0f);
+    const bool use_mass = (mass_thresh > 0.0f && mass_thresh < 1.0f);
+    const bool prune_active = (km < 10) && (tail_thresh > 0.0f || use_mass);
 
     // Parallel Pass 1 + Pass 2a across lanes 0..T-1 (1 lane per token!)
     if (lane < T) {
@@ -296,19 +298,48 @@ __global__ void build_moe_dedup_union_m4_kernel(
         s_sum_orig[t] = sum_orig;
         const float inv_sum = (sum_orig > 0.0f) ? (1.0f / sum_orig) : 0.0f;
 
-        // Pass 1: all core ranks [0..km-1] enter the batch union mask
-        for (int r = 0; r < km; ++r) {
-            int e = ids[r];
-            if (e >= 0 && e < 512) {
-                atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
-            }
-        }
-        // Pass 2a: any tail rank [km..9] with frac >= tail_thresh (or if pruning disabled) also enters!
-        for (int r = km; r < 10; ++r) {
-            int e = ids[r];
-            if (e >= 0 && e < 512) {
-                if (!prune_active || (ws[r] * inv_sum >= tail_thresh)) {
+        if (!use_mass) {
+            // Exact legacy behavior when mass_thresh <= 0.0f || mass_thresh >= 1.0f
+            // Pass 1: all core ranks [0..km-1] enter the batch union mask
+            for (int r = 0; r < km; ++r) {
+                int e = ids[r];
+                if (e >= 0 && e < 512) {
                     atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                }
+            }
+            // Pass 2a: any tail rank [km..9] with frac >= tail_thresh (or if pruning disabled) also enters!
+            for (int r = km; r < 10; ++r) {
+                int e = ids[r];
+                if (e >= 0 && e < 512) {
+                    if (!prune_active || (ws[r] * inv_sum >= tail_thresh)) {
+                        atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                    }
+                }
+            }
+        } else {
+            // Cumulative-mass-aware Pass 1 (Core Union): keep ranks 0..9 until
+            // (r + 1 >= km) && (cum_w >= mass_thresh * sum_orig), always keeping at least km experts.
+            const float target_mass = mass_thresh * sum_orig;
+            float cum_w = 0.0f;
+            int k_core = 10;
+            for (int r = 0; r < 10; ++r) {
+                int e = ids[r];
+                if (e >= 0 && e < 512) {
+                    atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                    cum_w += ws[r];
+                }
+                if ((r + 1 >= km) && (cum_w >= target_mass)) {
+                    k_core = r + 1;
+                    break;
+                }
+            }
+            // Pass 2a: promote any remaining strong tail rank [k_core..9] with frac >= tail_thresh
+            for (int r = k_core; r < 10; ++r) {
+                int e = ids[r];
+                if (e >= 0 && e < 512) {
+                    if (!prune_active || (tail_thresh > 0.0f && (ws[r] * inv_sum >= tail_thresh))) {
+                        atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                    }
                 }
             }
         }
@@ -395,7 +426,8 @@ __global__ void build_moe_dedup_union_m16_kernel(
     float*   __restrict__ d_u_rws,        // [160 * 16]
     int T,
     int k_min = 6,
-    float tail_thresh = 0.075f) {
+    float tail_thresh = 0.075f,
+    float mass_thresh = 0.0f) {
 
     __shared__ uint32_t kept_mask[16];  // 512-bit batch-union mask
     __shared__ int16_t  exp_to_u[512];  // O(1) expert -> unique index
@@ -416,7 +448,8 @@ __global__ void build_moe_dedup_union_m16_kernel(
     __syncwarp();
 
     const int km = (k_min < 1) ? 1 : ((k_min > 10) ? 10 : k_min);
-    const bool prune_active = (km < 10 && tail_thresh > 0.0f);
+    const bool use_mass = (mass_thresh > 0.0f && mass_thresh < 1.0f);
+    const bool prune_active = (km < 10) && (tail_thresh > 0.0f || use_mass);
 
     // Parallel Pass 1 (Core Union) + Pass 2a (Strong Tail Promotion) across lanes 0..T-1
     if (lane < T) {
@@ -432,17 +465,46 @@ __global__ void build_moe_dedup_union_m16_kernel(
         s_sum_orig[t] = sum_orig;
         const float inv_sum = (sum_orig > 0.0f) ? (1.0f / sum_orig) : 0.0f;
 
-        for (int r = 0; r < km; ++r) {
-            int e = ids[r];
-            if (e >= 0 && e < 512) {
-                atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
-            }
-        }
-        for (int r = km; r < 10; ++r) {
-            int e = ids[r];
-            if (e >= 0 && e < 512) {
-                if (!prune_active || (ws[r] * inv_sum >= tail_thresh)) {
+        if (!use_mass) {
+            // Exact legacy behavior when mass_thresh <= 0.0f || mass_thresh >= 1.0f
+            for (int r = 0; r < km; ++r) {
+                int e = ids[r];
+                if (e >= 0 && e < 512) {
                     atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                }
+            }
+            for (int r = km; r < 10; ++r) {
+                int e = ids[r];
+                if (e >= 0 && e < 512) {
+                    if (!prune_active || (ws[r] * inv_sum >= tail_thresh)) {
+                        atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                    }
+                }
+            }
+        } else {
+            // Cumulative-mass-aware Pass 1 (Core Union): keep ranks 0..9 until
+            // (r + 1 >= km) && (cum_w >= mass_thresh * sum_orig), always keeping at least km experts.
+            const float target_mass = mass_thresh * sum_orig;
+            float cum_w = 0.0f;
+            int k_core = 10;
+            for (int r = 0; r < 10; ++r) {
+                int e = ids[r];
+                if (e >= 0 && e < 512) {
+                    atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                    cum_w += ws[r];
+                }
+                if ((r + 1 >= km) && (cum_w >= target_mass)) {
+                    k_core = r + 1;
+                    break;
+                }
+            }
+            // Pass 2a: promote any remaining strong tail rank [k_core..9] with frac >= tail_thresh
+            for (int r = k_core; r < 10; ++r) {
+                int e = ids[r];
+                if (e >= 0 && e < 512) {
+                    if (!prune_active || (tail_thresh > 0.0f && (ws[r] * inv_sum >= tail_thresh))) {
+                        atomicOr(&kept_mask[e >> 5], 1u << (e & 31));
+                    }
                 }
             }
         }
@@ -520,11 +582,12 @@ __global__ void build_moe_dedup_union_m16_kernel(
 //        run leaner k_min with batch-union free reuse restoring shared tail experts!
 // ============================================================================
 enum class MoeLayerScheduleMode : int {
-    Flat        = 0, // Constant base_k_min across all 28 layers (100% backward-compatible)
-    UShapeMild  = 1, // Edges (0..3, 24..27): base+1; Interior (4..23): base-1  (avg 5.57 @ base=6)
-    UShapeFast  = 2, // Edges (0..3, 24..27): base;   Interior (4..23): base-1  (avg 5.29 @ base=6)
-    UShapeTurbo = 3, // Outer (0..2, 25..27): base; Mid (3, 24): base-1; Deep (4..23): base-2 (avg 4.50 @ base=6)
-    EarlyHeavy  = 4  // Early (0..5): base+1; Interior (6..21): base-1; Late (22..27): base (avg 5.64 @ base=6)
+    Flat           = 0, // Constant base_k_min across all 28 layers (100% backward-compatible)
+    UShapeMild     = 1, // Edges (0..3, 24..27): base+1; Interior (4..23): base-1  (avg 5.57 @ base=6)
+    UShapeFast     = 2, // Edges (0..3, 24..27): base;   Interior (4..23): base-1  (avg 5.29 @ base=6)
+    UShapeTurbo    = 3, // Outer (0..2, 25..27): base; Mid (3, 24): base-1; Deep (4..23): base-2 (avg 4.50 @ base=6)
+    EarlyHeavy     = 4, // Early (0..5): base+1; Interior (6..21): base-1; Late (22..27): base (avg 5.64 @ base=6)
+    LosslessUShape = 5  // Edges (0..3, 24..27): min(8, base+2) [never < base]; Interior (4..23): base (avg 6.57 @ base=6, 5.57 @ base=5)
 };
 
 __host__ __device__ __forceinline__ int compute_layer_k_min(
@@ -563,6 +626,12 @@ __host__ __device__ __forceinline__ int compute_layer_k_min(
             else                                     k = base - 1;
             break;
         }
+        case 5: { // LosslessUShape: sensitive edges (0..3, 24..27) at min(8, base+2) [>= base]; middle (4..23) at base
+            const bool is_edge = (moe_slot < 4) || (moe_slot >= num_moe_layers - 4);
+            const int edge_k = (base + 2 <= 8) ? (base + 2) : ((base > 8) ? base : 8);
+            k = is_edge ? edge_k : base;
+            break;
+        }
         default:
             k = base;
             break;
@@ -585,6 +654,7 @@ __host__ __device__ __forceinline__ float compute_layer_tail_thresh(
     if (mode == 2) return is_edge ? base_tail_thresh : (base_tail_thresh * 1.08f);
     if (mode == 3) return is_edge ? base_tail_thresh : (base_tail_thresh * 1.15f);
     if (mode == 4) return (moe_slot < 6) ? (base_tail_thresh * 0.90f) : base_tail_thresh;
+    if (mode == 5) return is_edge ? (base_tail_thresh * 0.85f) : base_tail_thresh;
     return base_tail_thresh;
 }
 

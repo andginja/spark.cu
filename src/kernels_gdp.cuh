@@ -129,8 +129,8 @@ __device__ __forceinline__ void gdp_store_conv_ring_u4(
 //     conv_q:     [24, 3, 128]  BF16 (3 oldest->newest pre-conv slots)
 //     conv_k:     [24, 3, 3, 128] BF16 ([head, slot 0..2, hh 0..2, d_qk 0..127])
 //     conv_v:     [24, 3, 3, 64]  BF16 ([head, slot 0..2, hh 0..2, d_v  0..63])
-//   Optional checkpoints (non-null during MTP-3 verify M=4 for O(1) rollback):
-//     S_ckpt:     [T, 24, 64, 128] FP32 (stores S_h AFTER each token t)
+//   Optional checkpoints (non-null during MTP verify for O(1) rollback):
+//     S_ckpt:     [T, 24, 64, 128] FP32 (stores S_h AFTER token t for t = 0..T-2; t == T-1 skipped since S_state holds post-(T-1) state!)
 //     conv_q_ckpt:[T, 24, 3, 128] BF16
 //     conv_k_ckpt:[T, 24, 3, 3, 128] BF16
 //     conv_v_ckpt:[T, 24, 3, 3, 64] BF16
@@ -367,21 +367,25 @@ __global__ void __launch_bounds__(256, 2) gdp_fused_recurrence_kernel(
         }
 
         // 7. Optional MTP verify state checkpoint after token t (streaming evict-first stores!)
-        if (S_ckpt != nullptr) {
-            float4* ck_f4 = reinterpret_cast<float4*>(
-                S_ckpt + (static_cast<size_t>(t) * H_HEADS + h) * D_V * D_QK);
+        //    Skip t == T - 1: S_state/conv_*_state already receive post-(T-1) state right after the loop,
+        //    and rollback_gdp_slot is never called for accepted_idx == T - 1!
+        if (t + 1 < T) {
+            if (S_ckpt != nullptr) {
+                float4* ck_f4 = reinterpret_cast<float4*>(
+                    S_ckpt + (static_cast<size_t>(t) * H_HEADS + h) * D_V * D_QK);
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                gdp_st_cs_f4(ck_f4 + (warp * 8 + r) * 32 + lane, S_reg[r]);
+                for (int r = 0; r < 8; ++r) {
+                    gdp_st_cs_f4(ck_f4 + (warp * 8 + r) * 32 + lane, S_reg[r]);
+                }
+                const size_t th = static_cast<size_t>(t) * H_HEADS + h;
+                gdp_store_conv_ring_u4<true>(
+                    tid, ring, sc_q, sc_k, sc_v,
+                    conv_q_ckpt ? (conv_q_ckpt + th * 3 * D_QK) : nullptr,
+                    conv_k_ckpt ? (conv_k_ckpt + th * 3 * P_HH * D_QK) : nullptr,
+                    conv_v_ckpt ? (conv_v_ckpt + th * 3 * P_HH * D_V) : nullptr);
             }
-            const size_t th = static_cast<size_t>(t) * H_HEADS + h;
-            gdp_store_conv_ring_u4<true>(
-                tid, ring, sc_q, sc_k, sc_v,
-                conv_q_ckpt ? (conv_q_ckpt + th * 3 * D_QK) : nullptr,
-                conv_k_ckpt ? (conv_k_ckpt + th * 3 * P_HH * D_QK) : nullptr,
-                conv_v_ckpt ? (conv_v_ckpt + th * 3 * P_HH * D_V) : nullptr);
+            __syncthreads();
         }
-        if (t + 1 < T) __syncthreads();
     }
 
     // Write back final recurrent state & conv states ONCE (vectorized 16B)!
@@ -597,18 +601,22 @@ __global__ void __launch_bounds__(256, 2) gdp_fused_recurrence_batch_kernel(
             y_out[out_off + i1] = __float2bfloat16_rn(u1 * inv_rms * __bfloat162float(__ldg(o_norm_w + h * D_V + i1)));
         }
 
-        if (S_ckpt != nullptr) {
-            float4* ck_f4 = reinterpret_cast<float4*>(S_ckpt + (static_cast<size_t>(lt) * H_HEADS + h) * D_V * D_QK);
+        // Skip lt == T_per_seq - 1: final state is written directly to S_state/conv_*_state below,
+        // and rollback_gdp_slot is never called for accepted_idx == T_per_seq - 1!
+        if (lt + 1 < T_per_seq) {
+            if (S_ckpt != nullptr) {
+                float4* ck_f4 = reinterpret_cast<float4*>(S_ckpt + (static_cast<size_t>(lt) * H_HEADS + h) * D_V * D_QK);
 #pragma unroll
-            for (int r = 0; r < 8; ++r) gdp_st_cs_f4(ck_f4 + (warp * 8 + r) * 32 + lane, S_reg[r]);
-            const size_t lth = static_cast<size_t>(lt) * H_HEADS + h;
-            gdp_store_conv_ring_u4<true>(
-                tid, ring, sc_q, sc_k, sc_v,
-                conv_q_ckpt ? (conv_q_ckpt + lth * 3 * D_QK) : nullptr,
-                conv_k_ckpt ? (conv_k_ckpt + lth * 3 * P_HH * D_QK) : nullptr,
-                conv_v_ckpt ? (conv_v_ckpt + lth * 3 * P_HH * D_V) : nullptr);
+                for (int r = 0; r < 8; ++r) gdp_st_cs_f4(ck_f4 + (warp * 8 + r) * 32 + lane, S_reg[r]);
+                const size_t lth = static_cast<size_t>(lt) * H_HEADS + h;
+                gdp_store_conv_ring_u4<true>(
+                    tid, ring, sc_q, sc_k, sc_v,
+                    conv_q_ckpt ? (conv_q_ckpt + lth * 3 * D_QK) : nullptr,
+                    conv_k_ckpt ? (conv_k_ckpt + lth * 3 * P_HH * D_QK) : nullptr,
+                    conv_v_ckpt ? (conv_v_ckpt + lth * 3 * P_HH * D_V) : nullptr);
+            }
+            __syncthreads();
         }
-        if (lt + 1 < T_per_seq) __syncthreads();
     }
 
 #pragma unroll

@@ -386,6 +386,9 @@ static void run_generation_core(
 
     std::vector<int32_t> processed_tokens = prompt_ids;
     const __nv_bfloat16* d_last_h = eng.d_final_hidden() + static_cast<size_t>(suffix_len - 1) * eng.config().dim;
+    const __nv_bfloat16* d_last_taps = eng.has_eagle3_3tap()
+        ? (eng.d_eagle3_taps() + static_cast<size_t>(suffix_len - 1) * 3 * eng.config().dim)
+        : nullptr;
     bool mtp_cache_valid = false;
 
     auto emit_one = [&](int32_t tok) -> bool {
@@ -402,7 +405,7 @@ static void run_generation_core(
     };
 
     if (!emit_one(next_tok)) {
-        eng.save_prefix_snapshot(0, processed_tokens, d_last_h, false);
+        eng.save_prefix_snapshot(0, processed_tokens, d_last_h, false, d_last_taps);
         auto t_end = std::chrono::steady_clock::now();
         stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill_end).count();
         return;
@@ -522,15 +525,26 @@ static void run_generation_core(
         shifted[mtp_len - 1] = next_tok;
 
         __nv_bfloat16* d_h_buf = nullptr;
+        __nv_bfloat16* d_taps_buf = nullptr;
         cudaMalloc(&d_h_buf, static_cast<size_t>(std::max(mtp_len, 9)) * D * sizeof(__nv_bfloat16));
+        if (eng.has_eagle3_3tap()) {
+            cudaMalloc(&d_taps_buf, static_cast<size_t>(std::max(mtp_len, 9)) * 3 * D * sizeof(__nv_bfloat16));
+        }
         if (cached_P > 0) {
             cudaMemcpy(d_h_buf, eng.prefix_last_hidden(), static_cast<size_t>(D) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice);
             cudaMemcpy(d_h_buf + D, eng.d_final_hidden(), static_cast<size_t>(suffix_len) * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice);
+            if (d_taps_buf != nullptr && eng.prefix_last_taps() != nullptr) {
+                cudaMemcpy(d_taps_buf, eng.prefix_last_taps(), static_cast<size_t>(3) * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice);
+                cudaMemcpy(d_taps_buf + 3 * D, eng.d_eagle3_taps(), static_cast<size_t>(suffix_len) * 3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice);
+            }
         } else {
             cudaMemcpy(d_h_buf, eng.d_final_hidden(), static_cast<size_t>(L) * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice);
+            if (d_taps_buf != nullptr) {
+                cudaMemcpy(d_taps_buf, eng.d_eagle3_taps(), static_cast<size_t>(L) * 3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice);
+            }
         }
 
-        eng.forward_mtp(shifted.data(), d_h_buf, mtp_len, mtp_start, !use_cs);
+        eng.forward_mtp(shifted.data(), d_h_buf, mtp_len, mtp_start, !use_cs, d_taps_buf);
         int mtp_pos = L;
         int last_mtp_idx = mtp_len - 1;
         int32_t d0 = 0;
@@ -553,7 +567,7 @@ static void run_generation_core(
 
         // Save end-of-prefill snapshot (slot 0) WITH valid MTP KV cache (0..L-1 exact!)
         // AND mark mid-prefill snapshot (slot 2) MTP-valid since mtp_dsa_state_[0..mid_snap_at2-1] is now populated!
-        eng.save_prefix_snapshot(0, processed_tokens, d_last_h, true);
+        eng.save_prefix_snapshot(0, processed_tokens, d_last_h, true, d_last_taps);
         if (mid_snap_at2 > 0) eng.mark_prefix_snapshot_mtp_valid(2);
 
         bool first_round = true;
@@ -635,6 +649,9 @@ static void run_generation_core(
             }
             for (int i = 0; i <= stop_slot; ++i) processed_tokens.push_back(verify_toks[i]);
             d_last_h = eng.d_final_hidden() + static_cast<size_t>(stop_slot) * D;
+            d_last_taps = eng.has_eagle3_3tap()
+                ? (eng.d_eagle3_taps() + static_cast<size_t>(stop_slot) * 3 * D)
+                : nullptr;
             kv_pos += (stop_slot + 1);
             next_tok = emitted[n_acc];
 
@@ -650,10 +667,11 @@ static void run_generation_core(
             prev_T_sync = n_acc + 1;
         }
         cudaFree(d_h_buf);
+        if (d_taps_buf != nullptr) cudaFree(d_taps_buf);
     }
 
     // Save end-of-generation snapshot (slot 1)
-    eng.save_prefix_snapshot(1, processed_tokens, d_last_h, mtp_cache_valid);
+    eng.save_prefix_snapshot(1, processed_tokens, d_last_h, mtp_cache_valid, d_last_taps);
 
     auto t_end = std::chrono::steady_clock::now();
     stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill_end).count();
@@ -763,7 +781,8 @@ static void run_verify_golden(chonk::NemoChonkEngine& eng, const std::string& go
 
         std::vector<int32_t> got_mtp;
         // Step 0
-        eng.forward_mtp(shifted.data(), d_h_buf, L, 0, true);
+        eng.forward_mtp(shifted.data(), d_h_buf, L, 0, true,
+                        eng.has_eagle3_3tap() ? eng.d_eagle3_taps() : nullptr);
         got_mtp.push_back(eng.argmax_last_logits());
         auto check_mtp_step = [&](int s, int h_row_idx) {
             std::string hpath = golden_dir + "/mtp_step" + std::to_string(s) + "_hidden.bin";
@@ -1093,10 +1112,11 @@ public:
             const int slot_ckpt_max_k = (sd.slot_id < 4) ? (kMaxV - 1) : 8;
             const int max_k = std::min({slot_ckpt_max_k, max_rem - 1, kv_avail});
             if (!sd.force_close_think && sd.sampling.temperature <= 0.0f &&
-                sd.think_end_logit_bias <= 0.0f && max_k >= 2 && ss.sam.size() >= 6) {
-                const chonk::SamDraft sdraft = ss.sam.propose(max_k, 3);
-                if (sdraft.len >= 2) {
-                    const int K = std::min(sdraft.len, max_k);
+                sd.think_end_logit_bias <= 0.0f && max_k >= 3 && ss.sam.size() >= 6) {
+                const chonk::SamDraft sdraft = ss.sam.propose(max_k, 4);
+                if (sdraft.match_len >= 4 && sdraft.len >= 3) {
+                    const int sa_cap = (sdraft.match_len >= 10) ? 8 : ((sdraft.match_len >= 6) ? 6 : 4);
+                    const int K = std::min({sdraft.len, max_k, sa_cap});
                     // Keep MTP KV cache aligned before verify overwrites d_slot_verify_hidden_!
                     if (ss.use_mtp && ss.n_sync > 0 && ss.mtp_pos + ss.n_sync < eng_.options().max_seq_len) {
                         eng_.forward_mtp_slot(sd.slot_id, ss.sync_toks, eng_.slot_last_hidden(sd.slot_id),
@@ -1240,18 +1260,19 @@ public:
         }
 
         // ====================================================================
-        // V4 Track C Fast Path 2A: 1-Graph 5-Node (M=5, 0 extra drafts!) or 6-Node (M=6) Speculative Tree (0.0000 KL!)
-        //   Tree5: 0=root -> 1=a0(top1) -> 2=a1 -> 3=a2, and 0 -> 4=b0(top2(d0) FREE!)
-        //   Tree6: Tree5 + 4 -> 5=b1(d1|b0)
+        // V4/V7 Track C Fast Path 2A: 1-Graph Tree-5 (M=5) or Tree-6 Deep (M=6, ZERO extra drafts over MTP-4!) (0.0000 KL!)
+        //   Tree5:      0=root -> 1=a0(top1) -> 2=a1 -> 3=a2,        and 0 -> 4=b0(top2(d0) FREE!)
+        //   Tree6 Deep: 0=root -> 1=a0(top1) -> 2=a1 -> 3=a2 -> 4=a3, and 0 -> 5=b0(top2(d0) FREE!)
         // ====================================================================
         if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().spec_tree_nodes >= 5) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int tree_n = (eng_.options().spec_tree_nodes >= 6) ? 6 : 5;
+            const int mtp_extra = (tree_n == 6) ? 3 : 2;
             if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + tree_n < eng_.options().max_seq_len &&
-                ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
+                ss.mtp_pos + ss.n_sync + mtp_extra < eng_.options().max_seq_len) {
                 const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
                 int32_t verify_toks[6] = {};
                 int32_t target_toks[6] = {};
@@ -1267,14 +1288,16 @@ public:
                         verify_toks, target_toks);
                 }
 
-                // verify_toks: [0:root, 1:a0, 2:a1, 3:a2, 4:b0(, 5:b1)]
-                int32_t emitted[4] = {};
-                int32_t path_fed[4] = {};
+                // Tree5:      [0:root, 1:a0, 2:a1, 3:a2, 4:b0]
+                // Tree6 Deep: [0:root, 1:a0, 2:a1, 3:a2, 4:a3, 5:b0]
+                const int alt_idx = (tree_n == 6) ? 5 : 4;
+                int32_t emitted[5] = {};
+                int32_t path_fed[5] = {};
                 int n_acc = 0;
                 bool alt_won = false;
 
                 if (target_toks[0] == verify_toks[1]) {
-                    // Case 1: Main branch hit (0 -> 1 -> 2 -> 3)
+                    // Case 1: Main branch hit (Tree5: 0->1->2->3; Tree6 Deep: 0->1->2->3->4)
                     n_acc = 1;
                     emitted[0] = verify_toks[1];
                     path_fed[0] = verify_toks[0];
@@ -1286,29 +1309,29 @@ public:
                         if (target_toks[2] == verify_toks[3]) {
                             n_acc = 3;
                             emitted[2] = verify_toks[3];
-                            emitted[3] = target_toks[3];
                             path_fed[3] = verify_toks[3];
+                            if (tree_n == 6 && target_toks[3] == verify_toks[4]) {
+                                n_acc = 4;
+                                emitted[3] = verify_toks[4];
+                                emitted[4] = target_toks[4];
+                                path_fed[4] = verify_toks[4];
+                            } else {
+                                emitted[3] = target_toks[3];
+                            }
                         } else {
                             emitted[2] = target_toks[2];
                         }
                     } else {
                         emitted[1] = target_toks[1];
                     }
-                } else if (target_toks[0] == verify_toks[4]) {
-                    // Case 2: Alt branch rescue (0 -> 4 [-> 5 if tree6])!
+                } else if (target_toks[0] == verify_toks[alt_idx]) {
+                    // Case 2: Alt branch rescue (0 -> alt_idx [4 for Tree5, 5 for Tree6 Deep])!
                     alt_won = true;
                     n_acc = 1;
-                    emitted[0] = verify_toks[4];
+                    emitted[0] = verify_toks[alt_idx];
+                    emitted[1] = target_toks[alt_idx];
                     path_fed[0] = verify_toks[0];
-                    path_fed[1] = verify_toks[4];
-                    if (tree_n == 6 && target_toks[4] == verify_toks[5]) {
-                        n_acc = 2;
-                        emitted[1] = verify_toks[5];
-                        emitted[2] = target_toks[5];
-                        path_fed[2] = verify_toks[5];
-                    } else {
-                        emitted[1] = target_toks[4];
-                    }
+                    path_fed[1] = verify_toks[alt_idx];
                 } else {
                     // Case 3: Both branches missed -> emit exact trunk target[0]
                     n_acc = 0;
@@ -1321,18 +1344,12 @@ public:
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
 
-                int win_node = 0;
-                if (alt_won) {
-                    win_node = (tree_n == 6 && n_emit >= 3) ? 5 : ((n_emit >= 2) ? 4 : 0);
-                } else {
-                    win_node = n_emit - 1; // 0, 1, 2, or 3
-                }
-
+                int win_node = alt_won ? ((n_emit >= 2) ? alt_idx : 0) : (n_emit - 1);
                 if (win_node != tree_n - 1) {
                     eng_.rollback_gdp_slot(sd.slot_id, win_node);
                 }
                 if (alt_won && n_emit >= 2) {
-                    eng_.compact_tree_alt_branch_slot(sd.slot_id, sd.kv_pos, n_emit - 1);
+                    eng_.compact_tree_alt_branch_slot(sd.slot_id, sd.kv_pos, n_emit - 1, alt_idx);
                 }
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -1346,7 +1363,7 @@ public:
                 chonk::BatchStepOutput bo;
                 bo.slot_id = sd.slot_id;
                 bo.token_id = emitted[0];
-                bo.mtp_proposed = 3;
+                bo.mtp_proposed = (tree_n == 6) ? 4 : 3;
                 bo.mtp_accepted = std::min(n_acc, n_emit - 1);
                 bo.num_extra_tokens = n_emit - 1;
                 for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
@@ -1356,17 +1373,17 @@ public:
         }
 
         // ====================================================================
-        // V3 C1 Fast Path 2: Confidence-Gated Dynamic MTP-1..8 (0.0000 KL!)
-        //   Active ONLY when user explicitly sets --max-mtp > --mtp!
+        // V3/V7 C1 Fast Path 2: Cumulative-Product Dynamic MTP-1..6 (0.0000 KL!)
+        //   Active whenever user sets --max-mtp 2..8 (e.g. --max-mtp 4|5|6 --mtp-conf 0.26)!
         // ====================================================================
-        if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp &&
-            eng_.options().max_mtp_depth > mtp_depth_ && eng_.options().max_mtp_depth > 3) {
+        if (B == 1 && mtp_depth_ >= 1 && eng_.options().load_mtp &&
+            eng_.options().max_mtp_depth >= 2) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
-                sd.kv_pos + 4 < eng_.options().max_seq_len &&
-                ss.mtp_pos + ss.n_sync + 4 < eng_.options().max_seq_len) {
+                sd.kv_pos + 2 < eng_.options().max_seq_len &&
+                ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
                 const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
                 const int max_k = std::max(1, std::min({eng_.options().max_mtp_depth, kMaxV - 1, std::max(1, max_rem - 1)}));
                 int k_drafted = 0;
@@ -1497,11 +1514,10 @@ public:
         }
 
         // Check if all active slots can run Batched 1-Graph MTP together (B = 1..8)
-        // B = 9..16 automatically routes to 1-Graph Batched M=16 decode (step_m1_batch, zero speculative waste!)
-        // Note: step_mtp_batch clamps n_emit to remaining max_tokens, so max_rem==1 stays in MTP!
+        // B = 3..4 with k_draft=2 uses sync_stride=3 (no garbage pad!); B = 9..16 routes to 1-Graph step_m1_batch!
         const int k_draft = (B >= 5) ? 1 : ((B >= 3 && eng_.options().batch_mtp_depth >= 1 && eng_.options().batch_mtp_depth <= 3)
                                 ? eng_.options().batch_mtp_depth : 3);
-        const int sync_stride = (B >= 5) ? 2 : 4;
+        const int sync_stride = (B >= 5) ? 2 : ((B >= 3 && k_draft < 3) ? (k_draft + 1) : 4);
         bool all_mtp = (B <= kMaxMtpB && mtp_depth_ >= 3 && eng_.options().load_mtp);
         for (int b = 0; b < B; ++b) {
             const auto& sd = active_slots[b];
@@ -1729,10 +1745,13 @@ int main(int argc, char** argv) {
     std::string eval_kl_corpus_jsonl;
     std::string eval_kl_logp_path;
     bool eval_kl_write_ref = false;
+    std::string dump_teacher_3tap_tokens;
+    std::string dump_teacher_3tap_out;
     std::string prompt_text;
     std::vector<int32_t> prompt_ids;
     int max_tokens = 64;
     int mtp_depth = 0;
+    bool set_mtp = false;
     int max_batch = 4;
     float temperature = 0.0f;
     bool serve_mode = false;
@@ -1765,10 +1784,18 @@ int main(int argc, char** argv) {
     bool set_quant_lm = false; chonk::WeightDType val_quant_lm = chonk::WeightDType::BF16;
     bool set_quant_router = false; chonk::WeightDType val_quant_router = chonk::WeightDType::BF16;
     bool set_quant_mtp = false; chonk::WeightDType val_quant_mtp = chonk::WeightDType::BF16;
+    bool set_mtp_moe_k = false; int val_mtp_moe_k = 10;
+    bool set_mtp_moe_quant = false; chonk::MoeQuantMode val_mtp_moe_quant = chonk::MoeQuantMode::Mxfp4;
+    bool set_mtp_fp8_kv = false; bool val_mtp_fp8_kv = false;
+    bool set_dual_stream_moe = false; bool val_dual_stream_moe = false;
+    bool set_mxfp4_s2 = false; bool val_mxfp4_s2 = false;
+    bool set_sym_int4 = false; bool val_sym_int4 = false;
+    bool set_draft_vocab = false; int val_draft_vocab = 0;
     bool set_spec_tree = false; int val_spec_tree = 0;
     bool set_dflash_dir = false; std::string val_dflash_dir;
     bool set_dflash_block = false; int val_dflash_block = 8;
     bool set_quant_dflash = false; chonk::WeightDType val_quant_dflash = chonk::WeightDType::INT4;
+    bool set_eagle3_mtp = false; std::string val_eagle3_mtp;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1778,22 +1805,21 @@ int main(int argc, char** argv) {
         else if (a == "--prompt" && i + 1 < argc) prompt_text = argv[++i];
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_ids = parse_csv_ints(argv[++i]);
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
-        else if (a == "--mtp" && i + 1 < argc) mtp_depth = std::stoi(argv[++i]);
+        else if (a == "--mtp" && i + 1 < argc) { mtp_depth = std::stoi(argv[++i]); set_mtp = true; }
         else if (a == "--batch-mtp" && i + 1 < argc) opts.batch_mtp_depth = std::stoi(argv[++i]);
         else if (a == "--max-batch" && i + 1 < argc) max_batch = std::stoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc) temperature = std::stof(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc) opts.max_seq_len = std::stoi(argv[++i]);
         else if (a == "--kv-tokens" && i + 1 < argc) opts.kv_pool_tokens = std::stoi(argv[++i]);
-        else if (a == "--draft-vocab" && i + 1 < argc) opts.draft_vocab_size = std::stoi(argv[++i]);
+        else if (a == "--draft-vocab" && i + 1 < argc) { opts.draft_vocab_size = std::stoi(argv[++i]); set_draft_vocab = true; val_draft_vocab = opts.draft_vocab_size; }
         else if (a == "--preset" && i + 1 < argc) {
             int saved_max_seq = opts.max_seq_len;
             int saved_kv = opts.kv_pool_tokens;
-            int saved_dv = opts.draft_vocab_size;
             int saved_bmtp = opts.batch_mtp_depth;
             opts = chonk::EngineOptions::from_preset(argv[++i]);
             if (saved_max_seq != 8192) opts.max_seq_len = saved_max_seq;
             if (saved_kv != 0) opts.kv_pool_tokens = saved_kv;
-            if (saved_dv != 0) opts.draft_vocab_size = saved_dv;
+            if (set_draft_vocab) opts.draft_vocab_size = val_draft_vocab;
             if (saved_bmtp != 2) opts.batch_mtp_depth = saved_bmtp;
             if (set_fast_lm) opts.fast_lm_head = val_fast_lm;
             if (set_max_mtp) opts.max_mtp_depth = val_max_mtp;
@@ -1815,11 +1841,20 @@ int main(int argc, char** argv) {
             if (set_quant_lm) opts.quant_lm_head = val_quant_lm;
             if (set_quant_router) opts.quant_router = val_quant_router;
             if (set_quant_mtp) opts.quant_mtp = val_quant_mtp;
+            if (set_mtp_moe_k) opts.mtp_moe_k = val_mtp_moe_k;
+            if (set_mtp_moe_quant) opts.mtp_moe_quant = val_mtp_moe_quant;
+            if (set_mtp_fp8_kv) opts.mtp_fp8_kv = val_mtp_fp8_kv;
+            if (set_dual_stream_moe) opts.dual_stream_moe = val_dual_stream_moe;
+            if (set_mxfp4_s2) opts.use_mxfp4_s2 = val_mxfp4_s2;
+            if (set_sym_int4) opts.sym_int4 = val_sym_int4;
             if (set_spec_tree) opts.spec_tree_nodes = val_spec_tree;
             if (set_dflash_dir) opts.dflash_dir = val_dflash_dir;
             if (set_dflash_block) opts.dflash_block_size = val_dflash_block;
             if (set_quant_dflash) opts.quant_dflash = val_quant_dflash;
+            if (set_eagle3_mtp) opts.eagle3_mtp_patch = val_eagle3_mtp;
         }
+        else if (a == "--eagle3-mtp" && i + 1 < argc) { opts.eagle3_mtp_patch = argv[++i]; set_eagle3_mtp = true; val_eagle3_mtp = opts.eagle3_mtp_patch; }
+        else if (a == "--dump-teacher-3tap" && i + 2 < argc) { dump_teacher_3tap_tokens = argv[++i]; dump_teacher_3tap_out = argv[++i]; }
         else if (a == "--dflash" && i + 1 < argc) { opts.dflash_dir = argv[++i]; set_dflash_dir = true; val_dflash_dir = opts.dflash_dir; }
         else if (a == "--dflash-block" && i + 1 < argc) { opts.dflash_block_size = std::stoi(argv[++i]); set_dflash_block = true; val_dflash_block = opts.dflash_block_size; }
         else if (a == "--quant-dflash" && i + 1 < argc) { opts.quant_dflash = parse_weight_dtype(argv[++i]); set_quant_dflash = true; val_quant_dflash = opts.quant_dflash; }
@@ -1832,6 +1867,16 @@ int main(int argc, char** argv) {
         else if (a == "--quant-latent" && i + 1 < argc) { opts.quant_latent = parse_weight_dtype(argv[++i]); set_quant_latent = true; val_quant_latent = opts.quant_latent; }
         else if (a == "--quant-lm-head" && i + 1 < argc) { opts.quant_lm_head = parse_weight_dtype(argv[++i]); set_quant_lm = true; val_quant_lm = opts.quant_lm_head; }
         else if (a == "--quant-mtp" && i + 1 < argc) { opts.quant_mtp = parse_weight_dtype(argv[++i]); set_quant_mtp = true; val_quant_mtp = opts.quant_mtp; }
+        else if (a == "--mtp-moe-k" && i + 1 < argc) { opts.mtp_moe_k = std::stoi(argv[++i]); set_mtp_moe_k = true; val_mtp_moe_k = opts.mtp_moe_k; }
+        else if (a == "--mtp-moe-quant" && i + 1 < argc) { opts.mtp_moe_quant = parse_moe_quant_mode(argv[++i]); set_mtp_moe_quant = true; val_mtp_moe_quant = opts.mtp_moe_quant; }
+        else if (a == "--mtp-fp8-kv") { opts.mtp_fp8_kv = true; set_mtp_fp8_kv = true; val_mtp_fp8_kv = true; }
+        else if (a == "--no-mtp-fp8-kv") { opts.mtp_fp8_kv = false; set_mtp_fp8_kv = true; val_mtp_fp8_kv = false; }
+        else if (a == "--dual-stream-moe") { opts.dual_stream_moe = true; set_dual_stream_moe = true; val_dual_stream_moe = true; }
+        else if (a == "--no-dual-stream-moe") { opts.dual_stream_moe = false; set_dual_stream_moe = true; val_dual_stream_moe = false; }
+        else if (a == "--mxfp4-s2") { opts.use_mxfp4_s2 = true; set_mxfp4_s2 = true; val_mxfp4_s2 = true; }
+        else if (a == "--no-mxfp4-s2") { opts.use_mxfp4_s2 = false; set_mxfp4_s2 = true; val_mxfp4_s2 = false; }
+        else if (a == "--sym-int4") { opts.sym_int4 = true; set_sym_int4 = true; val_sym_int4 = true; }
+        else if (a == "--no-sym-int4") { opts.sym_int4 = false; set_sym_int4 = true; val_sym_int4 = false; }
         else if (a == "--quant-router" && i + 1 < argc) { opts.quant_router = parse_weight_dtype(argv[++i]); set_quant_router = true; val_quant_router = opts.quant_router; }
         else if (a == "--draft-head" && i + 1 < argc) {
             std::string dm = argv[++i];
@@ -1889,17 +1934,23 @@ int main(int argc, char** argv) {
         else if (a == "--served-model-name" && i + 1 < argc) model_id = argv[++i];
         else {
             std::fprintf(stderr,
-                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4] [--serve --port 8091]\n"
+                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10] [--serve --port 8091]\n"
                 "       [--max-batch 1..16] [--kv-tokens N] [--draft-vocab N] [--no-vision] [--no-think-guard]\n"
-                "       [--fast-lm-head|--no-fast-lm-head] [--max-mtp 3..8] [--mtp-conf 0.38] [--prompt-lookup|--no-prompt-lookup] [--spec-tree [5|6]|--no-spec-tree]\n"
-                "       [--moe-k-min 6..10] [--moe-k-schedule 0..4] [--moe-mass 0..1] [--moe-tail-thresh 0.09] [--quant-mtp bf16|fp8|int4]\n"
-                "       [--quant-{gdp,dsa,shared,dense,latent,lm-head} bf16|fp8|mxfp4|int4|w3|q3nl|q2nl]\n"
+                "       [--fast-lm-head|--no-fast-lm-head] [--max-mtp 2..8] [--mtp-conf 0.26] [--prompt-lookup|--no-prompt-lookup] [--spec-tree [5|6]|--no-spec-tree]\n"
+                "       [--moe-k-min 6..10] [--moe-k-schedule 0..4] [--moe-mass 0..1] [--moe-tail-thresh 0.09] [--dual-stream-moe|--no-dual-stream-moe] [--mxfp4-s2|--no-mxfp4-s2]\n"
+                "       [--quant-mtp bf16|fp8|int4|q3nl|q2nl] [--mtp-moe-quant mxfp4|q3nl|q2nl] [--mtp-moe-k 1..10] [--mtp-fp8-kv|--no-mtp-fp8-kv]\n"
+                "       [--eagle3-mtp <patch.safetensors>] [--dump-teacher-3tap <tokens.bin> <out_3tap.bin>]\n"
+                "       [--quant-{gdp,dsa,shared,dense,latent,lm-head} bf16|fp8|mxfp4|int4|w3|q3nl|q2nl] [--sym-int4|--no-sym-int4]\n"
                 "       [--quant-moe mxfp4|q3nl|q2nl] [--moe-wht64-file <path>] [--free-mxfp4-prefill]\n"
                 "       [--dflash <dir>] [--dflash-block 4..16] [--quant-dflash bf16|fp8|int4|q3nl]\n"
                 "       [--verify-golden <dir>] [--verify-vision <png> <bin>] [--profile] [--profile-prefill]\n"
                 "       [--mtp 0|3|4|5|6] [--max-seq 16384..1048576] [--prompt \"Hello\"] [--max-tokens 64]\n", argv[0]);
             return 1;
         }
+    }
+
+    if (!set_mtp && mtp_depth == 0 && (opts.spec_tree_nodes >= 5 || opts.max_mtp_depth >= 2)) {
+        mtp_depth = 3;
     }
 
     if (model_dir.empty()) {
@@ -1926,8 +1977,34 @@ int main(int argc, char** argv) {
             throw std::runtime_error("tekken.json required for --serve / --prompt: " + tok_err);
         }
 
+        if (!dump_teacher_3tap_tokens.empty()) {
+            // Peek CHTK0001 header so max_seq_len auto-fits and skip unneeded MTP/draft/prefix VRAM!
+            std::ifstream tifs(dump_teacher_3tap_tokens, std::ios::binary);
+            if (!tifs) throw std::runtime_error("Cannot open --dump-teacher-3tap tokens file: " + dump_teacher_3tap_tokens);
+            char magic[8] = {};
+            uint32_t n_seqs = 0, seq_len = 0;
+            tifs.read(magic, 8);
+            tifs.read(reinterpret_cast<char*>(&n_seqs), sizeof(uint32_t));
+            tifs.read(reinterpret_cast<char*>(&seq_len), sizeof(uint32_t));
+            if (!tifs || std::memcmp(magic, "CHTK0001", 8) != 0 || n_seqs == 0 || seq_len == 0) {
+                throw std::runtime_error("Invalid CHTK0001 header in " + dump_teacher_3tap_tokens);
+            }
+            if (static_cast<int>(seq_len) > opts.max_seq_len) {
+                opts.max_seq_len = static_cast<int>(seq_len) + 64;
+            }
+            opts.load_mtp = false;
+            opts.enable_prefix_cache = false;
+            opts.draft_head = chonk::DraftHeadMode::None;
+            opts.fast_lm_head = false;
+        }
+
         chonk::NemoChonkEngine eng;
         eng.load(model_dir, opts);
+
+        if (!dump_teacher_3tap_tokens.empty()) {
+            eng.dump_teacher_3tap(dump_teacher_3tap_tokens, dump_teacher_3tap_out);
+            return 0;
+        }
 
         chonk::PixtralVisionEncoder vision_enc;
         if (serve_mode && enable_vision) {
@@ -2025,20 +2102,20 @@ int main(int argc, char** argv) {
             std::string serr;
             int bound = server.start(&serr);
             if (bound <= 0) { sched.stop(); throw std::runtime_error("HttpServer start failed: " + serr); }
-            std::printf("[spark.cu v6] Serving %s on http://%s:%d\n"
-                        "  Engine  : B=1..%d continuous batch | MTP=%d (spec_tree=%d, dyn_max=%d, conf=%.2f, sam=%d) | DFlash2=%d(B=%d,%s) | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
-                        "  Weights : gdp=%s dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s mtp=%s moe=%s(k_min=%d,sched=%d,keep_pf=%d) | draft=%d(vocab=%d) | fp8_pf=%d w4a4_pf=%d\n"
+            std::printf("[spark.cu v7] Serving %s on http://%s:%d\n"
+                        "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=%d) | DFlash2=%d(B=%d,%s) | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
+                        "  Weights : gdp=%s dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.2f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d) | fp8_pf=%d w4a4_pf=%d\n"
                         "  Features: vision=%d | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
                         "  Endpoints: /v1/chat/completions, /v1/messages, /v1/models, /health, /metrics\n",
                         model_id.c_str(), host.c_str(), bound,
-                        sched_cfg.max_batch, mtp_depth, opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup),
+                        sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup),
                         int(eng.dflash_loaded()), eng.dflash_block_size(), weight_dtype_str(opts.quant_dflash),
                         opts.max_seq_len, eng.kv_pool_total_tokens(), opts.prefix_cache_slots,
                         weight_dtype_str(opts.quant_gdp), weight_dtype_str(opts.quant_dsa), weight_dtype_str(opts.quant_shared),
                         weight_dtype_str(opts.quant_dense), weight_dtype_str(opts.quant_latent),
-                        weight_dtype_str(opts.quant_lm_head), int(opts.fast_lm_head), weight_dtype_str(opts.quant_router),
-                        weight_dtype_str(opts.quant_mtp),
-                        moe_quant_mode_str(opts.quant_moe), opts.moe_k_min, opts.moe_k_schedule, int(opts.keep_mxfp4_prefill),
+                        weight_dtype_str(opts.quant_lm_head), int(opts.fast_lm_head), weight_dtype_str(opts.quant_router), int(opts.sym_int4),
+                        weight_dtype_str(opts.quant_mtp), moe_quant_mode_str(opts.mtp_moe_quant), opts.mtp_moe_k, int(opts.mtp_fp8_kv),
+                        moe_quant_mode_str(opts.quant_moe), opts.moe_k_min, opts.moe_k_schedule, opts.moe_mass_thresh, int(opts.dual_stream_moe), int(opts.use_mxfp4_s2), int(opts.keep_mxfp4_prefill),
                         int(opts.draft_head), opts.draft_vocab_size, int(opts.use_fp8_prefill), int(opts.use_w4a4_moe_prefill),
                         int(vision_enc.is_loaded()), int(enable_think_guard));
             std::fflush(stdout);

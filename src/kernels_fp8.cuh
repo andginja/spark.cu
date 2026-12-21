@@ -18,9 +18,27 @@
 #endif
 
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace chonk::kernels {
+
+// L2 Evict-First + L1::no_allocate + L2::256B streaming weight load helper
+// Delegates to ptxas-verified ld_mxfp4_cs_l2_256b_u4 (from kernels_mxfp4.cuh) so
+// FP8 Latent/DSA and BF16 Router weights do not evict hot activations from GB10's 24 MiB L2.
+static __device__ __forceinline__ uint4 ld_fp8_cs_l2_256b_u4(const uint4* ptr) {
+    return ld_mxfp4_cs_l2_256b_u4(ptr);
+}
+
+inline int fp8_tc_min_m() {
+    static int v = []() {
+        const char* e = std::getenv("SPARK_FP8_TC_MIN_M");
+        if (!e) return 6;
+        int x = std::atoi(e);
+        return (x >= 2 && x <= 17) ? x : 6;
+    }();
+    return v;
+}
 
 __device__ __forceinline__ float2 unpack_fp8x2(uint16_t packed_u16) {
     __half2_raw h2_raw = __nv_cvt_fp8x2_to_halfraw2(
@@ -67,8 +85,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) gemv_fp8_ue8m0_ws_f32_ke
     for (int m = 0; m < M; ++m) acc[m] = 0.0f;
 
     for (int blk = lane; blk < k_blocks; blk += 32) {
-        const uint4 lo = ld_cs_u4(w_row + 2 * blk);
-        const uint4 hi = ld_cs_u4(w_row + 2 * blk + 1);
+        const uint4 lo = ld_fp8_cs_l2_256b_u4(w_row + 2 * blk);
+        const uint4 hi = ld_fp8_cs_l2_256b_u4(w_row + 2 * blk + 1);
         const float scale = ue8m0_to_f32(__ldg(s_row + blk));
 
         const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
@@ -167,8 +185,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) gemv_fp8_ue8m0_ws_h2_ker
     for (int m = 0; m < M; ++m) acc[m] = 0.0f;
 
     for (int blk = lane; blk < k_blocks; blk += 32) {
-        const uint4 lo = ld_cs_u4(w_row + 2 * blk);
-        const uint4 hi = ld_cs_u4(w_row + 2 * blk + 1);
+        const uint4 lo = ld_fp8_cs_l2_256b_u4(w_row + 2 * blk);
+        const uint4 hi = ld_fp8_cs_l2_256b_u4(w_row + 2 * blk + 1);
         const float scale = ue8m0_to_f32(__ldg(s_row + blk)) * post_unscale;
 
         const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
@@ -317,8 +335,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) gemv_fp8_ue8m0_ws_h2_pre
         float scale[ROW_TILE];
 #pragma unroll
         for (int r = 0; r < ROW_TILE; ++r) {
-            lo[r] = ld_cs_u4(w_rows[r] + 2 * blk);
-            hi[r] = ld_cs_u4(w_rows[r] + 2 * blk + 1);
+            lo[r] = ld_fp8_cs_l2_256b_u4(w_rows[r] + 2 * blk);
+            hi[r] = ld_fp8_cs_l2_256b_u4(w_rows[r] + 2 * blk + 1);
             scale[r] = ue8m0_to_f32(__ldg(s_rows[r] + blk)) * 64.0f; // Undo 1/64 pre-scale!
         }
 
@@ -487,8 +505,8 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
 
     float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
     load_x_tile(0, 0);
-    // Stage-0 weight & scale prefetch (4 scales across t=0..3, first 2 blocks of weights via 64B L2 load!)
-    uint4 w0_cur = (t < k_u4) ? ld_l2_64b_u4(w_row + t) : make_uint4(0u, 0u, 0u, 0u);
+    // Stage-0 weight & scale prefetch (4 scales across t=0..3, first 2 blocks via L2::evict_first + L2::256B!)
+    uint4 w0_cur = (t < k_u4) ? ld_fp8_cs_l2_256b_u4(w_row + t) : make_uint4(0u, 0u, 0u, 0u);
     uint32_t s_cur = (t < k_blocks) ? static_cast<uint32_t>(__ldg(s_row + t)) : 0u;
     sync_cta();
 
@@ -561,19 +579,19 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
         const int nxt = cur ^ 1;
         const bool has_next = (kb_base + 4 < k_blocks);
 
-        // Prefetch second 64B weight pair (blocks kb_base+2..kb_base+3) overlapping with pair 0 MMAs!
+        // Prefetch second weight pair (blocks kb_base+2..kb_base+3) overlapping with pair 0 MMAs!
         const int w1_idx = kb_base * 2 + 4 + t;
-        const uint4 w1_cur = (w1_idx < k_u4) ? ld_l2_64b_u4(w_row + w1_idx) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 w1_cur = (w1_idx < k_u4) ? ld_fp8_cs_l2_256b_u4(w_row + w1_idx) : make_uint4(0u, 0u, 0u, 0u);
 
         run_pair(w0_cur, cur, 0, kb_base);
 
-        // Issue next 4-block X tile + next pair-0 64B weight & scale prefetch overlapping with pair 1 MMAs!
+        // Issue next 4-block X tile + next pair-0 weight & scale prefetch overlapping with pair 1 MMAs!
         uint4 w0_nxt = make_uint4(0u, 0u, 0u, 0u);
         uint32_t s_nxt = 0u;
         if (has_next) {
             load_x_tile(nxt, kb_base + 4);
             const int w0_idx_nxt = (kb_base + 4) * 2 + t;
-            if (w0_idx_nxt < k_u4) w0_nxt = ld_l2_64b_u4(w_row + w0_idx_nxt);
+            if (w0_idx_nxt < k_u4) w0_nxt = ld_fp8_cs_l2_256b_u4(w_row + w0_idx_nxt);
             const int s_idx_nxt = kb_base + 4 + t;
             if (s_idx_nxt < k_blocks) s_nxt = static_cast<uint32_t>(__ldg(s_row + s_idx_nxt));
         }
@@ -626,9 +644,9 @@ inline void launch_gemv_fp8_h2(
 
     const size_t x_elems = static_cast<size_t>(M) * K;
 
-    // Zero-spill M=6..16 FP16 Tensor Core GEMM fast path down to N >= 256!
+    // Zero-spill M=tc_min_m..16 FP16 Tensor Core GEMM fast path down to N >= 256!
     // Fixes 2x-4x DRAM re-read bug on MoE gate (N=512), MoE down_proj (N=768), DSA idx_wq_b (N=512)!
-    if (M >= 6 && M <= 16 && N >= 256 && (K & 31) == 0) {
+    if (M >= fp8_tc_min_m() && M <= 16 && N >= 256 && (K & 31) == 0) {
         auto dispatch_tc = [&](const auto* x_ptr) {
             using XT = std::remove_cv_t<std::remove_pointer_t<decltype(x_ptr)>>;
             if (M <= 8) {
@@ -733,8 +751,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) gemv_fp8_ue8m0_ws_bf16_k
     for (int m = 0; m < M; ++m) acc[m] = 0.0f;
 
     for (int blk = lane; blk < k_blocks; blk += 32) {
-        const uint4 lo = ld_cs_u4(w_row + 2 * blk);
-        const uint4 hi = ld_cs_u4(w_row + 2 * blk + 1);
+        const uint4 lo = ld_fp8_cs_l2_256b_u4(w_row + 2 * blk);
+        const uint4 hi = ld_fp8_cs_l2_256b_u4(w_row + 2 * blk + 1);
         const float scale = ue8m0_to_f32(__ldg(s_row + blk));
 
         const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
@@ -829,7 +847,7 @@ __global__ void gemv_bf16_ws_kernel(
     for (int m = 0; m < M; ++m) acc[m] = 0.0f;
 
     for (int idx = lane; idx < k_oct; idx += 32) {
-        const uint4 wv = ld_cs_u4(w_row + idx);
+        const uint4 wv = ld_fp8_cs_l2_256b_u4(w_row + idx);
         const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
         const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
         const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
@@ -1048,8 +1066,8 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
 
     float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
     load_x_tile(0, 0);
-    // Stage-0 coalesced 64B weight burst: lanes t=0..3 load 4 contiguous uint4s = 32 BF16 weights!
-    uint4 w_cur = (k_blocks > 0) ? ld_l2_64b_u4(w_u4_row + t) : make_uint4(0u, 0u, 0u, 0u);
+    // Stage-0 coalesced streaming weight burst: lanes t=0..3 load 4 contiguous uint4s = 32 BF16 weights!
+    uint4 w_cur = (k_blocks > 0) ? ld_fp8_cs_l2_256b_u4(w_u4_row + t) : make_uint4(0u, 0u, 0u, 0u);
     sync_cta();
 
     for (int kb = 0; kb < k_blocks; ++kb) {
@@ -1058,8 +1076,8 @@ __global__ void __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS >= 4) ? 4 : 8) gemm
         const bool has_next = (kb + 1 < k_blocks);
         if (has_next) load_x_tile(nxt, kb + 1);
 
-        // 2-stage weight prefetch: issue next 64B L2::64B burst BEFORE 4x4 transpose & MMA!
-        uint4 w_nxt = has_next ? ld_l2_64b_u4(w_u4_row + (kb + 1) * 4 + t) : make_uint4(0u, 0u, 0u, 0u);
+        // 2-stage weight prefetch: issue next streaming burst BEFORE 4x4 transpose & MMA!
+        uint4 w_nxt = has_next ? ld_fp8_cs_l2_256b_u4(w_u4_row + (kb + 1) * 4 + t) : make_uint4(0u, 0u, 0u, 0u);
 
         // 4-shuffle in-register 4x4 transpose across lanes t=0..3:
         // lane t ends with r0=wb[t], r1=wb[4+t], r2=wb[8+t], r3=wb[12+t]
@@ -1213,10 +1231,10 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) gemv_bf16_small_n_m16_ke
 #pragma unroll
     for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
 
-    uint4 w_cur = (tid < k_oct) ? ld_cs_u4(w_row + tid) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 w_cur = (tid < k_oct) ? ld_fp8_cs_l2_256b_u4(w_row + tid) : make_uint4(0u, 0u, 0u, 0u);
     for (int idx = tid; idx < k_oct; idx += THREADS_PER_BLOCK) {
         const int idx_nxt = idx + THREADS_PER_BLOCK;
-        const uint4 w_nxt = (idx_nxt < k_oct) ? ld_cs_u4(w_row + idx_nxt) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 w_nxt = (idx_nxt < k_oct) ? ld_fp8_cs_l2_256b_u4(w_row + idx_nxt) : make_uint4(0u, 0u, 0u, 0u);
 
         const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.x));
         const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.y));
