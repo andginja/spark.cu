@@ -134,6 +134,7 @@ EAGLE3_FILE=./models/eagle3_v7_blackfrost_wild_full3600.safetensors \
    - Band 0 covers all `141,143` Special + ASCII + Latin-1/Extended (`é è ç à ô ê œ ã õ ñ ü ß`) tokens; Band 1 covers the remaining `121,001` Unicode tokens + exact Top-512 rescore + Leviathan stochastic rejection sampling at `temp > 0` (`65.9 / 65.5 tok/s` French `é è ç` lossless).
 6. **Full Production Serving Stack (`src/http_server.cpp`, `src/vision.cu`, `src/scheduler.cpp`)**
    - Native CUDA 13 30-layer Pixtral Vision Tower (`cos=0.9985` vs PyTorch, `714–769 ms` live QA), `B=1..16` continuous batching, Paged FP8 KV cache (`1M+` token pool, `128K+` verified), deterministic warp-ballot DSA top-2048 (`0.0e+00` bit-exact), `51 ns/step` online Suffix Automaton, native `[TOOL_CALLS]`, OpenAI + Anthropic `/v1/messages`, Think-Guard, and Prometheus `/metrics`.
+   - Prefix cache (on by default, `--no-prefix-cache` disables it): every request leaves a resume point at the end of its prompt and of its reply, also with concurrent requests and images. Reused tokens are reported as `usage.prompt_tokens_details.cached_tokens` (`cache_read_input_tokens` on `/v1/messages`) and `spark_cu_prompt_tokens_cached_total` on `/metrics`.
 
 ---
 

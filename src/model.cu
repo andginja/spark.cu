@@ -2582,16 +2582,18 @@ void NemoChonkEngine::ensure_scratch(int T) {
 
 int32_t NemoChonkEngine::alloc_kv_page() {
     if (free_kv_pages_.empty()) {
-        // Evict oldest prefix cache snapshot to reclaim pages before failing!
-        int oldest = -1;
-        uint64_t best_tick = UINT64_MAX;
-        for (int s = 0; s < kMaxPrefixSlots; ++s) {
-            if (!prefix_snap_[s].page_ids.empty() && prefix_snap_[s].last_used_tick < best_tick) {
-                best_tick = prefix_snap_[s].last_used_tick;
-                oldest = s;
+        // Evict oldest prefix cache snapshots to reclaim pages before failing! Snapshots of one conversation
+        // share pages, so evicting a single one may free nothing.
+        while (free_kv_pages_.empty()) {
+            int oldest = -1;
+            uint64_t best_tick = UINT64_MAX;
+            for (int s = 0; s < kMaxPrefixSlots; ++s) {
+                if (!prefix_snap_[s].page_ids.empty() && prefix_snap_[s].last_used_tick < best_tick) {
+                    best_tick = prefix_snap_[s].last_used_tick;
+                    oldest = s;
+                }
             }
-        }
-        if (oldest >= 0) {
+            if (oldest < 0) break;
             release_prefix_slot_pages(oldest);
             prefix_snap_[oldest].tokens.clear();
             prefix_snap_[oldest].mtp_valid = false;
@@ -2782,6 +2784,11 @@ const __nv_bfloat16* NemoChonkEngine::slot_last_hidden(int slot) const {
     return d_slot_verify_hidden_ + static_cast<size_t>(slot) * kMaxVerifySlots * cfg_.dim;
 }
 
+const __nv_bfloat16* NemoChonkEngine::slot_last_taps(int slot) const {
+    if (slot < 0 || slot >= kMaxBatchSlots || !mtp_w_.has_3tap || d_slot_verify_taps_ == nullptr) return nullptr;
+    return d_slot_verify_taps_ + static_cast<size_t>(slot) * kMaxVerifySlots * 3 * cfg_.dim;
+}
+
 void NemoChonkEngine::rollback_gdp_slot(int slot_id, int accepted_idx) {
     if (slot_id < 0 || slot_id >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
     const int max_ckpts = (slot_id < 4) ? kMaxVerifySlots : 9;
@@ -2926,7 +2933,22 @@ void NemoChonkEngine::save_prefix_snapshot_from_slot(
     const __nv_bfloat16* d_last_taps) {
     if (!opts_.enable_prefix_cache || opts_.prefix_cache_slots <= 0 || tokens.empty()) return;
     int pslot = pick_prefix_slot_for_insert(tokens);
+    if (prefix_snap_[pslot].mtp_valid && !mtp_valid && prefix_snap_[pslot].tokens == tokens) {
+        prefix_snap_[pslot].last_used_tick = ++prefix_lru_tick_; // keep the better snapshot of the same prefix
+        return;
+    }
     save_prefix_snapshot_into(pslot, slot, tokens, d_last_hidden, mtp_valid, d_last_taps);
+}
+
+int NemoChonkEngine::longest_shared_prefix(const std::vector<int32_t>& tokens) const {
+    size_t best = 0;
+    for (const auto& ps : prefix_snap_) {
+        const size_t n = std::min(ps.tokens.size(), tokens.size());
+        if (n <= best) continue;
+        const auto diff = std::mismatch(ps.tokens.begin(), ps.tokens.begin() + n, tokens.begin());
+        best = std::max(best, static_cast<size_t>(diff.first - ps.tokens.begin()));
+    }
+    return static_cast<int>(best);
 }
 
 int NemoChonkEngine::try_restore_prefix_snapshot_for_slot(
@@ -4959,7 +4981,8 @@ void NemoChonkEngine::prefill_slot(
     const int* img_positions_opt,
     int n_img_tokens,
     bool compute_logits,
-    int kv_pos_start) {
+    int kv_pos_start,
+    bool auto_snapshot) {
 
     if (slot < 0 || slot >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
     if (T <= 0) return;
@@ -4981,7 +5004,7 @@ void NemoChonkEngine::prefill_slot(
     //     taking ONLY ONE tight-tail snapshot at (T - 64) & ~63 so Warm 8K follow-ups still hit 100% in <150 ms!
     //   - When T > eff_chunk: snapshot at natural eff_chunk boundaries for FREE (zero extra chunks) + tight tail!
     const int eff_chunk = effective_prefill_chunk();
-    const bool auto_snap = (opts_.enable_prefix_cache && opts_.prefix_cache_slots > 0 && kv_pos_start == 0 && !has_vision);
+    const bool auto_snap = (auto_snapshot && opts_.enable_prefix_cache && opts_.prefix_cache_slots > 0 && kv_pos_start == 0 && !has_vision);
     const int snap_tail = (auto_snap && T >= 1024) ? ((T - 64) & ~63) : 0;
 
     const bool do_dflash_prefill = (dflash_w_.loaded && slot < 4 && kv_pos_start + T <= dflash_max_ctx_ &&

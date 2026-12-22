@@ -461,6 +461,8 @@ public:
     int kv_pool_used_tokens() const { return used_kv_pages_ * kKvPageSize; }
     int prefix_cache_count() const;
     const __nv_bfloat16* slot_last_hidden(int slot) const; // [3072] BF16 last hidden for slot
+    const __nv_bfloat16* slot_last_taps(int slot) const;   // [3 * 3072] BF16 EAGLE-3 taps for slot (nullptr without 3-tap)
+    int prefill_chunk_tokens() const { return effective_prefill_chunk(); }
 
     // Multi-slot prefill with optional Vision [IMG] embedding injection & automatic 4096-boundary prefix snapshotting!
     //   img_embeds_opt:    device BF16 pointer [n_img_tokens, 3072] (or nullptr for text-only)
@@ -473,13 +475,16 @@ public:
         const int* img_positions_opt = nullptr,
         int n_img_tokens = 0,
         bool compute_logits = true,
-        int kv_pos_start = 0);
+        int kv_pos_start = 0,
+        bool auto_snapshot = true); // false: the caller takes its own prefix snapshots
 
     // Per-slot O(1) GDP rollback after MTP/Prompt-Lookup verify (slot_id in 0..15, accepted_idx in 0..8)
     void rollback_gdp_slot(int slot_id, int accepted_idx);
 
     // Multi-slot 32-entry Radix/GDP + shared-KV-page prefix cache!
     int try_restore_prefix_snapshot_for_slot(int slot, const std::vector<int32_t>& prompt_ids, bool* out_mtp_valid = nullptr);
+    // Longest prefix shared with any cached snapshot, even where it cannot be resumed.
+    int longest_shared_prefix(const std::vector<int32_t>& tokens) const;
     void save_prefix_snapshot_from_slot(int slot, const std::vector<int32_t>& tokens,
                                         const __nv_bfloat16* d_last_hidden, bool mtp_valid,
                                         const __nv_bfloat16* d_last_taps = nullptr);

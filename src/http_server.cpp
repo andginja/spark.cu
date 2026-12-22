@@ -680,10 +680,22 @@ void HttpServer::dispatch_generation(const GenerationRequest& req,
     }
 }
 
+static std::string openai_cache_usage(const GenerationStats& st) {
+    return ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(st.cached_prefix_tokens) + "}";
+}
+
+// Anthropic counts cached tokens outside `input_tokens`.
+static std::string anthropic_input_usage(const GenerationStats& st) {
+    return "\"input_tokens\":" + std::to_string(std::max(0, st.prompt_tokens - st.cached_prefix_tokens)) +
+           ",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":" +
+           std::to_string(st.cached_prefix_tokens);
+}
+
 void HttpServer::record_metrics(const GenerationStats& st) {
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     total_requests_ += 1;
     total_prompt_tokens_ += static_cast<uint64_t>(std::max(0, st.prompt_tokens));
+    total_cached_prompt_tokens_ += static_cast<uint64_t>(std::max(0, st.cached_prefix_tokens));
     total_completion_tokens_ += static_cast<uint64_t>(std::max(0, st.completion_tokens));
     total_mtp_proposed_ += static_cast<uint64_t>(std::max(0, st.mtp_proposed));
     total_mtp_accepted_ += static_cast<uint64_t>(std::max(0, st.mtp_accepted));
@@ -704,6 +716,7 @@ MetricsSnapshot HttpServer::metrics_snapshot() const {
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     s.total_requests = total_requests_;
     s.total_prompt_tokens = total_prompt_tokens_;
+    s.total_cached_prompt_tokens = total_cached_prompt_tokens_;
     s.total_completion_tokens = total_completion_tokens_;
     s.total_mtp_proposed = total_mtp_proposed_;
     s.total_mtp_accepted = total_mtp_accepted_;
@@ -830,7 +843,7 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
         std::snprintf(
             buf, sizeof(buf),
             "{\"model\":%s,\"active_requests\":%llu,\"waiting_requests\":%llu,\"total_requests\":%llu,"
-            "\"total_prompt_tokens\":%llu,\"total_completion_tokens\":%llu,"
+            "\"total_prompt_tokens\":%llu,\"total_cached_prompt_tokens\":%llu,\"total_completion_tokens\":%llu,"
             "\"decode_tok_s\":%.3f,\"prefill_tok_s\":%.3f,"
             "\"avg_decode_tok_s\":%.3f,\"avg_prefill_tok_s\":%.3f,"
             "\"mtp_acceptance_rate\":%.4f,\"mtp_accepted_tokens\":%llu,"
@@ -840,6 +853,7 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
             static_cast<unsigned long long>(m.waiting_requests),
             static_cast<unsigned long long>(m.total_requests),
             static_cast<unsigned long long>(m.total_prompt_tokens),
+            static_cast<unsigned long long>(m.total_cached_prompt_tokens),
             static_cast<unsigned long long>(m.total_completion_tokens),
             m.last_decode_tok_s, m.last_prefill_tok_s,
             m.avg_decode_tok_s, m.avg_prefill_tok_s,
@@ -868,6 +882,9 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
         << "# TYPE spark_cu_prompt_tokens_total counter\n"
         << "spark_cu_prompt_tokens_total " << m.total_prompt_tokens << "\n"
         << "vllm:prompt_tokens_total " << m.total_prompt_tokens << "\n"
+        << "# HELP spark_cu_prompt_tokens_cached_total Prompt tokens reused from the prefix cache\n"
+        << "# TYPE spark_cu_prompt_tokens_cached_total counter\n"
+        << "spark_cu_prompt_tokens_cached_total " << m.total_cached_prompt_tokens << "\n"
         << "# HELP spark_cu_completion_tokens_total Total completion tokens generated\n"
         << "# TYPE spark_cu_completion_tokens_total counter\n"
         << "spark_cu_completion_tokens_total " << m.total_completion_tokens << "\n"
@@ -1117,7 +1134,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         resp += std::to_string(stats.prompt_tokens);
         resp += ",\"completion_tokens\":" + std::to_string(stats.completion_tokens);
         resp += ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens);
-        resp += "}}";
+        resp += openai_cache_usage(stats) + "}}";
         send_http_response(fd, 200, "OK", "application/json", resp);
         return;
     }
@@ -1171,7 +1188,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                 std::to_string(stats.prompt_tokens) +
                 ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                 ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                "}}";
+                openai_cache_usage(stats) + "}}";
             client_ok = send_sse_data(fd, usage_chunk);
         }
 
@@ -1408,7 +1425,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                     ",\"input\":" + ensure_json_object(tc.arguments_json) + "}";
         }
         resp += "],\"stop_reason\":" + json_quote(stop_reason) +
-                ",\"stop_sequence\":null,\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
+                ",\"stop_sequence\":null,\"usage\":{" + anthropic_input_usage(stats) +
                 ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
         send_http_response(fd, 200, "OK", "application/json", resp);
         return;
@@ -1515,7 +1532,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         const char* stop_reason = map_stop_reason(stats.finish_reason, parser.has_tool_calls());
         std::string md =
             "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":" + json_quote(stop_reason) +
-            ",\"stop_sequence\":null},\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
+            ",\"stop_sequence\":null},\"usage\":{" + anthropic_input_usage(stats) +
             ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
         send_anthropic_sse(fd, "message_delta", md);
         send_anthropic_sse(fd, "message_stop", "{\"type\":\"message_stop\"}");

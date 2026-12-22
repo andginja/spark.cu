@@ -32,7 +32,7 @@ CORE_SRCS   := $(SRC_DIR)/safetensors.cpp
 HOST_SRCS   := $(SRC_DIR)/tekken.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/scheduler.cpp
 CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetensors.hpp \
                $(SRC_DIR)/think_guard.hpp $(SRC_DIR)/scheduler.hpp $(SRC_DIR)/vision.hpp \
-               $(SRC_DIR)/image_decode.hpp $(SRC_DIR)/suffix_automaton.hpp
+               $(SRC_DIR)/image_decode.hpp $(SRC_DIR)/suffix_automaton.hpp $(SRC_DIR)/prefix_plan.hpp
 KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
                $(SRC_DIR)/kernels_gdp.cuh $(SRC_DIR)/kernels_dsa.cuh $(SRC_DIR)/kernels_misc.cuh \
                $(SRC_DIR)/kernels_sm121_prefill.cuh $(SRC_DIR)/prefill_fp8.cuh $(SRC_DIR)/prefill_nvfp4.cuh \
@@ -66,10 +66,14 @@ $(BUILD_DIR)/test_tekken: $(TEST_DIR)/test_tekken.cpp $(SRC_DIR)/tekken.cpp $(SR
 $(BUILD_DIR)/test_http_server: $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/http_server.hpp $(SRC_DIR)/tekken.cpp $(SRC_DIR)/tekken.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_http_server.cpp $(SRC_DIR)/http_server.cpp $(SRC_DIR)/tekken.cpp $(LDFLAGS) -o $@
 
-test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server
+test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_prefix_plan
 	./$(BUILD_DIR)/test_loader
 	./$(BUILD_DIR)/test_tekken
 	./$(BUILD_DIR)/test_http_server
+	./$(BUILD_DIR)/test_prefix_plan
+
+$(BUILD_DIR)/test_prefix_plan: $(TEST_DIR)/test_prefix_plan.cpp $(SRC_DIR)/prefix_plan.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@

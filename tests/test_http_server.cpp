@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
                         GenerationStats& st) {
         auto prompt_ids = tok.format_chat_v15(req.messages, req.format_opts);
         st.prompt_tokens = static_cast<int32_t>(prompt_ids.size());
+        st.cached_prefix_tokens = 3;
         st.prefill_ms = 5.0;
         st.decode_ms = 20.0;
         st.mtp_proposed = 12;
@@ -152,6 +153,7 @@ int main(int argc, char** argv) {
         CHECK(c0.at("finish_reason").as_string() == "tool_calls");
         CHECK(j.at("usage").at("prompt_tokens").as_int() > 0);
         CHECK(j.at("usage").at("completion_tokens").as_int() > 0);
+        CHECK(j.at("usage").at("prompt_tokens_details").at("cached_tokens").as_int() == 3);
         std::printf("[PASS] POST /v1/chat/completions (non-streaming, reasoning + tool_calls + usage)\n");
     }
 
@@ -168,6 +170,7 @@ int main(int argc, char** argv) {
         CHECK(r.find("\"reasoning_content\"") != std::string::npos);
         CHECK(r.find("\"content\"") != std::string::npos);
         CHECK(r.find("\"usage\"") != std::string::npos);
+        CHECK(r.find("\"cached_tokens\":3") != std::string::npos);
         CHECK(r.find("data: [DONE]\n\n") != std::string::npos);
         std::printf("[PASS] POST /v1/chat/completions (streaming SSE)\n");
     }
@@ -226,10 +229,11 @@ int main(int argc, char** argv) {
     {
         auto r_prom = raw_http_call(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
         CHECK(r_prom.find("200 OK") != std::string::npos);
-        CHECK(r_prom.find("chonk_requests_total 4") != std::string::npos);
-        CHECK(r_prom.find("chonk_mtp_acceptance_rate 0.75") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_requests_total 4") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_mtp_acceptance_rate 0.75") != std::string::npos);
         CHECK(r_prom.find("vllm:spec_decode_draft_acceptance_rate 0.75") != std::string::npos);
         CHECK(r_prom.find("vllm:num_requests_waiting 0") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_prompt_tokens_cached_total 12") != std::string::npos);
 
         auto r_json = raw_http_call(port, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
         CHECK(r_json.find("200 OK") != std::string::npos);

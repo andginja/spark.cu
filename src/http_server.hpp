@@ -94,6 +94,7 @@ struct MetricsSnapshot {
     uint64_t waiting_requests = 0;
     uint64_t total_requests = 0;
     uint64_t total_prompt_tokens = 0;
+    uint64_t total_cached_prompt_tokens = 0;
     uint64_t total_completion_tokens = 0;
     uint64_t total_mtp_proposed = 0;
     uint64_t total_mtp_accepted = 0;
@@ -180,6 +181,7 @@ private:
     std::atomic<uint64_t> active_requests_{0};
     uint64_t total_requests_ = 0;
     uint64_t total_prompt_tokens_ = 0;
+    uint64_t total_cached_prompt_tokens_ = 0;
     uint64_t total_completion_tokens_ = 0;
     uint64_t total_mtp_proposed_ = 0;
     uint64_t total_mtp_accepted_ = 0;
