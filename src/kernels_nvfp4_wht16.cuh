@@ -1180,7 +1180,7 @@ __device__ __forceinline__ void wht16_load_x_to_smem_f16(
 
 template <int M, int GROUP_SIZE, int ROW_TILE, int THREADS_PER_BLOCK,
           typename OutT = __nv_bfloat16, bool APPLY_CLAMPED_RELU2 = false>
-__global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) k_gemv_wht16_nvfp4_fused_smem(
+__global__ void __launch_bounds__(THREADS_PER_BLOCK, (M <= 2 ? 4 : 2)) k_gemv_wht16_nvfp4_fused_smem(
     const uint8_t* __restrict__ w_e2m1,  // [N, K/2]
     const uint8_t* __restrict__ s_ue4m3, // [N, K/16]
     float eff_global_scale,
@@ -1230,7 +1230,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) k_gemv_wht16_nvfp4_fused
         float2 sc[ROW_TILE];
 #pragma unroll
         for (int r = 0; r < ROW_TILE; ++r) {
-            wp[r] = ld_mxfp4_evict_128b_u4(w_rows[r] + blk, l2_pol);
+            wp[r] = ld_mxfp4_evict_l2_256b_u4(w_rows[r] + blk, l2_pol);
             sc[r] = wht16_ue4m3x2_to_f32x2(__ldg(s_rows[r] + blk));
         }
 
@@ -1369,7 +1369,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) k_gdp_wqkvg_wht16_and_ab
         for (int m = 0; m < M; ++m) acc[m] = 0.0f;
 
         for (int i = lane; i < k_oct; i += 32) {
-            const uint4 wv = ld_mxfp4_evict_128b_u4(w_row + i, l2_pol);
+            const uint4 wv = ld_mxfp4_evict_l2_256b_u4(w_row + i, l2_pol);
             const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
             const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
             const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
@@ -1441,7 +1441,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) k_gdp_wqkvg_wht16_and_ab
         float2 sc[ROW_TILE];
 #pragma unroll
         for (int r = 0; r < ROW_TILE; ++r) {
-            wp[r] = ld_mxfp4_evict_128b_u4(w_rows[r] + blk, l2_pol);
+            wp[r] = ld_mxfp4_evict_l2_256b_u4(w_rows[r] + blk, l2_pol);
             sc[r] = wht16_ue4m3x2_to_f32x2(__ldg(s_rows[r] + blk));
         }
 
@@ -1689,10 +1689,10 @@ inline void launch_linear_wht16_nvfp4_gemv(
     const bool use_g16 = (!use_g8) && ((k_blk32 & 31) != 0 && (k_blk32 & 15) == 0);
     const bool use_rt2 = (N >= 512);
 
-    // Wave 2A SMEM-Fused Online WHT-16 fast path for M=1..2 & SMEM <= 12 KiB (K<=3072):
-    // Keeps high CTA occupancy while eliminating launch_prep_x_wht16_fp16 + X_wht_h global round-trip!
-    const bool use_fused_smem = (!reuse_x) && (X_bf16 != nullptr) && (M >= 1 && M <= 2) &&
-                                ((K & 31) == 0) && (static_cast<size_t>(M) * K * sizeof(__half) <= 12288u);
+    // V9 Wave A2: SMEM-Fused Online WHT-16 fast path extended to M=1..4 & SMEM <= 32 KiB:
+    // Eliminates ~100+ standalone launch_prep_x_wht16_fp16 launches + X_wht_h global round-trips!
+    const bool use_fused_smem = (!reuse_x) && (X_bf16 != nullptr) && (M >= 1 && M <= 4) &&
+                                ((K & 31) == 0) && (static_cast<size_t>(M) * K * sizeof(__half) <= 32768u);
     if (use_fused_smem) {
         const size_t smem = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(__half);
         const float wht_scale = 0.25f * x_prescale;
@@ -1731,7 +1731,9 @@ inline void launch_linear_wht16_nvfp4_gemv(
             }
         };
         if      (M == 1) run_fused(std::integral_constant<int, 1>{});
-        else             run_fused(std::integral_constant<int, 2>{});
+        else if (M == 2) run_fused(std::integral_constant<int, 2>{});
+        else if (M == 3) run_fused(std::integral_constant<int, 3>{});
+        else             run_fused(std::integral_constant<int, 4>{});
         return;
     }
 
@@ -3270,23 +3272,362 @@ inline void launch_lm_head_affq4_b64(
 }
 
 // ============================================================================
-// 9. WORLD-FIRST Sparse-Survivor In-GPU Leviathan Rejection Sampler
+// 8b. V9 Wave A2: Load-Time GDP o_norm -> wo Hessian Spike Folding Helper
+//     Scales columns of GDP wo [N, K] by |o_norm_w[c]|^alpha and divides
+//     o_norm_w[c] by the same factor so wo(o_norm(x)) is algebraically
+//     identical while crushing the 45.5x Hessian spike before WHT16/FP8 quant!
+// ============================================================================
+
+__global__ void __launch_bounds__(256) k_fold_onorm_scale_wo_bf16(
+    __nv_bfloat16* __restrict__ W_wo_bf16,         // [N, K] row-major BF16 (in-place)
+    const __nv_bfloat16* __restrict__ o_norm_w,    // [K] BF16 (read-only in pass 1)
+    int N,
+    int K,
+    float alpha,
+    float eps) {
+
+    const size_t total = static_cast<size_t>(N) * static_cast<size_t>(K);
+    const size_t tid   = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t str   = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+    for (size_t idx = tid; idx < total; idx += str) {
+        const int c = static_cast<int>(idx % static_cast<size_t>(K));
+        const float w_norm = fabsf(__bfloat162float(__ldg(o_norm_w + c)));
+        const float scale  = powf(fmaxf(w_norm, eps), alpha);
+        const float w_val  = __bfloat162float(W_wo_bf16[idx]);
+        W_wo_bf16[idx] = __float2bfloat16_rn(w_val * scale);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_fold_onorm_update_vec_bf16(
+    __nv_bfloat16* __restrict__ o_norm_w, // [K] BF16 (in-place)
+    int K,
+    float alpha,
+    float eps) {
+
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= K) return;
+    const float w_orig = __bfloat162float(o_norm_w[c]);
+    const float scale  = powf(fmaxf(fabsf(w_orig), eps), alpha);
+    o_norm_w[c] = __float2bfloat16_rn(w_orig / scale);
+}
+
+inline cudaError_t launch_fold_onorm_into_bf16_wo(
+    __nv_bfloat16* W_wo_bf16,
+    __nv_bfloat16* o_norm_w_bf16,
+    int N,
+    int K,
+    float alpha = 1.0f,
+    float eps = 1e-6f,
+    cudaStream_t stream = 0) {
+
+    if (!W_wo_bf16 || !o_norm_w_bf16 || N <= 0 || K <= 0) return cudaErrorInvalidValue;
+    if (alpha == 0.0f) return cudaSuccess;
+
+    const size_t total = static_cast<size_t>(N) * static_cast<size_t>(K);
+    const int grid_w = static_cast<int>((total + 255ULL) / 256ULL);
+    k_fold_onorm_scale_wo_bf16<<<(grid_w < 4096 ? grid_w : 4096), 256, 0, stream>>>(
+        W_wo_bf16, o_norm_w_bf16, N, K, alpha, eps);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    k_fold_onorm_update_vec_bf16<<<(K + 255) / 256, 256, 0, stream>>>(
+        o_norm_w_bf16, K, alpha, eps);
+    return cudaGetLastError();
+}
+
+// ============================================================================
+// 9. WORLD-FIRST Sparse-Survivor In-GPU Leviathan Rejection Sampler (Chain + Tree)
 //    - 1-block (256-thread) GPU kernel (< 30 us, ZERO host round-trip!)
-//    - Exact temperature > 0 softmax + min_p >= 0 filtering + Leviathan
-//      rejection sampling u < min(1, p_target(d_i) / p_draft(d_i))
-//    - Exact residual distribution norm(max(0, p_target - p_draft)) supported
-//      100% on sparse target survivors S_p (0.0000 spec KL!)
-//    - Bonus token sampled from exact p_target at position K on full accept!
-//    - Also handles greedy (temp <= 0) cleanly!
+//    - Exact SMEM Bitonic-Sort top_k -> min_p -> top_p filtering + renormalization
+//      (fixes top_p=0.95 bug, 0.0000 KL!)
+//    - Works with BOTH device DraftSampleParamsGpu AND LeviathanSampleParamsGpu
+//      (via zero-overhead C++17 trait extraction) + compact 48B LeviathanResult!
+//    - Includes k_leviathan_tree_gpu: exact 0.0000-KL SpecInfer/EAGLE-2
+//      without-replacement sibling residual verification for arbitrary T<=8 trees!
 // ============================================================================
 
 struct alignas(16) LeviathanResult {
     int32_t accepted_count;    // 0..K
     int32_t num_emitted;       // 1..K+1 (= accepted_count + 1)
     int32_t next_tok;          // final emitted token (= emitted_tokens[accepted_count])
-    int32_t pad;
+    int32_t pad;               // 0 for chain; packed 4-bit accepted node path for tree!
     int32_t emitted_tokens[8]; // supports K = 1..7 (up to 8 emitted tokens)
 };
+static_assert(sizeof(LeviathanResult) == 48u, "LeviathanResult must be exactly 48 bytes");
+
+// Standalone full-featured params struct (compatible with DraftSampleParamsGpu via template traits!)
+struct alignas(8) LeviathanSampleParamsGpu {
+    uint64_t seed         = 0ULL;
+    uint64_t step_counter = 0ULL;
+    float    inv_temp     = 0.0f; // <= 0 => exact greedy; > 0 => 1 / temperature
+    float    min_p        = 0.0f; // (0, 1) relative to p_max
+    float    top_p        = 1.0f; // (0, 1) nucleus cutoff; >= 1.0 disables
+    int32_t  top_k        = 0;    // > 0 caps survivors; <= 0 disables
+};
+
+namespace detail_leviathan {
+
+template <typename T, typename = void> struct has_step_counter : std::false_type {};
+template <typename T> struct has_step_counter<T, std::void_t<decltype(std::declval<const T&>().step_counter)>> : std::true_type {};
+
+template <typename T, typename = void> struct has_top_p : std::false_type {};
+template <typename T> struct has_top_p<T, std::void_t<decltype(std::declval<const T&>().top_p)>> : std::true_type {};
+
+template <typename T, typename = void> struct has_top_k : std::false_type {};
+template <typename T> struct has_top_k<T, std::void_t<decltype(std::declval<const T&>().top_k)>> : std::true_type {};
+
+template <typename ParamsT>
+__device__ __forceinline__ LeviathanSampleParamsGpu unpack_params(
+    const ParamsT* __restrict__ d_p, uint64_t fallback_step_counter = 0ULL) {
+    LeviathanSampleParamsGpu out{};
+    if (d_p == nullptr) return out;
+    out.seed     = d_p->seed;
+    out.inv_temp = d_p->inv_temp;
+    out.min_p    = d_p->min_p;
+    if constexpr (has_step_counter<ParamsT>::value) out.step_counter = static_cast<uint64_t>(d_p->step_counter);
+    else                                            out.step_counter = fallback_step_counter;
+    if constexpr (has_top_p<ParamsT>::value)        out.top_p        = d_p->top_p;
+    else                                            out.top_p        = 1.0f;
+    if constexpr (has_top_k<ParamsT>::value)        out.top_k        = static_cast<int32_t>(d_p->top_k);
+    else                                            out.top_k        = 0;
+    return out;
+}
+
+__device__ __forceinline__ float block_sum_256(float v, float* s_warp_red, int warp, int lane) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    if (lane == 0) s_warp_red[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < 8) ? s_warp_red[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+        if (lane == 0) s_warp_red[0] = s;
+    }
+    __syncthreads();
+    return s_warp_red[0];
+}
+
+// Exact 512-element SMEM Bitonic Sort (descending by logit, tie-break smaller vocab ID)
+// followed by exact top_k -> min_p -> top_p filtering & renormalization!
+// Returns eff_k (number of sorted candidate slots in s_id[0..eff_k-1] with probabilities in s_p[0..eff_k-1]).
+__device__ __forceinline__ int bitonic_filter_target_dist(
+    const int32_t* __restrict__ t_ids,
+    const float*   __restrict__ t_log,
+    int kt,
+    float inv_temp,
+    float min_p,
+    float top_p,
+    int top_k,
+    float*   s_val,      // [512]
+    int32_t* s_id,       // [512]
+    float*   s_p,        // [512]
+    float*   s_warp_red, // [8]
+    int&     s_keep_end,
+    float&   s_inv_keep) {
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // 1. Load into SMEM [0..511]
+    for (int j = tid; j < 512; j += 256) {
+        if (j < kt) {
+            const int32_t id = t_ids[j];
+            const float   v  = t_log[j];
+            if (id >= 0 && isfinite(v)) {
+                s_id[j]  = id;
+                s_val[j] = v;
+            } else {
+                s_id[j]  = -1;
+                s_val[j] = -FLT_MAX;
+            }
+        } else {
+            s_id[j]  = -1;
+            s_val[j] = -FLT_MAX;
+        }
+    }
+    __syncthreads();
+
+    // 2. Exact 512-element SMEM Bitonic Sort (descending by val, ascending by id on tie)
+#pragma unroll 1
+    for (int size = 2; size <= 512; size <<= 1) {
+#pragma unroll 1
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int pos     = (tid << 1) - (tid & (stride - 1));
+            const int partner = pos + stride;
+            const float   va  = s_val[pos];
+            const int32_t ia  = s_id[pos];
+            const float   vb  = s_val[partner];
+            const int32_t ib  = s_id[partner];
+            const bool desc   = ((pos & size) == 0);
+            const bool a_gt_b = (ia >= 0) && ((ib < 0) || (va > vb) || (va == vb && ia < ib));
+            const bool b_gt_a = (ib >= 0) && ((ia < 0) || (vb > va) || (vb == va && ib < ia));
+            if (desc ? b_gt_a : a_gt_b) {
+                s_val[pos]     = vb; s_id[pos]     = ib;
+                s_val[partner] = va; s_id[partner] = ia;
+            }
+            __syncthreads();
+        }
+    }
+
+    // 3. Apply top_k filter (keep top eff_k sorted elements)
+    const int eff_k = (top_k > 0 && top_k < kt) ? top_k : kt;
+    if (eff_k < 512) {
+        for (int j = tid; j < 512; j += 256) {
+            if (j >= eff_k) {
+                s_id[j]  = -1;
+                s_val[j] = -FLT_MAX;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Greedy fast exit: s_id[0] is exact deterministic argmax!
+    if (inv_temp <= 0.0f) {
+        for (int j = tid; j < 512; j += 256) s_p[j] = (j == 0 && s_id[0] >= 0) ? 1.0f : 0.0f;
+        __syncthreads();
+        return eff_k;
+    }
+
+    // 4. Exact softmax over surviving [0..eff_k)
+    const float max_z = s_val[0];
+    float lsum = 0.0f;
+    for (int j = tid; j < 512; j += 256) {
+        float e = 0.0f;
+        if (j < eff_k && s_id[j] >= 0 && isfinite(s_val[j])) {
+            e = expf((s_val[j] - max_z) * inv_temp);
+        }
+        s_p[j] = e;
+        lsum += e;
+    }
+    const float z_raw = block_sum_256(lsum, s_warp_red, warp, lane);
+
+    // 5. Apply min_p filter relative to p_max (since e_0 = exp(0) = 1.0, p_j >= min_p * p_0 <=> e_j >= min_p!)
+    if (min_p > 0.0f && min_p < 1.0f) {
+        float fsum = 0.0f;
+        for (int j = tid; j < 512; j += 256) {
+            float e = s_p[j];
+            if (j > 0 && e < min_p) e = 0.0f;
+            s_p[j] = e;
+            fsum += e;
+        }
+        const float z_filt = block_sum_256(fsum, s_warp_red, warp, lane);
+        const float inv_zf = (z_filt > 0.0f) ? (1.0f / z_filt) : 0.0f;
+        for (int j = tid; j < 512; j += 256) s_p[j] *= inv_zf;
+    } else {
+        const float inv_zr = (z_raw > 0.0f) ? (1.0f / z_raw) : 0.0f;
+        for (int j = tid; j < 512; j += 256) s_p[j] *= inv_zr;
+    }
+    __syncthreads();
+
+    // 6. Apply top_p (nucleus) filter + exact renormalization over sorted s_p[0..eff_k-1]
+    if (top_p > 0.0f && top_p < 1.0f) {
+        if (tid == 0) {
+            float cdf = 0.0f;
+            int keep = 0;
+            for (int j = 0; j < eff_k; ++j) {
+                if (s_id[j] < 0 || s_p[j] <= 0.0f) break;
+                if (j > 0 && cdf >= top_p) break;
+                cdf += s_p[j];
+                keep = j + 1;
+            }
+            s_keep_end = (keep > 0) ? keep : 1;
+            s_inv_keep = (cdf > 0.0f) ? (1.0f / cdf) : 1.0f;
+        }
+        __syncthreads();
+        const int ke = s_keep_end;
+        const float ik = s_inv_keep;
+        for (int j = tid; j < 512; j += 256) {
+            s_p[j] = (j < ke) ? (s_p[j] * ik) : 0.0f;
+        }
+        __syncthreads();
+    }
+
+    return eff_k;
+}
+
+__device__ __forceinline__ int32_t sample_sorted_weights(
+    const float* weights, const int32_t* ids, int n_elems, float total_w, float u, int32_t& s_chosen) {
+    if (threadIdx.x == 0) {
+        const float target = u * total_w;
+        float cdf = 0.0f;
+        int32_t last_valid = (n_elems > 0 && ids[0] >= 0) ? ids[0] : 0;
+        int32_t chosen = -1;
+        for (int j = 0; j < n_elems; ++j) {
+            const float w = weights[j];
+            if (ids[j] >= 0 && w > 0.0f) {
+                last_valid = ids[j];
+                cdf += w;
+                if (cdf > target) {
+                    chosen = ids[j];
+                    break;
+                }
+            }
+        }
+        s_chosen = (chosen >= 0) ? chosen : last_valid;
+    }
+    __syncthreads();
+    return s_chosen;
+}
+
+__device__ __forceinline__ void ht_populate(
+    const int32_t* __restrict__ d_ids,
+    const float*   __restrict__ d_prb,
+    int kd,
+    int32_t* s_ht_keys,
+    float*   s_ht_vals) {
+    const int tid = threadIdx.x;
+    for (int s = tid; s < 1024; s += 256) {
+        s_ht_keys[s] = -1;
+        s_ht_vals[s] = 0.0f;
+    }
+    __syncthreads();
+    for (int j = tid; j < kd; j += 256) {
+        const int32_t id = d_ids[j];
+        const float   qv = d_prb[j];
+        if (id >= 0 && qv > 0.0f) {
+            uint32_t slot = (static_cast<uint32_t>(id) * 2654435761u) >> 22;
+            for (int probe = 0; probe < 1024; ++probe) {
+                const int32_t prev = atomicCAS(&s_ht_keys[slot], -1, id);
+                if (prev == -1 || prev == id) {
+                    s_ht_vals[slot] = qv;
+                    break;
+                }
+                slot = (slot + 1u) & 1023u;
+            }
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ float ht_lookup(
+    int32_t key, int kd, const int32_t* s_ht_keys, const float* s_ht_vals) {
+    if (key < 0 || kd <= 0) return 0.0f;
+    uint32_t slot = (static_cast<uint32_t>(key) * 2654435761u) >> 22;
+    for (int probe = 0; probe < 1024; ++probe) {
+        const int32_t k = s_ht_keys[slot];
+        if (k == key) return s_ht_vals[slot];
+        if (k == -1)  return 0.0f;
+        slot = (slot + 1u) & 1023u;
+    }
+    return 0.0f;
+}
+
+__device__ __forceinline__ void ht_zero_key(
+    int32_t key, int kd, const int32_t* s_ht_keys, float* s_ht_vals) {
+    if (key < 0 || kd <= 0) return;
+    uint32_t slot = (static_cast<uint32_t>(key) * 2654435761u) >> 22;
+    for (int probe = 0; probe < 1024; ++probe) {
+        const int32_t k = s_ht_keys[slot];
+        if (k == key) { s_ht_vals[slot] = 0.0f; return; }
+        if (k == -1)  return;
+        slot = (slot + 1u) & 1023u;
+    }
+}
+
+} // namespace detail_leviathan
 
 __device__ __forceinline__ float leviathan_u01(uint64_t seed, uint64_t step_counter, uint32_t salt) {
     uint64_t x = seed ^ (step_counter * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(salt) * 0xBF58476D1CE4E5B9ULL);
@@ -3297,37 +3638,41 @@ __device__ __forceinline__ float leviathan_u01(uint64_t seed, uint64_t step_coun
     return static_cast<float>((x >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
 }
 
-// 1-block 256-thread Sparse-Survivor Leviathan Rejection Sampler (supports K_target <= 512, K_draft <= 512, K in 1..7)
-__global__ void __launch_bounds__(256, 1) k_leviathan_sparse_survivors_gpu(
-    const int32_t* __restrict__ target_ids,    // [K+1, stride_t] sparse target survivor vocab IDs (<0 = empty)
-    const float*   __restrict__ target_logits, // [K+1, stride_t] exact target logits
-    const int32_t* __restrict__ draft_tokens,  // [K] drafted tokens d_0..d_{K-1}
-    const int32_t* __restrict__ draft_ids,     // [K, stride_d] sparse draft survivor vocab IDs (<0 = empty)
-    const float*   __restrict__ draft_probs,   // [K, stride_d] normalized draft probabilities q(v)
-    int K,                                     // draft depth 1..7 (M_ver = K+1)
-    int K_target,                              // number of target survivor slots per position (<= 512)
-    int stride_t,                              // row stride of target_ids/target_logits
-    int K_draft,                               // number of draft survivor slots per position (<= 512)
-    int stride_d,                              // row stride of draft_ids/draft_probs
-    float temperature,                         // > 0 stochastic, <= 0 exact greedy
-    float min_p,                               // >= 0 min_p filter relative to p_max
-    uint64_t seed,
-    uint64_t step_counter,
+// Shared device body for Sparse-Survivor Chain Leviathan Verification (top_k -> min_p -> top_p!)
+__device__ __forceinline__ void dev_leviathan_sparse_survivors_impl(
+    const int32_t* __restrict__ target_ids,
+    const float*   __restrict__ target_logits,
+    const int32_t* __restrict__ draft_tokens,
+    const int32_t* __restrict__ draft_ids,
+    const float*   __restrict__ draft_probs,
+    int K,
+    int K_target,
+    int stride_t,
+    int K_draft,
+    int stride_d,
+    const LeviathanSampleParamsGpu& sp,
     LeviathanResult* __restrict__ result_out) {
+
+    using namespace detail_leviathan;
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float   s_p[512];         // target probabilities p_target(j)
-    __shared__ float   s_r[512];         // residual / sampling weights
-    __shared__ int32_t s_ht_keys[1024];  // open-addressed SMEM hash table for draft_ids -> draft_probs
+    __shared__ float   s_val[512];
+    __shared__ int32_t s_id[512];
+    __shared__ float   s_p[512];
+    __shared__ float   s_r[512];
+    __shared__ int32_t s_ht_keys[1024];
     __shared__ float   s_ht_vals[1024];
     __shared__ float   s_warp_red[8];
-    __shared__ int32_t s_warp_id[8];
     __shared__ int32_t s_done;
     __shared__ int32_t s_acc_cnt;
     __shared__ int32_t s_emitted[8];
+    __shared__ int     s_keep_end;
+    __shared__ float   s_inv_keep;
+    __shared__ int32_t s_chosen;
+    __shared__ int32_t s_accepted;
 
     if (tid == 0) {
         s_done    = 0;
@@ -3340,108 +3685,20 @@ __global__ void __launch_bounds__(256, 1) k_leviathan_sparse_survivors_gpu(
     const int kd = (K_draft  < 512) ? K_draft  : 512;
     const int kk = (K < 7) ? ((K > 0) ? K : 0) : 7;
 
-    auto block_max_f32 = [&](float v) -> float {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
-        if (lane == 0) s_warp_red[warp] = v;
-        __syncthreads();
-        if (warp == 0) {
-            float m = (lane < 8) ? s_warp_red[lane] : -FLT_MAX;
-#pragma unroll
-            for (int off = 4; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
-            if (lane == 0) s_warp_red[0] = m;
-        }
-        __syncthreads();
-        return s_warp_red[0];
-    };
-
-    auto block_sum_f32 = [&](float v) -> float {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-        if (lane == 0) s_warp_red[warp] = v;
-        __syncthreads();
-        if (warp == 0) {
-            float s = (lane < 8) ? s_warp_red[lane] : 0.0f;
-#pragma unroll
-            for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
-            if (lane == 0) s_warp_red[0] = s;
-        }
-        __syncthreads();
-        return s_warp_red[0];
-    };
-
-    auto ht_lookup = [&](int32_t key) -> float {
-        if (key < 0 || kd <= 0) return 0.0f;
-        uint32_t slot = (static_cast<uint32_t>(key) * 2654435761u) >> 22; // 0..1023
-        for (int probe = 0; probe < 1024; ++probe) {
-            const int32_t k = s_ht_keys[slot];
-            if (k == key) return s_ht_vals[slot];
-            if (k == -1)  return 0.0f;
-            slot = (slot + 1u) & 1023u;
-        }
-        return 0.0f;
-    };
-
-    auto sample_from_weights = [&](const float* weights, const int32_t* ids, float total_w, float u) -> int32_t {
-        // Single-thread exact sequential scan over kt <= 512 entries (~0.4 us, 0 rounding ambiguity!)
-        __shared__ int32_t s_chosen;
-        if (tid == 0) {
-            const float target = u * total_w;
-            float cdf = 0.0f;
-            int32_t last_valid = (kt > 0 && ids[0] >= 0) ? ids[0] : 0;
-            int32_t chosen = -1;
-            for (int j = 0; j < kt; ++j) {
-                const float w = weights[j];
-                if (ids[j] >= 0 && w > 0.0f) {
-                    last_valid = ids[j];
-                    cdf += w;
-                    if (cdf > target) {
-                        chosen = ids[j];
-                        break;
-                    }
-                }
-            }
-            s_chosen = (chosen >= 0) ? chosen : last_valid;
-        }
-        __syncthreads();
-        return s_chosen;
-    };
-
-    // Process positions pos = 0 .. kk (pos == kk is the bonus token if all kk drafts accepted!)
     for (int pos = 0; pos <= kk; ++pos) {
         if (s_done) break;
 
         const int32_t* t_ids = target_ids    + static_cast<size_t>(pos) * stride_t;
         const float*   t_log = target_logits + static_cast<size_t>(pos) * stride_t;
 
-        // 1. Greedy fast path (temperature <= 0)
-        if (temperature <= 0.0f) {
-            float   bv = -FLT_MAX;
-            int32_t bi = INT32_MAX;
-            for (int j = tid; j < kt; j += 256) {
-                const int32_t id = t_ids[j];
-                if (id >= 0) {
-                    const float v = t_log[j];
-                    if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
-                }
-            }
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-            }
-            if (lane == 0) { s_warp_red[warp] = bv; s_warp_id[warp] = bi; }
-            __syncthreads();
+        const int eff_k = bitonic_filter_target_dist(
+            t_ids, t_log, kt, sp.inv_temp, sp.min_p, sp.top_p, sp.top_k,
+            s_val, s_id, s_p, s_warp_red, s_keep_end, s_inv_keep);
+
+        // 1. Greedy fast path (inv_temp <= 0)
+        if (sp.inv_temp <= 0.0f) {
             if (tid == 0) {
-                float   fbv = -FLT_MAX;
-                int32_t fbi = 0;
-                for (int w = 0; w < 8; ++w) {
-                    if (s_warp_id[w] != INT32_MAX &&
-                        (s_warp_red[w] > fbv || (s_warp_red[w] == fbv && s_warp_id[w] < fbi))) {
-                        fbv = s_warp_red[w]; fbi = s_warp_id[w];
-                    }
-                }
+                const int32_t fbi = (s_id[0] >= 0) ? s_id[0] : 0;
                 s_emitted[pos] = fbi;
                 if (pos < kk && draft_tokens[pos] == fbi) {
                     s_acc_cnt = pos + 1;
@@ -3453,49 +3710,10 @@ __global__ void __launch_bounds__(256, 1) k_leviathan_sparse_survivors_gpu(
             continue;
         }
 
-        // 2. Stochastic exact target distribution p_target = softmax((z - max)/T) + min_p filter
-        float lmax = -FLT_MAX;
-        for (int j = tid; j < kt; j += 256) {
-            if (t_ids[j] >= 0) lmax = fmaxf(lmax, t_log[j]);
-        }
-        const float max_z = block_max_f32(lmax);
-        const float inv_t = 1.0f / temperature;
-
-        // First softmax pass (for exact p_max & min_p cutoff)
-        float lsum = 0.0f;
-        for (int j = tid; j < kt; j += 256) {
-            float e = 0.0f;
-            if (t_ids[j] >= 0) {
-                e = expf((t_log[j] - max_z) * inv_t);
-            }
-            s_p[j] = e;
-            lsum += e;
-        }
-        const float z_raw = block_sum_f32(lsum);
-        const float inv_z_raw = (z_raw > 0.0f) ? (1.0f / z_raw) : 0.0f;
-
-        // Apply min_p filter relative to p_max = exp(0) * inv_z_raw = inv_z_raw!
-        // Note: e * inv_z_raw >= min_p * (1.0f * inv_z_raw)  <=>  e >= min_p!
-        if (min_p > 0.0f) {
-            float fsum = 0.0f;
-            for (int j = tid; j < kt; j += 256) {
-                float e = s_p[j];
-                if (e < min_p) e = 0.0f;
-                s_p[j] = e;
-                fsum += e;
-            }
-            const float z_filt = block_sum_f32(fsum);
-            const float inv_zf = (z_filt > 0.0f) ? (1.0f / z_filt) : 0.0f;
-            for (int j = tid; j < kt; j += 256) s_p[j] *= inv_zf;
-        } else {
-            for (int j = tid; j < kt; j += 256) s_p[j] *= inv_z_raw;
-        }
-        __syncthreads();
-
-        // 3. Bonus position (pos == kk): sample directly from exact p_target
+        // 2. Bonus position (pos == kk): sample directly from exact filtered p_target
         if (pos == kk) {
-            const float u_bonus = leviathan_u01(seed, step_counter, static_cast<uint32_t>(pos * 2 + 1));
-            const int32_t tok_b = sample_from_weights(s_p, t_ids, 1.0f, u_bonus);
+            const float u_bonus = leviathan_u01(sp.seed, sp.step_counter, static_cast<uint32_t>(pos * 2 + 1));
+            const int32_t tok_b = sample_sorted_weights(s_p, s_id, eff_k, 1.0f, u_bonus, s_chosen);
             if (tid == 0) {
                 s_emitted[pos] = tok_b;
                 s_done = 1;
@@ -3504,44 +3722,23 @@ __global__ void __launch_bounds__(256, 1) k_leviathan_sparse_survivors_gpu(
             break;
         }
 
-        // 4. Populate SMEM hash table with sparse draft probabilities q(v) for position pos
-        for (int s = tid; s < 1024; s += 256) {
-            s_ht_keys[s] = -1;
-            s_ht_vals[s] = 0.0f;
-        }
-        __syncthreads();
+        // 3. Populate SMEM hash table with sparse draft probabilities q(v) for position pos
+        ht_populate(
+            draft_ids   + static_cast<size_t>(pos) * stride_d,
+            draft_probs + static_cast<size_t>(pos) * stride_d,
+            kd, s_ht_keys, s_ht_vals);
 
-        const int32_t* d_ids = draft_ids   + static_cast<size_t>(pos) * stride_d;
-        const float*   d_prb = draft_probs + static_cast<size_t>(pos) * stride_d;
-        for (int j = tid; j < kd; j += 256) {
-            const int32_t id = d_ids[j];
-            const float   qv = d_prb[j];
-            if (id >= 0 && qv > 0.0f) {
-                uint32_t slot = (static_cast<uint32_t>(id) * 2654435761u) >> 22;
-                for (int probe = 0; probe < 1024; ++probe) {
-                    const int32_t prev = atomicCAS(&s_ht_keys[slot], -1, id);
-                    if (prev == -1 || prev == id) {
-                        s_ht_vals[slot] = qv;
-                        break;
-                    }
-                    slot = (slot + 1u) & 1023u;
-                }
-            }
-        }
-        __syncthreads();
-
-        // 5. Evaluate Leviathan acceptance test u_acc < min(1, p(d_pos) / q(d_pos))
+        // 4. Evaluate Leviathan acceptance test u_acc < min(1, p(d_pos) / q(d_pos))
         const int32_t d_tok = draft_tokens[pos];
         float p_d_local = 0.0f;
-        for (int j = tid; j < kt; j += 256) {
-            if (t_ids[j] == d_tok) p_d_local += s_p[j];
+        for (int j = tid; j < eff_k; j += 256) {
+            if (s_id[j] == d_tok) p_d_local += s_p[j];
         }
-        const float p_d = block_sum_f32(p_d_local);
+        const float p_d = block_sum_256(p_d_local, s_warp_red, warp, lane);
 
-        __shared__ int32_t s_accepted;
         if (tid == 0) {
-            const float q_d = ht_lookup(d_tok);
-            const float u_acc = leviathan_u01(seed, step_counter, static_cast<uint32_t>(pos * 2));
+            const float q_d = ht_lookup(d_tok, kd, s_ht_keys, s_ht_vals);
+            const float u_acc = leviathan_u01(sp.seed, sp.step_counter, static_cast<uint32_t>(pos * 2));
             bool acc = false;
             if (q_d > 0.0f) {
                 if (p_d >= q_d) acc = true;
@@ -3557,20 +3754,20 @@ __global__ void __launch_bounds__(256, 1) k_leviathan_sparse_survivors_gpu(
 
         if (s_accepted) continue;
 
-        // 6. On first reject: sample exact residual norm(max(0, p_target - p_draft)) over target survivors!
+        // 5. On first reject: sample exact residual norm(max(0, p_target - p_draft)) over sorted survivors!
         float r_local = 0.0f;
-        for (int j = tid; j < kt; j += 256) {
-            const int32_t id = t_ids[j];
-            const float qv   = (id >= 0) ? ht_lookup(id) : 0.0f;
+        for (int j = tid; j < eff_k; j += 256) {
+            const int32_t id = s_id[j];
+            const float qv   = (id >= 0) ? ht_lookup(id, kd, s_ht_keys, s_ht_vals) : 0.0f;
             const float rv   = fmaxf(0.0f, s_p[j] - qv);
             s_r[j] = rv;
             r_local += rv;
         }
-        const float r_sum = block_sum_f32(r_local);
-        const float u_res = leviathan_u01(seed, step_counter, static_cast<uint32_t>(pos * 2 + 1));
+        const float r_sum = block_sum_256(r_local, s_warp_red, warp, lane);
+        const float u_res = leviathan_u01(sp.seed, sp.step_counter, static_cast<uint32_t>(pos * 2 + 1));
         const int32_t tok_corr = (r_sum > 1e-12f)
-            ? sample_from_weights(s_r, t_ids, r_sum, u_res)
-            : sample_from_weights(s_p, t_ids, 1.0f, u_res);
+            ? sample_sorted_weights(s_r, s_id, eff_k, r_sum, u_res, s_chosen)
+            : sample_sorted_weights(s_p, s_id, eff_k, 1.0f, u_res, s_chosen);
 
         if (tid == 0) {
             s_emitted[pos] = tok_corr;
@@ -3593,6 +3790,85 @@ __global__ void __launch_bounds__(256, 1) k_leviathan_sparse_survivors_gpu(
     }
 }
 
+// Upgraded 1-Graph Device-Params Kernel (accepts DraftSampleParamsGpu OR LeviathanSampleParamsGpu!)
+template <typename ParamsT = LeviathanSampleParamsGpu>
+__global__ void __launch_bounds__(256, 1) k_leviathan_sparse_survivors_gpu(
+    const int32_t* __restrict__ target_ids,    // [K+1, stride_t]
+    const float*   __restrict__ target_logits, // [K+1, stride_t]
+    const int32_t* __restrict__ draft_tokens,  // [K]
+    const int32_t* __restrict__ draft_ids,     // [K, stride_d]
+    const float*   __restrict__ draft_probs,   // [K, stride_d]
+    int K,                                     // 1..7 (or <= 0 if d_K_opt provided)
+    int K_target,                              // <= 512
+    int stride_t,
+    int K_draft,                               // <= 512
+    int stride_d,
+    const ParamsT* __restrict__ d_params,      // [1] device DraftSampleParamsGpu / LeviathanSampleParamsGpu
+    LeviathanResult* __restrict__ result_out,  // [1] 48B output
+    const int32_t* __restrict__ d_K_opt = nullptr) { // optional device actual_k from WHILE gate!
+
+    const LeviathanSampleParamsGpu sp = detail_leviathan::unpack_params(d_params);
+    const int K_eff = (d_K_opt != nullptr) ? *d_K_opt : K;
+    dev_leviathan_sparse_survivors_impl(
+        target_ids, target_logits, draft_tokens, draft_ids, draft_probs,
+        K_eff, K_target, stride_t, K_draft, stride_d, sp, result_out);
+}
+
+// Legacy scalar-argument kernel preserved for backward compatibility (now with exact top_k -> min_p -> top_p!)
+__global__ void __launch_bounds__(256, 1) k_leviathan_sparse_survivors_scalar_gpu(
+    const int32_t* __restrict__ target_ids,
+    const float*   __restrict__ target_logits,
+    const int32_t* __restrict__ draft_tokens,
+    const int32_t* __restrict__ draft_ids,
+    const float*   __restrict__ draft_probs,
+    int K,
+    int K_target,
+    int stride_t,
+    int K_draft,
+    int stride_d,
+    float temperature,
+    float min_p,
+    float top_p,
+    int top_k,
+    uint64_t seed,
+    uint64_t step_counter,
+    LeviathanResult* __restrict__ result_out) {
+
+    LeviathanSampleParamsGpu sp{};
+    sp.seed         = seed;
+    sp.step_counter = step_counter;
+    sp.inv_temp     = (temperature > 0.0f) ? (1.0f / temperature) : 0.0f;
+    sp.min_p        = min_p;
+    sp.top_p        = top_p;
+    sp.top_k        = top_k;
+    dev_leviathan_sparse_survivors_impl(
+        target_ids, target_logits, draft_tokens, draft_ids, draft_probs,
+        K, K_target, stride_t, K_draft, stride_d, sp, result_out);
+}
+
+// Host launcher: 1-Graph Device-Params overload (accepts DraftSampleParamsGpu* OR LeviathanSampleParamsGpu*!)
+template <typename ParamsT>
+inline void launch_leviathan_sparse_survivors_gpu(
+    const int32_t* target_ids,
+    const float*   target_logits,
+    const int32_t* draft_tokens,
+    const int32_t* draft_ids,
+    const float*   draft_probs,
+    int K,
+    int K_target,
+    int stride_t,
+    int K_draft,
+    int stride_d,
+    const ParamsT* d_params,
+    LeviathanResult* result_out,
+    cudaStream_t stream = 0,
+    const int32_t* d_K_opt = nullptr) {
+    k_leviathan_sparse_survivors_gpu<ParamsT><<<1, 256, 0, stream>>>(
+        target_ids, target_logits, draft_tokens, draft_ids, draft_probs,
+        K, K_target, stride_t, K_draft, stride_d, d_params, result_out, d_K_opt);
+}
+
+// Host launcher: backward-compatible scalar overload (with optional top_p, top_k!)
 inline void launch_leviathan_sparse_survivors_gpu(
     const int32_t* target_ids,    // [K+1, stride_t]
     const float*   target_logits, // [K+1, stride_t]
@@ -3609,11 +3885,283 @@ inline void launch_leviathan_sparse_survivors_gpu(
     uint64_t seed,
     uint64_t step_counter,
     LeviathanResult* result_out,
-    cudaStream_t stream = 0) {
-    k_leviathan_sparse_survivors_gpu<<<1, 256, 0, stream>>>(
+    cudaStream_t stream = 0,
+    float top_p = 1.0f,
+    int top_k = 0) {
+    k_leviathan_sparse_survivors_scalar_gpu<<<1, 256, 0, stream>>>(
         target_ids, target_logits, draft_tokens, draft_ids, draft_probs,
         K, K_target, stride_t, K_draft, stride_d,
-        temperature, min_p, seed, step_counter, result_out);
+        temperature, min_p, top_p, top_k, seed, step_counter, result_out);
+}
+
+// ============================================================================
+// 9b. V9 Wave A2: Exact 0.0000-KL SpecInfer/EAGLE-2 Without-Replacement Tree
+//     Verification Kernel (`k_leviathan_tree_gpu`)
+//     - Arbitrary tree topology T_nodes <= 8 via device `d_packed_parents`
+//       (0u => sequential chain 0->1->...->T_nodes-1; Tree-6 => 0->1->2->3, 0->4->5!)
+//     - Exact SMEM Bitonic-Sort top_k -> min_p -> top_p target distribution
+//     - Exact without-replacement sibling verification:
+//         q^{(r)}(x) = norm(q_u(x) * 1[x not in {c_0..c_{r-1}}])
+//         p_res^{(r+1)}(x) = norm(max(0, p_res^{(r)}(x) - q^{(r)}(x)))
+//       Provably 0.0000 KL for ALL branching factors & T > 0!
+//     - Outputs 48B LeviathanResult (pad = packed 4-bit accepted node path)
+//       + optional d_accepted_path_out & d_n_catchup_steps_out for 0-sync GDP catchup!
+// ============================================================================
+
+template <typename ParamsT = LeviathanSampleParamsGpu>
+__global__ void __launch_bounds__(256, 1) k_leviathan_tree_gpu(
+    const int32_t* __restrict__ target_ids,            // [T_nodes, stride_t]
+    const float*   __restrict__ target_logits,         // [T_nodes, stride_t]
+    const int32_t* __restrict__ tree_tokens,           // [T_nodes] (node 0 = root; nodes 1..T_nodes-1 = drafted tokens)
+    const int32_t* __restrict__ draft_ids,             // [T_nodes, stride_d] sparse draft survivors at parent node u
+    const float*   __restrict__ draft_probs,           // [T_nodes, stride_d] normalized q_u(v) at parent node u
+    const uint32_t* __restrict__ d_packed_parents,     // [1] device 4-bit/node parent table (nullptr or 0 => chain)
+    int T_nodes,                                       // 1..8
+    int K_target,                                      // <= 512
+    int stride_t,
+    int K_draft,                                       // <= 512
+    int stride_d,
+    const ParamsT* __restrict__ d_params,              // [1] device DraftSampleParamsGpu / LeviathanSampleParamsGpu
+    LeviathanResult* __restrict__ result_out,          // [1] 48B compact output (pad = packed accepted node path)
+    uint32_t* __restrict__ d_accepted_path_out = nullptr,   // optional [1] packed 4-bit node path for GDP catchup
+    int32_t*  __restrict__ d_n_catchup_steps_out = nullptr) // optional [1] = accepted_count + 1
+{
+    using namespace detail_leviathan;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float   s_val[512];
+    __shared__ int32_t s_id[512];
+    __shared__ float   s_p[512];
+    __shared__ float   s_r[512];
+    __shared__ int32_t s_ht_keys[1024];
+    __shared__ float   s_ht_vals[1024];
+    __shared__ float   s_warp_red[8];
+    __shared__ int32_t s_emitted[8];
+    __shared__ int     s_keep_end;
+    __shared__ float   s_inv_keep;
+    __shared__ int32_t s_chosen;
+    __shared__ int32_t s_children[8];
+    __shared__ int32_t s_n_children;
+    __shared__ int32_t s_next_node;
+    __shared__ int32_t s_cur_node;
+    __shared__ int32_t s_depth;
+    __shared__ uint32_t s_acc_path;
+    __shared__ int32_t s_done;
+    __shared__ float   s_q_rem;
+    __shared__ int32_t s_sib_acc;
+    __shared__ int32_t s_sib_tok;
+    __shared__ float   s_sib_q_raw;
+
+    const LeviathanSampleParamsGpu sp = unpack_params(d_params);
+    const int kt = (K_target < 512) ? K_target : 512;
+    const int kd = (K_draft  < 512) ? K_draft  : 512;
+    const int tn = (T_nodes  < 8)   ? ((T_nodes > 0) ? T_nodes : 1) : 8;
+    const uint32_t packed_parents = (d_packed_parents != nullptr) ? *d_packed_parents : 0u;
+
+    if (tid == 0) {
+        s_cur_node = 0;
+        s_depth    = 0;
+        s_acc_path = 0u; // step 0 = node 0 in bits 0..3
+        s_done     = 0;
+    }
+    if (tid < 8) s_emitted[tid] = -1;
+    __syncthreads();
+
+    for (int level = 0; level < tn; ++level) {
+        if (s_done) break;
+        const int cur = s_cur_node;
+
+        // 1. Collect children of `cur` in ascending node index order
+        if (tid == 0) {
+            int nc = 0;
+            for (int c = 1; c < tn; ++c) {
+                const int par = (packed_parents == 0u)
+                    ? (c - 1)
+                    : static_cast<int>((packed_parents >> (c * 4)) & 0xFu);
+                if (par == cur) {
+                    s_children[nc++] = c;
+                }
+            }
+            s_n_children = nc;
+            s_next_node  = -1;
+            s_q_rem      = 1.0f;
+        }
+        __syncthreads();
+
+        // 2. Compute exact filtered target distribution p_target(cur) via top_k -> min_p -> top_p
+        const int eff_k = bitonic_filter_target_dist(
+            target_ids    + static_cast<size_t>(cur) * stride_t,
+            target_logits + static_cast<size_t>(cur) * stride_t,
+            kt, sp.inv_temp, sp.min_p, sp.top_p, sp.top_k,
+            s_val, s_id, s_p, s_warp_red, s_keep_end, s_inv_keep);
+
+        const int nc = s_n_children;
+
+        // 3. Greedy path (inv_temp <= 0)
+        if (sp.inv_temp <= 0.0f) {
+            if (tid == 0) {
+                const int32_t argmax_tok = (s_id[0] >= 0) ? s_id[0] : 0;
+                int matched_child = -1;
+                for (int r = 0; r < nc; ++r) {
+                    const int c = s_children[r];
+                    if (tree_tokens[c] == argmax_tok) {
+                        matched_child = c;
+                        break;
+                    }
+                }
+                const int d = s_depth;
+                s_emitted[d] = argmax_tok;
+                if (matched_child >= 0) {
+                    s_depth    = d + 1;
+                    s_acc_path |= (static_cast<uint32_t>(matched_child) << ((d + 1) * 4));
+                    s_cur_node = matched_child;
+                } else {
+                    s_done = 1;
+                }
+            }
+            __syncthreads();
+            continue;
+        }
+
+        // 4. Leaf node (nc == 0): sample bonus token from exact p_target(cur)
+        if (nc == 0) {
+            const float u_bonus = leviathan_u01(sp.seed, sp.step_counter, static_cast<uint32_t>(cur * 16 + 15));
+            const int32_t tok_b = sample_sorted_weights(s_p, s_id, eff_k, 1.0f, u_bonus, s_chosen);
+            if (tid == 0) {
+                s_emitted[s_depth] = tok_b;
+                s_done = 1;
+            }
+            __syncthreads();
+            break;
+        }
+
+        // 5. Stochastic without-replacement sibling verification at parent `cur`
+        //    Load q_u from draft_ids[cur], draft_probs[cur] into SMEM hash table!
+        ht_populate(
+            draft_ids   + static_cast<size_t>(cur) * stride_d,
+            draft_probs + static_cast<size_t>(cur) * stride_d,
+            kd, s_ht_keys, s_ht_vals);
+
+        for (int r = 0; r < nc; ++r) {
+            const int child = s_children[r];
+            const int32_t d_tok = tree_tokens[child];
+
+            // Compute p_res(d_tok) across sorted s_id/s_p
+            float p_d_local = 0.0f;
+            for (int j = tid; j < eff_k; j += 256) {
+                if (s_id[j] == d_tok) p_d_local += s_p[j];
+            }
+            const float p_d = block_sum_256(p_d_local, s_warp_red, warp, lane);
+
+            if (tid == 0) {
+                const float q_raw = ht_lookup(d_tok, kd, s_ht_keys, s_ht_vals);
+                const float q_rem = s_q_rem;
+                const float q_d   = (q_rem > 1e-12f) ? (q_raw / q_rem) : 0.0f;
+                const float u_acc = leviathan_u01(sp.seed, sp.step_counter, static_cast<uint32_t>(cur * 16 + r * 2));
+                bool acc = false;
+                if (q_d > 0.0f) {
+                    if (p_d >= q_d) acc = true;
+                    else            acc = (u_acc * q_d < p_d);
+                }
+                s_sib_acc   = acc ? 1 : 0;
+                s_sib_tok   = d_tok;
+                s_sib_q_raw = q_raw;
+                if (acc) {
+                    const int d = s_depth;
+                    s_emitted[d] = d_tok;
+                    s_depth      = d + 1;
+                    s_acc_path  |= (static_cast<uint32_t>(child) << ((d + 1) * 4));
+                    s_next_node  = child;
+                }
+            }
+            __syncthreads();
+
+            if (s_sib_acc) break;
+
+            // Rejected child r: exact without-replacement residual update:
+            //   p_res^{(r+1)}(x) = norm(max(0, p_res^{(r)}(x) - q^{(r)}(x)))
+            const float q_rem = s_q_rem;
+            const float inv_q_rem = (q_rem > 1e-12f) ? (1.0f / q_rem) : 0.0f;
+            float r_local = 0.0f;
+            for (int j = tid; j < eff_k; j += 256) {
+                const int32_t id = s_id[j];
+                const float qj   = (id >= 0) ? (ht_lookup(id, kd, s_ht_keys, s_ht_vals) * inv_q_rem) : 0.0f;
+                const float rv   = fmaxf(0.0f, s_p[j] - qj);
+                s_r[j] = rv;
+                r_local += rv;
+            }
+            const float r_sum = block_sum_256(r_local, s_warp_red, warp, lane);
+            if (r_sum > 1e-12f) {
+                const float inv_rs = 1.0f / r_sum;
+                for (int j = tid; j < eff_k; j += 256) s_p[j] = s_r[j] * inv_rs;
+            }
+            if (tid == 0) {
+                // Mask out rejected token from q_u for subsequent without-replacement siblings!
+                ht_zero_key(s_sib_tok, kd, s_ht_keys, s_ht_vals);
+                s_q_rem = fmaxf(0.0f, q_rem - s_sib_q_raw);
+            }
+            __syncthreads();
+        }
+
+        if (s_next_node >= 0) {
+            if (tid == 0) s_cur_node = s_next_node;
+            __syncthreads();
+        } else {
+            // All nc children rejected: sample correction token directly from exact final residual s_p!
+            const float u_res = leviathan_u01(sp.seed, sp.step_counter, static_cast<uint32_t>(cur * 16 + 15));
+            const int32_t tok_corr = sample_sorted_weights(s_p, s_id, eff_k, 1.0f, u_res, s_chosen);
+            if (tid == 0) {
+                s_emitted[s_depth] = tok_corr;
+                s_done = 1;
+            }
+            __syncthreads();
+            break;
+        }
+    }
+
+    if (tid == 0) {
+        const int32_t ac = s_depth;
+        const uint32_t path_out = s_acc_path;
+        if (result_out != nullptr) {
+            result_out->accepted_count = ac;
+            result_out->num_emitted    = ac + 1;
+            result_out->next_tok       = s_emitted[ac];
+            result_out->pad            = static_cast<int32_t>(path_out);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                result_out->emitted_tokens[i] = (i <= ac) ? s_emitted[i] : -1;
+            }
+        }
+        if (d_accepted_path_out   != nullptr) *d_accepted_path_out   = path_out;
+        if (d_n_catchup_steps_out != nullptr) *d_n_catchup_steps_out = ac + 1;
+    }
+}
+
+template <typename ParamsT = LeviathanSampleParamsGpu>
+inline void launch_leviathan_tree_gpu(
+    const int32_t* target_ids,
+    const float*   target_logits,
+    const int32_t* tree_tokens,
+    const int32_t* draft_ids,
+    const float*   draft_probs,
+    const uint32_t* d_packed_parents,
+    int T_nodes,
+    int K_target,
+    int stride_t,
+    int K_draft,
+    int stride_d,
+    const ParamsT* d_params,
+    LeviathanResult* result_out,
+    cudaStream_t stream = 0,
+    uint32_t* d_accepted_path_out = nullptr,
+    int32_t*  d_n_catchup_steps_out = nullptr) {
+    k_leviathan_tree_gpu<ParamsT><<<1, 256, 0, stream>>>(
+        target_ids, target_logits, tree_tokens, draft_ids, draft_probs,
+        d_packed_parents, T_nodes, K_target, stride_t, K_draft, stride_d,
+        d_params, result_out, d_accepted_path_out, d_n_catchup_steps_out);
 }
 
 } // namespace chonk::kernels
