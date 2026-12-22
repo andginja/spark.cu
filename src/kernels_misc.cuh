@@ -1799,6 +1799,97 @@ __global__ void draft_extract_mod256_pass2_kernel(
     cand_ids[2 * tid + 1] = (row_to_vocab != nullptr) ? row_to_vocab[i2] : i2;
 }
 
+// Batched M-row Mod-256 Top-2 Pass 1: Grid = dim3(32, M), Block = 256 threads (1 launch for all M rows!)
+__global__ void draft_extract_mod256_batch_pass1_kernel(
+    const float* __restrict__ draft_logits, // [M, stride_v]
+    float* __restrict__ tmp_v1,             // [M, 32, 256]
+    int32_t* __restrict__ tmp_i1,           // [M, 32, 256]
+    float* __restrict__ tmp_v2,             // [M, 32, 256]
+    int32_t* __restrict__ tmp_i2,           // [M, 32, 256]
+    int V,
+    int stride_v) {
+
+    const int cta = blockIdx.x;  // 0..31
+    const int m   = blockIdx.y;  // 0..M-1
+    const int tid = threadIdx.x; // 0..255
+    const int stride = 32 * 256; // 8192
+    const float* row = draft_logits + static_cast<size_t>(m) * stride_v;
+
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int i1 = tid, i2 = tid;
+    for (int i = cta * 256 + tid; i < V; i += stride) {
+        const float v = row[i];
+        if (v > b1) { b2 = b1; i2 = i1; b1 = v; i1 = i; }
+        else if (v > b2) { b2 = v; i2 = i; }
+    }
+    const size_t out_idx = static_cast<size_t>(m) * 8192 + cta * 256 + tid;
+    tmp_v1[out_idx] = b1; tmp_i1[out_idx] = i1;
+    tmp_v2[out_idx] = b2; tmp_i2[out_idx] = i2;
+}
+
+// Batched M-row Mod-256 Top-2 Pass 2: Grid = dim3(1, M), Block = 256 threads.
+// When K_OUT == 512: emits all 512 Mod-256 Top-2 candidates directly (for T > 0 stochastic).
+// When K_OUT < 512 (e.g., 128 for greedy argmax): exact 512-element SMEM bitonic sort -> Top-K_OUT!
+template <int K_OUT = 512>
+__global__ void draft_extract_mod256_batch_pass2_kernel(
+    const float* __restrict__ tmp_v1,   // [M, 32, 256]
+    const int32_t* __restrict__ tmp_i1, // [M, 32, 256]
+    const float* __restrict__ tmp_v2,   // [M, 32, 256]
+    const int32_t* __restrict__ tmp_i2, // [M, 32, 256]
+    int32_t* __restrict__ cand_ids,     // [M, K_OUT]
+    const int32_t* __restrict__ row_to_vocab = nullptr) {
+
+    static_assert(K_OUT > 0 && K_OUT <= 512, "K_OUT must be in 1..512");
+    const int m   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const size_t base_in = static_cast<size_t>(m) * 8192;
+
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int i1 = tid, i2 = tid;
+    for (int cta = 0; cta < 32; ++cta) {
+        const size_t idx = base_in + cta * 256 + tid;
+        const float v1 = tmp_v1[idx], v2 = tmp_v2[idx];
+        const int id1 = tmp_i1[idx], id2 = tmp_i2[idx];
+        if (v1 > b1) { b2 = b1; i2 = i1; b1 = v1; i1 = id1; }
+        else if (v1 > b2 && id1 != i1) { b2 = v1; i2 = id1; }
+        if (v2 > b1) { b2 = b1; i2 = i1; b1 = v2; i1 = id2; }
+        else if (v2 > b2 && id2 != i1) { b2 = v2; i2 = id2; }
+    }
+
+    int32_t* out_m = cand_ids + static_cast<size_t>(m) * K_OUT;
+    if constexpr (K_OUT == 512) {
+        out_m[2 * tid]     = (row_to_vocab != nullptr) ? row_to_vocab[i1] : i1;
+        out_m[2 * tid + 1] = (row_to_vocab != nullptr) ? row_to_vocab[i2] : i2;
+    } else {
+        __shared__ float sv[512];
+        __shared__ int32_t si[512];
+        sv[2 * tid]     = b1;
+        si[2 * tid]     = i1;
+        sv[2 * tid + 1] = b2;
+        si[2 * tid + 1] = i2;
+        __syncthreads();
+
+        // Exact 512-element descending bitonic sort across 256 threads (~2.5 us in SMEM!)
+        for (int k = 2; k <= 512; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const int lo = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+                const int hi = lo | j;
+                const bool desc = ((lo & k) == 0);
+                const float vlo = sv[lo], vhi = sv[hi];
+                if (desc ? (vlo < vhi) : (vlo > vhi)) {
+                    sv[lo] = vhi; sv[hi] = vlo;
+                    const int32_t t_id = si[lo]; si[lo] = si[hi]; si[hi] = t_id;
+                }
+                __syncthreads();
+            }
+        }
+        if (tid < K_OUT) {
+            const int32_t id = si[tid];
+            out_m[tid] = (row_to_vocab != nullptr) ? row_to_vocab[id] : id;
+        }
+    }
+}
+
 __global__ void rescore_candidates_bf16_kernel(
     const __nv_bfloat16* __restrict__ W, // [V, 3072] BF16
     const __nv_bfloat16* __restrict__ h, // [3072] BF16
@@ -1891,6 +1982,84 @@ __global__ void rescore_candidates_fp8_kernel(
             bdot = fmaf(w3.x, x3.x, bdot); bdot = fmaf(w3.y, x3.y, bdot);
         }
         acc = fmaf(bdot, scale, acc);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);
+    if (lane == 0) {
+        if (packed_best != nullptr) atomic_max_logit_row(packed_best, acc, row, V);
+        if (out_scores != nullptr) out_scores[c_idx] = acc;
+    }
+}
+
+// Batched M-row FP8 (E4M3 + UE8M0 block-32) candidate rescore kernel (replaces M sequential launches with 1 launch!)
+// Launched with dim3((num_cands + 3) / 4, M), 128 threads (4 warps/CTA = 4 candidates/CTA).
+// Cooperatively caches prescaled h[3072] in SMEM (0 bank conflicts) and uses native FP8->FP16x2 __hfma2!
+__global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel(
+    const uint8_t* __restrict__ W,                  // [V, 3072] FP8 E4M3
+    const uint8_t* __restrict__ S,                  // [V, 96] UE8M0
+    const __nv_bfloat16* __restrict__ h_rows,       // [M, 3072] BF16
+    const int32_t* __restrict__ cand_ids_all,       // [M, num_cands]
+    uint64_t* __restrict__ packed_best_all,         // [M] pre-zeroed (nullable)
+    int M,
+    int V,
+    int num_cands,
+    float* __restrict__ out_scores_all = nullptr) { // optional [M, num_cands]
+
+    const int m = blockIdx.y;
+    if (m >= M || num_cands <= 0) return;
+
+    const __nv_bfloat16* h  = h_rows + static_cast<size_t>(m) * 3072;
+    const int32_t* cand_ids = cand_ids_all + static_cast<size_t>(m) * num_cands;
+    uint64_t* packed_best   = (packed_best_all != nullptr) ? (packed_best_all + m) : nullptr;
+    float* out_scores       = (out_scores_all != nullptr) ? (out_scores_all + static_cast<size_t>(m) * num_cands) : nullptr;
+
+    const int lane        = threadIdx.x & 31;
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int num_warps   = blockDim.x >> 5;
+
+    // Padded stride 40 halfs (80 B = 5 uint4s) -> 0 bank conflicts on 128-bit LDS!
+    // Exact power-of-2 1/32 prescale prevents FP16 overflow even for large hidden norms (448*20/32*32 < 9000 << 65504).
+    __shared__ alignas(16) __half s_xh[96][40];
+    for (int blk = warp_in_cta; blk < 96; blk += num_warps) {
+        const float v = __bfloat162float(__ldg(h + blk * 32 + lane));
+        s_xh[blk][lane] = __float2half_rn(v * 0.03125f);
+    }
+    __syncthreads();
+
+    const int c_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (c_idx >= num_cands) return;
+    const int row = cand_ids[c_idx];
+    if (row < 0 || row >= V) {
+        if (lane == 0 && out_scores != nullptr) out_scores[c_idx] = -INFINITY;
+        return;
+    }
+
+    const uint4* w_row   = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * 3072);
+    const uint8_t* s_row = S + static_cast<size_t>(row) * 96;
+    float acc = 0.0f;
+    for (int blk = lane; blk < 96; blk += 32) {
+        const uint4 lo = ld_nc_u4(w_row + 2 * blk);
+        const uint4 hi = ld_nc_u4(w_row + 2 * blk + 1);
+        const float scale32 = ue8m0_to_f32(__ldg(s_row + blk)) * 32.0f; // undo 1/32 prescale
+        const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        const uint4* x8_blk = reinterpret_cast<const uint4*>(s_xh[blk]);
+        __half2 bdot = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t wa = words[2 * g];
+            const uint32_t wb = words[2 * g + 1];
+            const uint32_t w0 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wa & 0xFFFFu));
+            const uint32_t w1 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wa >> 16));
+            const uint32_t w2 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wb & 0xFFFFu));
+            const uint32_t w3 = unpack_fp8x2_h2_u32(static_cast<uint16_t>(wb >> 16));
+            const uint4 xv = x8_blk[g];
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w0), *reinterpret_cast<const __half2*>(&xv.x), bdot);
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w1), *reinterpret_cast<const __half2*>(&xv.y), bdot);
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w2), *reinterpret_cast<const __half2*>(&xv.z), bdot);
+            bdot = __hfma2(*reinterpret_cast<const __half2*>(&w3), *reinterpret_cast<const __half2*>(&xv.w), bdot);
+        }
+        const float2 d2 = __half22float2(bdot);
+        acc = fmaf(d2.x + d2.y, scale32, acc);
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);

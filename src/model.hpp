@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "safetensors.hpp"
+#include "vmm_slab.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -16,6 +17,71 @@ namespace chonk {
 
 namespace kernels {
 struct Fp8KvRow528;
+
+#ifndef CHONK_WHT16_NVFP4_WEIGHT_DEFINED
+#define CHONK_WHT16_NVFP4_WEIGHT_DEFINED
+struct Wht16Nvfp4Weight {
+    uint8_t* w_e2m1         = nullptr;
+    uint8_t* s_ue4m3        = nullptr;
+    uint8_t* s_ue4m3_swiz   = nullptr;
+    float*   d_global_scale = nullptr;
+    float    global_scale   = 1.0f;
+    int      N              = 0;
+    int      K              = 0;
+    bool     has_wht16      = true;
+};
+#endif
+
+#ifndef CHONK_DENSE_W2_COL_FP8_DEFINED
+#define CHONK_DENSE_W2_COL_FP8_DEFINED
+struct DenseW2ColFp8 {
+    uint8_t* w_col_e4m3  = nullptr;
+    uint8_t* s_col_ue8m0 = nullptr;
+    int32_t  H           = 0;
+    int32_t  D           = 0;
+};
+#endif
+
+#ifndef CHONK_S2_COL_S2_TABLE_DEFINED
+#define CHONK_S2_COL_S2_TABLE_DEFINED
+struct S2ColS2Table {
+    uint8_t* base         = nullptr;
+    uint8_t* deltas       = nullptr;
+    uint8_t* outliers     = nullptr;
+    int32_t* outlier_idx  = nullptr;
+    int32_t  E            = 0;
+    int32_t  D_lat        = 0;
+    int32_t  KG           = 0;
+    int32_t  kg4_stride   = 0;
+    int32_t  num_outliers = 0;
+
+    double outlier_rate() const {
+        const double total = static_cast<double>(E) * static_cast<double>(D_lat);
+        return (total > 0.0) ? (static_cast<double>(num_outliers) / total) : 0.0;
+    }
+
+    size_t vram_bytes() const {
+        size_t b = static_cast<size_t>(E) * static_cast<size_t>(D_lat) * (1u + static_cast<size_t>(kg4_stride));
+        b += static_cast<size_t>(num_outliers) * static_cast<size_t>(KG);
+        if (outlier_idx) b += static_cast<size_t>(E) * static_cast<size_t>(D_lat) * sizeof(int32_t);
+        return b;
+    }
+};
+#endif
+
+#ifndef CHONK_GDP_DELTA_CACHE_DEFINED
+#define CHONK_GDP_DELTA_CACHE_DEFINED
+struct GdpDeltaCache {
+    float*         k_post = nullptr;
+    __nv_bfloat16* v_post = nullptr;
+    float*         decay  = nullptr;
+    float*         beta   = nullptr;
+    float*         q_post = nullptr;
+    __nv_bfloat16* raw_q  = nullptr;
+    __nv_bfloat16* raw_k  = nullptr;
+    __nv_bfloat16* raw_v  = nullptr;
+};
+#endif
 }
 
 enum class WeightDType : uint8_t {
@@ -24,8 +90,9 @@ enum class WeightDType : uint8_t {
     MXFP4 = 2, // Block-32 MXFP4 (E2M1 + UE8M0) -> 4x bandwidth vs BF16
     INT4 = 3,  // MSE-clipped Asymmetric INT4-g32 (0.625 B/elem, ~2x lower MSE than MXFP4 -> E32 preset!)
     W3 = 4,    // MSE-clipped Asymmetric W3-g32 (0.500 B/elem, 1 uint4/32 weights -> Ultra GDP preset!)
-    Q3NL = 5,  // V4 Track D: Bent-WHT-64 Lloyd-Max Q3_NL-g64 (3.25 bpw, FP16 Tensor Core MMA @ 273 GB/s!)
-    Q2NL = 6   // V4 Track D: Bent-WHT-64 Lloyd-Max Q2_NL-g64 (2.25 bpw, FP16 Tensor Core MMA!)
+    Q3NL = 5,        // V4 Track D: Bent-WHT-64 Lloyd-Max Q3_NL-g64 (3.25 bpw, FP16 Tensor Core MMA @ 273 GB/s!)
+    Q2NL = 6,        // V4 Track D: Bent-WHT-64 Lloyd-Max Q2_NL-g64 (2.25 bpw, FP16 Tensor Core MMA!)
+    WHT16_NVFP4 = 7  // V8 Online 19-step MSE-NVFP4 + WHT-16 + Frobenius comp (4.50 bpw, HW F2FP/HMMA + 128x4 prefill!)
 };
 
 enum class DraftHeadMode : uint8_t {
@@ -91,6 +158,19 @@ struct EngineOptions {
     int dflash_block_size = 8;       // V5: DFlash2 verify block size in 4..16 (--dflash-block, default 8)
     WeightDType quant_dflash = WeightDType::INT4; // V5: DFlash2 layer quant (--quant-dflash bf16|fp8|int4|q3nl)
     std::string eagle3_mtp_patch;    // V7: optional --eagle3-mtp <patch.safetensors> overlay for mtp_* + mtp_fc_3tap!
+    // V8 Blackwell SM121a Architecture Flags (all default OFF for 100% v7 backward compatibility; ON in v8-lossless!)
+    bool use_sparse_w2 = false;      // ReLU^2 activation-sparse w2_col + s2_col_s2 on Routed MoE + DenseW2ColFp8 on Shared/Dense!
+    float relu2_tau = 0.0f;          // Optional quadratic energy threshold (0.0f = 100% exact zero-KL)
+    bool use_gdp_v8 = false;         // 48-CTA Deferred-Commit Ping-Pong GDP + 96-CTA L2-Ring WY Prefill + 0.26ms Catchup Replay!
+    bool enable_pdl = false;         // SM121a griddepcontrol Programmatic Dependent Launch
+    bool use_prefill_v8 = false;     // Early-TMA OMMA.SF.16864 w2_col MoE + QMMA.SF.16832 MXFP8 + Fused LN+MXFP8 + clean chunking!
+    bool use_dsa_v8 = false;         // Grouped-Slot FP8 HMMA.16816 DSA indexer + Split-K Paged FP8 MQA (0.041ms!)
+    bool use_vmm_kv = false;         // Demand-paged VmmSlab backing global paged FP8 KV pool
+    bool vision_fp8 = false;         // Quantize Pixtral 30L ViT projections to FP8-E4M3 on load (saves ~1.52 GiB VRAM)
+    bool use_mtp_kv_refresh = false; // 3-Tap KV-only refresh on T_sync tokens 0..T_sync-2 (0.0000 KL, skips MoE/Shared/Attn!)
+    bool use_gpu_leviathan = false;  // 12.67us in-GPU Sparse-Survivor Leviathan rejection sampler at T > 0!
+    bool keep_gdp_wo_fp8 = false;    // Weight-XRay protection: keep GDP wo [3072, 1536] in MXFP8 (<0.005 KL!)
+    bool keep_last_dense_fp8 = false;// Weight-XRay protection: keep final DENSE_MLP (layers.71, 32.9x spike) in MXFP8!
     bool verbose = true;
 
     // Convenience preset factory: "exact" | "fp8" | "turbo" | "e32" | "ultra" | "hyper"
@@ -182,6 +262,7 @@ struct EngineOptions {
             o.mtp_moe_k = 8;
             o.mtp_fp8_kv = true;
             o.draft_vocab_size = 65536;
+            o.batch_mtp_depth = 3;
             o.dual_stream_moe = true;
             o.use_mxfp4_s2 = true;
         } else if (name == "v7-lossless-k8") {
@@ -195,6 +276,57 @@ struct EngineOptions {
             // V7 True-Lossless Exact-Top10 Tier: exact top-10 trunk MoE (80.8% GPQA / 68.0% LCB)!
             o = from_preset("v7-lossless-k8");
             o.moe_k_min = 10;
+        } else if (name == "v8-lossless" || name == "v8-lossless-k10") {
+            // V8 Zero-File Lossless Exact-k10 Champion (GB10 sm_121a, CUDA 13.0):
+            //   - All-4-site ReLU^2 activation-sparse w2_col + s2_col_s2 (exact k=10 routed MoE + FP8 Shared/Dense W2!)
+            //   - Online 19-step MSE WHT16-NVFP4 non-MoE + Weight-XRay MXFP8 protection on GDP wo & DSA & LM head!
+            //   - 48-CTA Deferred-Commit Ping-Pong GDP + SM121 PDL + 96-CTA L2-Ring WY Prefill + 0.26ms Catchup Replay!
+            //   - Early-TMA OMMA.SF.16864 w2_col MoE + QMMA.SF.16832 MXFP8 + Grouped HMMA DSA + Split-K MQA + VMM KV!
+            o = from_preset("v7-lossless");
+            o.quant_gdp = WeightDType::WHT16_NVFP4;
+            o.keep_gdp_wo_fp8 = true;
+            o.keep_last_dense_fp8 = true;
+            o.quant_dsa = WeightDType::FP8;
+            o.quant_shared = WeightDType::WHT16_NVFP4;
+            o.quant_dense = WeightDType::FP8;
+            o.quant_latent = WeightDType::FP8;
+            o.quant_lm_head = WeightDType::FP8;
+            o.quant_mtp = WeightDType::WHT16_NVFP4;
+            o.quant_router = WeightDType::BF16;
+            o.quant_moe = MoeQuantMode::Mxfp4;
+            o.moe_k_min = 10;
+            o.moe_k_schedule = 0;
+            o.moe_mass_thresh = 1.0f;
+            o.moe_tail_thresh = 1.0f;
+            o.mtp_moe_quant = MoeQuantMode::Mxfp4;
+            o.mtp_moe_k = 8;
+            o.mtp_fp8_kv = true;
+            o.draft_head = DraftHeadMode::W2;
+            o.draft_vocab_size = 65536;
+            o.fast_lm_head = true;
+            o.dual_stream_moe = true;
+            o.use_mxfp4_s2 = true;
+            o.enable_prompt_lookup = true;
+            o.use_sparse_w2 = true;
+            o.use_gdp_v8 = true;
+            o.enable_pdl = true;
+            o.use_prefill_v8 = true;
+            o.use_dsa_v8 = true;
+            o.use_vmm_kv = true;
+            o.vision_fp8 = true;
+            o.use_mtp_kv_refresh = true;
+            o.use_gpu_leviathan = true;
+            o.use_fp8_prefill = true;
+            o.use_nvfp4_prefill = true;
+            o.use_w4a4_moe_prefill = true;
+        } else if (name == "v8-lossless-turbo") {
+            // V8 Adaptive-k6m94 Turbo A/B Tier (same v8 stack, WHT16-NVFP4 GDP wo + adaptive k6m94 routing!)
+            o = from_preset("v8-lossless");
+            o.keep_gdp_wo_fp8 = false;
+            o.moe_k_min = 6;
+            o.moe_k_schedule = 5;
+            o.moe_mass_thresh = 0.94f;
+            o.moe_tail_thresh = 0.09f;
         }
         return o;
     }
@@ -253,12 +385,15 @@ struct LinearWeight {
     __half*  qnl_scale = nullptr;      // [out_dim, in_dim / 64] FP16 per-64-group sigma scale
     __nv_bfloat16* w_bf16 = nullptr;   // [out_dim, in_dim] BF16 (when dtype == BF16)
     Nvfp4PackedWeight nvfp4;           // V6 Pre-packed Blackwell NVFP4 weight for zero-unpack dense prefill
+    kernels::Wht16Nvfp4Weight wht16;   // V8 Online WHT-16 MSE-NVFP4 weight (decode + zero-dup 128x4 prefill!)
+    kernels::DenseW2ColFp8 dense_w2_col_fp8; // V8 Column-major MXFP8 sparse W2 for Shared & Dense MLP!
     bool is_fp8() const { return dtype == WeightDType::FP8; }
     bool is_mxfp4() const { return dtype == WeightDType::MXFP4; }
     bool is_int4() const { return dtype == WeightDType::INT4; }
     bool is_w3() const { return dtype == WeightDType::W3; }
     bool is_q3nl() const { return dtype == WeightDType::Q3NL; }
     bool is_q2nl() const { return dtype == WeightDType::Q2NL; }
+    bool is_wht16() const { return dtype == WeightDType::WHT16_NVFP4; }
 };
 
 struct WideResConnWeights {
@@ -345,6 +480,11 @@ struct ShortcutMoeWeights {
     const uint8_t** d_wht64_w2_sgn_ptrs = nullptr;// [512]
     const __half**  d_wht64_s2_ptrs = nullptr;    // [512]
     bool wht64_has_any_q3 = false;
+    // V8 All-4-Site ReLU^2 Activation-Sparse w2_col + s2_col_s2
+    kernels::S2ColS2Table s2_col_s2;
+    bool has_w2_col = false;
+    // Wave 2A Zero-KL Static Dead-Neuron Mask (1 bit/neuron = 512 B/expert = 256 KiB/layer)
+    uint32_t* w1_alive_mask = nullptr;            // [E * (N_mid / 32)]
 };
 
 struct MtpWeights {
@@ -408,20 +548,31 @@ struct GdpLayerState {
     __nv_bfloat16* conv_q = nullptr;          // [24, 3, 128]
     __nv_bfloat16* conv_k = nullptr;          // [24, 3, 3, 128]
     __nv_bfloat16* conv_v = nullptr;          // [24, 3, 3, 64]
-    // MTP-3/4 verify checkpoints (up to 5 slots)
-    float* S_ckpt = nullptr;                  // [5, 24, 64, 128] FP32
-    __nv_bfloat16* conv_q_ckpt = nullptr;     // [5, 24, 3, 128]
-    __nv_bfloat16* conv_k_ckpt = nullptr;     // [5, 24, 3, 3, 128]
-    __nv_bfloat16* conv_v_ckpt = nullptr;     // [5, 24, 3, 3, 64]
+    // Legacy MTP verify checkpoints (allocated ONLY when !opts_.use_gdp_v8)
+    float* S_ckpt = nullptr;                  // [n_ckpts, 24, 64, 128] FP32
+    __nv_bfloat16* conv_q_ckpt = nullptr;     // [n_ckpts, 24, 3, 128]
+    __nv_bfloat16* conv_k_ckpt = nullptr;     // [n_ckpts, 24, 3, 3, 128]
+    __nv_bfloat16* conv_v_ckpt = nullptr;     // [n_ckpts, 24, 3, 3, 64]
+    // V8 Deferred-Commit Ping-Pong Shadow + Zero-S_ckpt Delta Cache (allocated when opts_.use_gdp_v8!)
+    float* S_shadow = nullptr;                // [24, 64, 128] FP32
+    __nv_bfloat16* conv_q_shadow = nullptr;   // [24, 3, 128]
+    __nv_bfloat16* conv_k_shadow = nullptr;   // [24, 3, 3, 128]
+    __nv_bfloat16* conv_v_shadow = nullptr;   // [24, 3, 3, 64]
+    kernels::GdpDeltaCache delta_cache{};     // per-layer cached deltas for 1-launch 0.26ms Catchup Replay!
+    void* delta_cache_base = nullptr;         // single contiguous GPU allocation backing delta_cache
 };
 
 struct DsaLayerState {
     bool fp8_kv = true;
-    kernels::Fp8KvRow528* kv_fp8 = nullptr;   // [max_seq] (if fp8_kv)
-    __nv_bfloat16* k_bf16 = nullptr;          // [max_seq, 256] (if !fp8_kv)
-    __nv_bfloat16* v_bf16 = nullptr;          // [max_seq, 256] (if !fp8_kv)
-    uint8_t* idx_k_fp8 = nullptr;             // [max_seq, 128]
-    float* idx_k_scale = nullptr;             // [max_seq]
+    bool using_vmm = false;
+    kernels::Fp8KvRow528* kv_fp8 = nullptr;   // [pool_tokens] (if fp8_kv)
+    __nv_bfloat16* k_bf16 = nullptr;          // [pool_tokens, 256] (if !fp8_kv)
+    __nv_bfloat16* v_bf16 = nullptr;          // [pool_tokens, 256] (if !fp8_kv)
+    uint8_t* idx_k_fp8 = nullptr;             // [pool_tokens, 128]
+    float* idx_k_scale = nullptr;             // [pool_tokens]
+    VmmSlab kv_slab;                          // Demand-paged VMM backing kv_fp8 (when using_vmm)
+    VmmSlab idx_k_slab;                       // Demand-paged VMM backing idx_k_fp8 (when using_vmm)
+    VmmSlab idx_s_slab;                       // Demand-paged VMM backing idx_k_scale (when using_vmm)
 };
 
 // Optional callback fired after each block (or final norm) during golden verification
@@ -447,9 +598,9 @@ public:
     // V2/V3/V4 Continuous Batching (B = 1..16), Paged FP8 KV Pool (1M ctx / >5M KV),
     // 32-Slot Radix/GDP Prefix Cache & Multimodal Vision [IMG] Injection API!
     // ========================================================================
-    static constexpr int kMaxBatchSlots = 16;   // Up to 16 concurrent active sequences (B=9..16 via M=16 1-Graph batched decode!)
-    static constexpr int kMaxMtpBatchSlots = 8; // Up to 8 concurrent sequences in 1-Graph Fused Batched MTP (B=1..4 k=3, B=5..8 k=1)
-    static constexpr int kMaxVerifySlots = 16;  // Supports up to B=16 DFlash2 / K=15 drafts -> M_ver=16 verify tokens!
+    static constexpr int kMaxBatchSlots = 64;    // V8: Up to 64 concurrent active sequences (B=33..64 via step_m1_batch!)
+    static constexpr int kMaxMtpBatchSlots = 32; // V8: Up to 32 concurrent sequences in 1-Graph Batched MTP (B=1..8 k<=3, B=9..32 k=1)
+    static constexpr int kMaxVerifySlots = 32;   // V8: Supports up to K=31 Suffix Big-Jump / DFlash2 verify tokens!
     static constexpr int kKvPageSize = 64;
 
     int alloc_slot();                        // Allocate an active sequence slot in 0..15 (-1 if full)
@@ -475,8 +626,29 @@ public:
         bool compute_logits = true,
         int kv_pos_start = 0);
 
-    // Per-slot O(1) GDP rollback after MTP/Prompt-Lookup verify (slot_id in 0..15, accepted_idx in 0..8)
+    // Per-slot O(1) GDP rollback / V8 Deferred-Commit Catchup Replay after MTP/Prompt-Lookup verify!
     void rollback_gdp_slot(int slot_id, int accepted_idx);
+    void commit_gdp_slot(int slot_id, int accepted_idx, int M_ver);
+    void commit_gdp_tree_slot(int slot_id, int n_steps, uint32_t packed_path, int win_node, int tree_n);
+
+    // V8 12.67us In-GPU Sparse-Survivor Leviathan Rejection Sampler (exact Theorem 1 at T > 0!)
+    // Returns number of accepted draft tokens in [0..K] and writes emitted[0..n_acc] (n_acc + 1 tokens).
+    int verify_leviathan_gpu(
+        const int32_t* h_target_ids,    // [K+1, stride_t]
+        const float*   h_target_logits, // [K+1, stride_t]
+        const int32_t* h_draft_tokens,  // [K]
+        const int32_t* h_draft_ids,     // [K, stride_d]
+        const float*   h_draft_probs,   // [K, stride_d]
+        int K,
+        int K_target,
+        int stride_t,
+        int K_draft,
+        int stride_d,
+        float temperature,
+        float min_p,
+        uint64_t seed,
+        uint64_t step_counter,
+        int32_t* out_emitted);
 
     // Multi-slot 32-entry Radix/GDP + shared-KV-page prefix cache!
     int try_restore_prefix_snapshot_for_slot(int slot, const std::vector<int32_t>& prompt_ids, bool* out_mtp_valid = nullptr);
@@ -784,7 +956,7 @@ private:
 
     // Mutable sequence state: kMaxBatchSlots (4) independent GDP state slots + Global Paged KV Pool!
     std::vector<GdpLayerState> gdp_slots_[kMaxBatchSlots]; // 4 x 32 GDP layers
-    // Device pointer tables per GDP layer ([4] pointers) for zero-recapture batched GDP CUDA Graphs!
+    // Device pointer tables per GDP layer ([kMaxBatchSlots] pointers) for zero-recapture batched GDP CUDA Graphs!
     struct GdpBatchPtrs {
         float** d_S = nullptr;
         __nv_bfloat16** d_cq = nullptr;
@@ -794,9 +966,14 @@ private:
         __nv_bfloat16** d_cq_ckpt = nullptr;
         __nv_bfloat16** d_ck_ckpt = nullptr;
         __nv_bfloat16** d_cv_ckpt = nullptr;
+        float** d_S_shadow = nullptr;
+        __nv_bfloat16** d_cq_shadow = nullptr;
+        __nv_bfloat16** d_ck_shadow = nullptr;
+        __nv_bfloat16** d_cv_shadow = nullptr;
+        kernels::GdpDeltaCache* d_slot_caches = nullptr;
     };
     std::vector<GdpBatchPtrs> gdp_batch_ptrs_; // 32
-    // Per-slot 32-layer GDP rollback device pointer tables (1-kernel fused rollback instead of 128 cudaMemcpyAsync!)
+    // Per-slot 32-layer GDP rollback / V8 catchup-replay device pointer tables!
     struct GdpSlotRollbackPtrs {
         float** d_dst_S = nullptr;
         const float** d_src_S = nullptr;
@@ -806,6 +983,12 @@ private:
         const __nv_bfloat16** d_src_ck = nullptr;
         __nv_bfloat16** d_dst_cv = nullptr;
         const __nv_bfloat16** d_src_cv = nullptr;
+        // V8 32-layer catchup replay & shadow-commit tables (null when !use_gdp_v8)
+        const float** d_S_in = nullptr;
+        const __nv_bfloat16** d_cq_in = nullptr;
+        const __nv_bfloat16** d_ck_in = nullptr;
+        const __nv_bfloat16** d_cv_in = nullptr;
+        kernels::GdpDeltaCache* d_layer_caches = nullptr;
     };
     GdpSlotRollbackPtrs gdp_rb_ptrs_[kMaxBatchSlots];
     std::vector<DsaLayerState> dsa_state_;     // 8 (global paged pools!)
@@ -815,14 +998,16 @@ private:
     int total_kv_pages_ = 0;
     int used_kv_pages_ = 0;
     int max_pages_per_seq_ = 0;
+    int max_allocated_page_id_ = -1;
     std::vector<int32_t> free_kv_pages_;
     std::vector<int32_t> kv_page_refcnt_;
-    bool slot_in_use_[kMaxBatchSlots] = {true}; // slot 0 reserved by default for legacy C1 API; slots 1..15 false
+    bool slot_in_use_[kMaxBatchSlots] = {true}; // slot 0 reserved by default for legacy C1 API; slots 1..63 false
     int slot_seq_len_[kMaxBatchSlots] = {};
     int slot_mtp_pos_[kMaxBatchSlots] = {};
     std::vector<int32_t> slot_pages_[kMaxBatchSlots];      // logical page -> physical page ID
     int32_t* d_page_tables_ = nullptr;                     // [kMaxBatchSlots, max_pages_per_seq_] on GPU!
     __nv_bfloat16* d_slot_verify_hidden_ = nullptr;        // [kMaxBatchSlots, kMaxVerifySlots, 3072] per-slot verify hiddens
+    void ensure_kv_pool_vmm_committed(int pid);
     int32_t alloc_kv_page();
     void retain_kv_page(int32_t pid);
     void release_kv_page(int32_t pid);
@@ -861,10 +1046,10 @@ private:
 
     // Reusable activation scratchpads (chunked at 4096 across ALL context lengths up to 1M:
     // keeps Blackwell NVFP4/FP8 GEMMs in their peak tile sweet spot while tiling d_idx_scores_ in 256-row slabs!)
-    static constexpr int kPrefillChunkSize = 4096;
+    static constexpr int kPrefillChunkSize = 8192;
     static constexpr int kIdxScoreTile = 256;
     int effective_prefill_chunk() const {
-        return kPrefillChunkSize;
+        return 4096;
     }
     static constexpr size_t kPrefillWMaxElems = 18432ULL * 3072ULL; // 108 MiB reusable BF16 Tensor Core weight buf
     int max_batch_tokens_ = 64;
@@ -886,8 +1071,25 @@ private:
     float*   d_moe_pf_weights_ = nullptr;       // [B * 10]
     uint8_t* d_moe_a_fp8_ = nullptr;            // [B * 768] W4A8 MoE prefill A_fp8
     uint8_t* d_moe_sa_ = nullptr;               // [B * 24]  W4A8 MoE prefill SA_ue8m0
-    uint8_t* d_moe_h_fp8_ = nullptr;            // [B * 10 * 4096] W4A8 MoE prefill H_fp8
-    uint8_t* d_moe_sh_ = nullptr;               // [B * 10 * 128]  W4A8 MoE prefill SH_ue8m0
+    uint8_t* d_moe_h_fp8_ = nullptr;            // [B * 10 * 4096] W4A8 / W4A4 MoE prefill H
+    uint8_t* d_moe_sh_ = nullptr;               // [B * 10 * 128]  W4A8 / W4A4 MoE prefill SH_ue8m0
+    // V8 Early-TMA OMMA.SF.16864 MoE Prefill + QMMA.SF.16832 MXFP8 + WHT-16 NVFP4 + Sparse W2 + DSA v8 + Leviathan scratch
+    void*    d_moe_pf_tiles_v8_ = nullptr;      // [max_tiles] MoeTileMetaV8
+    uint32_t* d_moe_pf_num_tiles_v8_ = nullptr; // [1]
+    uint32_t* d_moe_pf_k128_mask_ = nullptr;    // [max_tiles]
+    uint8_t* d_moe_a_fp4_lo_ = nullptr;         // [B * 384] 2-term residual A_lo
+    uint8_t* d_moe_sa_lo_ = nullptr;            // [B * 24]  2-term residual SA_lo
+    uint8_t* d_prefill_s2_col_tmp_ = nullptr;   // [512 * 128 * 768] lazy 48 MiB unpacked s2_col for prefill (lets us free 1.43 GiB exp_s2_slab!)
+    uint8_t* d_qmma_x_e4m3_ = nullptr;          // [B * 12288] MXFP8 QMMA X_e4m3
+    uint32_t* d_qmma_x_sf_T_ = nullptr;         // [(12288/128) * B] MXFP8 QMMA X_sf_T
+    uint32_t* d_qmma_w_sf_T_ = nullptr;         // [(12288/128) * 18432] MXFP8 QMMA W_sf_T scratch
+    __nv_bfloat16* d_x_wht_bf16_ = nullptr;     // [B * 12288] WHT-16 rotated BF16 X for NVFP4 prefill
+    float*   d_ffn_out_f32_ = nullptr;          // [64 * 3072] FP32 scratch for DenseW2ColFp8 sparse W2
+    int32_t* d_dsa_seq_lens_ = nullptr;         // [kMaxBatchSlots] causal seq_lens for Grouped HMMA DSA indexer
+    int32_t* d_dsa_row_slots_ = nullptr;        // [kMaxBatchSlots] per-row slot IDs for Split-K Paged FP8 MQA
+    void*    d_leviathan_res_ = nullptr;        // [1] kernels::LeviathanResult
+    int32_t* d_lev_draft_toks_ = nullptr;       // [kMaxVerifySlots]
+    void ensure_prefill_s2_col_tmp();
 
     int32_t* d_token_ids_ = nullptr;           // [T]
     int32_t* d_kv_pos_ = nullptr;              // [1] device-resident kv_pos for zero-recapture CUDA Graphs!
@@ -943,14 +1145,14 @@ private:
     __nv_bfloat16* d_lat_normed_ = nullptr;    // [T, 768]
     // Deduplicated M=2..5 & M=6..16 MoE device tables (100% CUDA-Graph safe!)
     int32_t* d_moe_num_unique_ = nullptr;      // [1]
-    int32_t* d_moe_unique_exp_ = nullptr;      // [160]
-    uint8_t* d_moe_unique_mask_ = nullptr;     // [50]
-    int32_t* d_moe_unique_slot_ = nullptr;     // [50 * 5]
-    float*   d_moe_unique_rw_ = nullptr;       // [50 * 5]
-    int32_t* d_moe_u_cnt_ = nullptr;           // [160] (M=6..16 dedup)
-    int32_t* d_moe_u_toks_ = nullptr;          // [160 * 16]
-    int32_t* d_moe_u_slots_ = nullptr;         // [160 * 16]
-    float*   d_moe_u_rws_ = nullptr;           // [160 * 16]
+    int32_t* d_moe_unique_exp_ = nullptr;      // [512]
+    uint8_t* d_moe_unique_mask_ = nullptr;     // [64]
+    int32_t* d_moe_unique_slot_ = nullptr;     // [64 * 6]
+    float*   d_moe_unique_rw_ = nullptr;       // [64 * 6]
+    int32_t* d_moe_u_cnt_ = nullptr;           // [512] (M=7..64 dedup)
+    int32_t* d_moe_u_toks_ = nullptr;          // [512 * 64]
+    int32_t* d_moe_u_slots_ = nullptr;         // [512 * 64]
+    float*   d_moe_u_rws_ = nullptr;           // [512 * 64]
     // Continuous-Batched (B = 1..16, MTP B = 1..8) device control buffers & graphs
     int32_t* d_batch_slots_ = nullptr;         // [kMaxBatchSlots]
     int32_t* d_batch_kv_pos_ = nullptr;        // [kMaxBatchSlots]
@@ -963,12 +1165,12 @@ private:
     float*   d_batch_bias_val_ = nullptr;      // [kMaxBatchSlots]
     int32_t* d_img_positions_ = nullptr;       // [8192] temp device buffer for vision [IMG] positions
     __nv_bfloat16* d_batch_sync_h_in_ = nullptr; // [16 * 3072]
-    cudaGraphExec_t g_batch_mtp3_[kMaxMtpBatchSlots + 1] = {};       // [B=1..8] greedy 1-Graph Fused MTP!
-    int g_batch_mtp3_key_[kMaxMtpBatchSlots + 1] = {-1,-1,-1,-1,-1,-1,-1,-1,-1};
-    cudaGraphExec_t g_batch_mtp3_sample_[kMaxMtpBatchSlots + 1] = {};// [B=1..8] stochastic Top-512 1-Graph Fused MTP!
-    int g_batch_mtp3_sample_key_[kMaxMtpBatchSlots + 1] = {-1,-1,-1,-1,-1,-1,-1,-1,-1};
-    cudaGraphExec_t g_batch_m1_[kMaxBatchSlots + 1] = {};            // [B=1..16] non-MTP batched decode!
-    int g_batch_m1_key_[kMaxBatchSlots + 1] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    cudaGraphExec_t g_batch_mtp3_[kMaxMtpBatchSlots + 1] = {};       // [B=1..32] greedy 1-Graph Fused MTP!
+    int g_batch_mtp3_key_[kMaxMtpBatchSlots + 1] = {};
+    cudaGraphExec_t g_batch_mtp3_sample_[kMaxMtpBatchSlots + 1] = {};// [B=1..32] stochastic Top-512 1-Graph Fused MTP!
+    int g_batch_mtp3_sample_key_[kMaxMtpBatchSlots + 1] = {};
+    cudaGraphExec_t g_batch_m1_[kMaxBatchSlots + 1] = {};            // [B=1..64] non-MTP batched decode!
+    int g_batch_m1_key_[kMaxBatchSlots + 1] = {};
     // V3/V5 C1 Dynamic MTP / Prompt-Lookup / DFlash2 Captured Graphs + Pinned Confidence Readback!
     cudaGraphExec_t g_trunk_verify_c1_[kMaxVerifySlots + 1] = {}; // [M_ver=2..16]
     int g_trunk_verify_c1_key_[kMaxVerifySlots + 1] = {};
@@ -1076,7 +1278,7 @@ private:
     void* gpu_alloc(size_t bytes);
     __nv_bfloat16* load_bf16(const SafetensorsLoader& st, const std::string& name, const SafetensorsLoader* overlay = nullptr);
     float* load_f32(const SafetensorsLoader& st, const std::string& name, const SafetensorsLoader* overlay = nullptr);
-    LinearWeight load_linear(const SafetensorsLoader& st, const std::string& weight_name, WeightDType target_dtype, const SafetensorsLoader* overlay = nullptr, bool allow_sym_int4 = false);
+    LinearWeight load_linear(const SafetensorsLoader& st, const std::string& weight_name, WeightDType target_dtype, const SafetensorsLoader* overlay = nullptr, bool allow_sym_int4 = false, bool pack_sparse_w2_col = false);
     LinearWeight load_fused_linear(const SafetensorsLoader& st, const std::vector<std::string>& weight_names, WeightDType target_dtype, const SafetensorsLoader* overlay = nullptr, bool allow_sym_int4 = false);
     bool draft_has_full_vocab() const {
         return d_draft_row_to_vocab_ == nullptr || draft_vocab_size_ >= cfg_.vocab_size;
@@ -1141,7 +1343,8 @@ private:
                                   const int32_t* d_img_positions = nullptr,
                                   int n_img_tokens = 0,
                                   int chunk_off = 0,
-                                  __nv_bfloat16* d_eagle3_taps_out = nullptr);
+                                  __nv_bfloat16* d_eagle3_taps_out = nullptr,
+                                  bool last_token_only_tail = false);
     void run_trunk_tree_on_stream(int seq_slot, const int32_t* d_kv_pos_ptr,
                                   int T, uint32_t packed_parents, uint64_t packed_anc_masks);
     void run_trunk_body_batch_on_stream(int B, int T_per_seq, bool save_gdp_verify_ckpts);

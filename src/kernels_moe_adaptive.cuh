@@ -416,25 +416,26 @@ __global__ void build_moe_dedup_union_m4_kernel(
 //    Launch: <<<1, 32>>>
 // ============================================================================
 __global__ void build_moe_dedup_union_m16_kernel(
-    const int32_t* __restrict__ topk_ids, // [T * 10] (T <= 16, sorted descending by weight per token)
+    const int32_t* __restrict__ topk_ids, // [T * 10] (T <= 64, sorted descending by weight per token)
     const float*   __restrict__ topk_w,   // [T * 10]
     int32_t* __restrict__ d_num_unique,   // [1]
-    int32_t* __restrict__ d_u_exp,        // [160]
-    int32_t* __restrict__ d_u_cnt,        // [160]
-    int32_t* __restrict__ d_u_toks,       // [160 * 16]
-    int32_t* __restrict__ d_u_slots,      // [160 * 16]
-    float*   __restrict__ d_u_rws,        // [160 * 16]
+    int32_t* __restrict__ d_u_exp,        // [512]
+    int32_t* __restrict__ d_u_cnt,        // [512]
+    int32_t* __restrict__ d_u_toks,       // [512 * max_cnt_stride]
+    int32_t* __restrict__ d_u_slots,      // [512 * max_cnt_stride]
+    float*   __restrict__ d_u_rws,        // [512 * max_cnt_stride]
     int T,
     int k_min = 6,
     float tail_thresh = 0.075f,
-    float mass_thresh = 0.0f) {
+    float mass_thresh = 0.0f,
+    int max_cnt_stride = 16) {
 
     __shared__ uint32_t kept_mask[16];  // 512-bit batch-union mask
     __shared__ int16_t  exp_to_u[512];  // O(1) expert -> unique index
-    __shared__ int32_t  s_cnt[160];
-    __shared__ float    s_sum_orig[16];
-    __shared__ float    s_renorm[16];
-    __shared__ uint16_t s_keep_bits[16];
+    __shared__ int32_t  s_cnt[512];
+    __shared__ float    s_sum_orig[64];
+    __shared__ float    s_renorm[64];
+    __shared__ uint16_t s_keep_bits[64];
     __shared__ int32_t  s_U;
 
     const int lane = threadIdx.x; // launched <<<1, 32>>>
@@ -442,6 +443,7 @@ __global__ void build_moe_dedup_union_m16_kernel(
         if (lane == 0) *d_num_unique = 0;
         return;
     }
+    if (T > 64) T = 64;
 
     if (lane < 16) kept_mask[lane] = 0u;
     for (int e = lane; e < 512; e += 32) exp_to_u[e] = -1;
@@ -451,9 +453,8 @@ __global__ void build_moe_dedup_union_m16_kernel(
     const bool use_mass = (mass_thresh > 0.0f && mass_thresh < 1.0f);
     const bool prune_active = (km < 10) && (tail_thresh > 0.0f || use_mass);
 
-    // Parallel Pass 1 (Core Union) + Pass 2a (Strong Tail Promotion) across lanes 0..T-1
-    if (lane < T) {
-        const int t = lane;
+    // Parallel Pass 1 (Core Union) + Pass 2a (Strong Tail Promotion) across T <= 64 tokens
+    for (int t = lane; t < T; t += 32) {
         const int32_t* ids = topk_ids + t * 10;
         const float*   ws  = topk_w   + t * 10;
         float sum_orig = 0.0f;
@@ -466,7 +467,6 @@ __global__ void build_moe_dedup_union_m16_kernel(
         const float inv_sum = (sum_orig > 0.0f) ? (1.0f / sum_orig) : 0.0f;
 
         if (!use_mass) {
-            // Exact legacy behavior when mass_thresh <= 0.0f || mass_thresh >= 1.0f
             for (int r = 0; r < km; ++r) {
                 int e = ids[r];
                 if (e >= 0 && e < 512) {
@@ -482,8 +482,6 @@ __global__ void build_moe_dedup_union_m16_kernel(
                 }
             }
         } else {
-            // Cumulative-mass-aware Pass 1 (Core Union): keep ranks 0..9 until
-            // (r + 1 >= km) && (cum_w >= mass_thresh * sum_orig), always keeping at least km experts.
             const float target_mass = mass_thresh * sum_orig;
             float cum_w = 0.0f;
             int k_core = 10;
@@ -498,7 +496,6 @@ __global__ void build_moe_dedup_union_m16_kernel(
                     break;
                 }
             }
-            // Pass 2a: promote any remaining strong tail rank [k_core..9] with frac >= tail_thresh
             for (int r = k_core; r < 10; ++r) {
                 int e = ids[r];
                 if (e >= 0 && e < 512) {
@@ -511,9 +508,8 @@ __global__ void build_moe_dedup_union_m16_kernel(
     }
     __syncwarp();
 
-    // Parallel Pass 2b (Free Union Keep!) + Pass 3 (Exact Energy Renorm) across lanes 0..T-1
-    if (lane < T) {
-        const int t = lane;
+    // Parallel Pass 2b (Free Union Keep!) + Pass 3 (Exact Energy Renorm) across T <= 64 tokens
+    for (int t = lane; t < T; t += 32) {
         const int32_t* ids = topk_ids + t * 10;
         const float*   ws  = topk_w   + t * 10;
         uint16_t orig_bits = 0u;
@@ -537,7 +533,7 @@ __global__ void build_moe_dedup_union_m16_kernel(
     }
     __syncwarp();
 
-    // Pass 4: Compact dedup emission (exact layout for moe_mxfp4_w1/w2_dedup_m16_h2_kernel!)
+    // Pass 4: Compact dedup emission (exact layout for moe_mxfp4_w1/w2_dedup_m16 & sparse persistent W2!)
     if (lane == 0) {
         int U = 0;
         for (int t = 0; t < T; ++t) {
@@ -556,10 +552,12 @@ __global__ void build_moe_dedup_union_m16_kernel(
                     s_cnt[u] = 0;
                 }
                 const int c = s_cnt[u];
-                d_u_toks[u * 16 + c]  = t;
-                d_u_slots[u * 16 + c] = s;
-                d_u_rws[u * 16 + c]   = topk_w[s] * renorm;
-                s_cnt[u] = c + 1;
+                if (c < max_cnt_stride) {
+                    d_u_toks[u * max_cnt_stride + c]  = t;
+                    d_u_slots[u * max_cnt_stride + c] = s;
+                    d_u_rws[u * max_cnt_stride + c]   = topk_w[s] * renorm;
+                    s_cnt[u] = c + 1;
+                }
             }
         }
         s_U = U;

@@ -5,6 +5,7 @@
 #include "scheduler.hpp"
 #include "suffix_automaton.hpp"
 #include "vision.hpp"
+#include "cpu_affinity.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -214,18 +215,20 @@ static chonk::WeightDType parse_weight_dtype(const std::string& s) {
     if (s == "w3" || s == "int3") return chonk::WeightDType::W3;
     if (s == "q3nl" || s == "q3_nl") return chonk::WeightDType::Q3NL;
     if (s == "q2nl" || s == "q2_nl") return chonk::WeightDType::Q2NL;
+    if (s == "nvfp4" || s == "wht16" || s == "wht16_nvfp4") return chonk::WeightDType::WHT16_NVFP4;
     return chonk::WeightDType::BF16;
 }
 
 static const char* weight_dtype_str(chonk::WeightDType dt) {
     switch (dt) {
-        case chonk::WeightDType::FP8:   return "fp8";
-        case chonk::WeightDType::MXFP4: return "mxfp4";
-        case chonk::WeightDType::INT4:  return "int4";
-        case chonk::WeightDType::W3:    return "w3";
-        case chonk::WeightDType::Q3NL:  return "q3nl";
-        case chonk::WeightDType::Q2NL:  return "q2nl";
-        default:                        return "bf16";
+        case chonk::WeightDType::FP8:         return "fp8";
+        case chonk::WeightDType::MXFP4:       return "mxfp4";
+        case chonk::WeightDType::INT4:        return "int4";
+        case chonk::WeightDType::W3:          return "w3";
+        case chonk::WeightDType::Q3NL:        return "q3nl";
+        case chonk::WeightDType::Q2NL:        return "q2nl";
+        case chonk::WeightDType::WHT16_NVFP4: return "nvfp4";
+        default:                              return "bf16";
     }
 }
 
@@ -488,9 +491,7 @@ static void run_generation_core(
                 }
             }
             const int n_emit = stop_slot + 1;
-            if (stop_slot != B - 1) {
-                eng.rollback_gdp_slot(0, stop_slot);
-            }
+            eng.commit_gdp_slot(0, stop_slot, B);
             eng.dflash_ingest_from_last_taps(0, n_emit, kv_pos);
             for (int i = 0; i < n_emit; ++i) processed_tokens.push_back(verify_toks[i]);
             d_last_h = eng.d_final_hidden() + static_cast<size_t>(stop_slot) * eng.config().dim;
@@ -613,21 +614,30 @@ static void run_generation_core(
                         verify_toks, draft_ids, draft_probs, sample_ids.data(), sample_vals.data());
                     mtp_pos += prev_T_sync;
                 }
-                for (int i = 0; i < eff_mtp; ++i) {
-                    build_top512_probs(sample_ids.data() + i * 512, sample_vals.data() + i * 512, sp, probs_buf);
-                    int32_t chosen = 0;
-                    if (spec_verify_stochastic_draft(probs_buf, draft_ids + i * 512, draft_probs + i * 512,
-                                                     verify_toks[i + 1], rng, chosen)) {
-                        emitted[i] = verify_toks[i + 1];
-                        n_acc = i + 1;
-                    } else {
-                        emitted[i] = chosen;
-                        break;
+                if (eng.options().use_gpu_leviathan && sp.top_k <= 0 && (sp.top_p <= 0.0f || sp.top_p >= 1.0f)) {
+                    n_acc = eng.verify_leviathan_gpu(
+                        sample_ids.data(), sample_vals.data(),
+                        verify_toks + 1, draft_ids, draft_probs,
+                        eff_mtp, 256, 512, 512, 512,
+                        sp.temperature, sp.min_p, round_seed, static_cast<uint64_t>(kv_pos),
+                        emitted);
+                } else {
+                    for (int i = 0; i < eff_mtp; ++i) {
+                        build_top512_probs(sample_ids.data() + i * 512, sample_vals.data() + i * 512, sp, probs_buf);
+                        int32_t chosen = 0;
+                        if (spec_verify_stochastic_draft(probs_buf, draft_ids + i * 512, draft_probs + i * 512,
+                                                         verify_toks[i + 1], rng, chosen)) {
+                            emitted[i] = verify_toks[i + 1];
+                            n_acc = i + 1;
+                        } else {
+                            emitted[i] = chosen;
+                            break;
+                        }
                     }
-                }
-                if (n_acc == eff_mtp) {
-                    build_top512_probs(sample_ids.data() + eff_mtp * 512, sample_vals.data() + eff_mtp * 512, sp, probs_buf);
-                    emitted[eff_mtp] = sample_from_probs(probs_buf, rng);
+                    if (n_acc == eff_mtp) {
+                        build_top512_probs(sample_ids.data() + eff_mtp * 512, sample_vals.data() + eff_mtp * 512, sp, probs_buf);
+                        emitted[eff_mtp] = sample_from_probs(probs_buf, rng);
+                    }
                 }
             }
 
@@ -644,9 +654,7 @@ static void run_generation_core(
                 }
             }
 
-            if (stop_slot != eff_mtp) {
-                eng.rollback_gdp_to_slot(stop_slot);
-            }
+            eng.commit_gdp_slot(0, stop_slot, eff_mtp + 1);
             for (int i = 0; i <= stop_slot; ++i) processed_tokens.push_back(verify_toks[i]);
             d_last_h = eng.d_final_hidden() + static_cast<size_t>(stop_slot) * D;
             d_last_taps = eng.has_eagle3_3tap()
@@ -912,6 +920,9 @@ public:
     }
 
     int32_t max_batch_size() const override { return max_batch_; }
+    int32_t max_mtp_batch_size() const override {
+        return std::min(max_batch_, chonk::NemoChonkEngine::kMaxMtpBatchSlots);
+    }
 
     chonk::PrefillResult prefill_slot(int32_t slot_id,
                                       const std::vector<int32_t>& prompt_ids,
@@ -1142,9 +1153,7 @@ public:
                     for (int j = 0; j < n_emit; ++j) {
                         if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                     }
-                    if (n_emit - 1 != K) {
-                        eng_.rollback_gdp_slot(sd.slot_id, n_emit - 1);
-                    }
+                    eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, K + 1);
                     if (eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos)) {
                         eng_.dflash_ingest_from_last_taps(sd.slot_id, n_emit, sd.kv_pos);
                     }
@@ -1235,9 +1244,7 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
-                if (n_emit - 1 != df_B - 1) {
-                    eng_.rollback_gdp_slot(sd.slot_id, n_emit - 1);
-                }
+                eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, df_B);
                 eng_.dflash_ingest_from_last_taps(sd.slot_id, n_emit, sd.kv_pos);
                 // If this slot stepped under DFlash2, MTP KV is behind; disable MTP on this slot if B grows later
                 ss.use_mtp = false;
@@ -1345,9 +1352,8 @@ public:
                 }
 
                 int win_node = alt_won ? ((n_emit >= 2) ? alt_idx : 0) : (n_emit - 1);
-                if (win_node != tree_n - 1) {
-                    eng_.rollback_gdp_slot(sd.slot_id, win_node);
-                }
+                const uint32_t tree_path = (alt_won && n_emit >= 2) ? (static_cast<uint32_t>(alt_idx) << 4) : 0u;
+                eng_.commit_gdp_tree_slot(sd.slot_id, n_emit, tree_path, win_node, tree_n);
                 if (alt_won && n_emit >= 2) {
                     eng_.compact_tree_alt_branch_slot(sd.slot_id, sd.kv_pos, n_emit - 1, alt_idx);
                 }
@@ -1404,9 +1410,7 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
-                if (n_emit - 1 != k_drafted) {
-                    eng_.rollback_gdp_slot(sd.slot_id, n_emit - 1);
-                }
+                eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_drafted + 1);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
                     ss.processed_tokens.push_back(verify_toks[j]);
@@ -1466,22 +1470,32 @@ public:
                         sd.kv_pos, ss.mtp_pos, eff_k, ss.allow_shortlist,
                         rseed, sd.sampling.temperature, sd.sampling.min_p,
                         verify_toks, draft_ids, draft_probs, sample_ids, sample_vals);
-                    std::vector<std::pair<int32_t, float>> probs_buf;
-                    for (int j = 0; j < eff_k; ++j) {
-                        build_top512_probs(sample_ids + j * 512, sample_vals + j * 512, sd.sampling, probs_buf);
-                        int32_t chosen = 0;
-                        if (spec_verify_stochastic_draft(probs_buf, draft_ids + j * 512, draft_probs + j * 512,
-                                                         verify_toks[j + 1], ss.rng, chosen)) {
-                            emitted[j] = verify_toks[j + 1];
-                            n_acc = j + 1;
-                        } else {
-                            emitted[j] = chosen;
-                            break;
+                    if (eng_.options().use_gpu_leviathan && sd.sampling.top_k <= 0 &&
+                        (sd.sampling.top_p <= 0.0f || sd.sampling.top_p >= 1.0f)) {
+                        n_acc = eng_.verify_leviathan_gpu(
+                            sample_ids, sample_vals,
+                            verify_toks + 1, draft_ids, draft_probs,
+                            eff_k, 512, 512, 512, 512,
+                            sd.sampling.temperature, sd.sampling.min_p, rseed, static_cast<uint64_t>(sd.kv_pos),
+                            emitted);
+                    } else {
+                        std::vector<std::pair<int32_t, float>> probs_buf;
+                        for (int j = 0; j < eff_k; ++j) {
+                            build_top512_probs(sample_ids + j * 512, sample_vals + j * 512, sd.sampling, probs_buf);
+                            int32_t chosen = 0;
+                            if (spec_verify_stochastic_draft(probs_buf, draft_ids + j * 512, draft_probs + j * 512,
+                                                             verify_toks[j + 1], ss.rng, chosen)) {
+                                emitted[j] = verify_toks[j + 1];
+                                n_acc = j + 1;
+                            } else {
+                                emitted[j] = chosen;
+                                break;
+                            }
                         }
-                    }
-                    if (n_acc == eff_k) {
-                        build_top512_probs(sample_ids + eff_k * 512, sample_vals + eff_k * 512, sd.sampling, probs_buf);
-                        emitted[eff_k] = sample_from_probs(probs_buf, ss.rng);
+                        if (n_acc == eff_k) {
+                            build_top512_probs(sample_ids + eff_k * 512, sample_vals + eff_k * 512, sd.sampling, probs_buf);
+                            emitted[eff_k] = sample_from_probs(probs_buf, ss.rng);
+                        }
                     }
                 }
 
@@ -1489,9 +1503,7 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
-                if (n_emit - 1 != eff_k) {
-                    eng_.rollback_gdp_slot(sd.slot_id, n_emit - 1);
-                }
+                eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, eff_k + 1);
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
                     ss.processed_tokens.push_back(verify_toks[j]);
@@ -1514,11 +1526,12 @@ public:
         }
 
         // Check if all active slots can run Batched 1-Graph MTP together (B = 1..8)
-        // B = 3..4 with k_draft=2 uses sync_stride=3 (no garbage pad!); B = 9..16 routes to 1-Graph step_m1_batch!
+        // B = 1..4 supports up to k_draft=3 (M_ver<=16); B = 5..8 uses k_draft=1 (M_ver<=16);
+        // B = 9..64 (C16/C32/C64) runs step_m1_batch (436+ tok/s C16, 650+ tok/s C32, zero wasted spec tokens!)
         const int k_draft = (B >= 5) ? 1 : ((B >= 3 && eng_.options().batch_mtp_depth >= 1 && eng_.options().batch_mtp_depth <= 3)
                                 ? eng_.options().batch_mtp_depth : 3);
         const int sync_stride = (B >= 5) ? 2 : ((B >= 3 && k_draft < 3) ? (k_draft + 1) : 4);
-        bool all_mtp = (B <= kMaxMtpB && mtp_depth_ >= 3 && eng_.options().load_mtp);
+        bool all_mtp = (B <= 8 && mtp_depth_ >= 3 && eng_.options().load_mtp);
         for (int b = 0; b < B; ++b) {
             const auto& sd = active_slots[b];
             if (sd.force_close_think || !slots_[sd.slot_id].use_mtp ||
@@ -1662,9 +1675,7 @@ public:
                 if (emitted[i] == eos_id) { n_emit = i + 1; break; }
             }
 
-            if (n_emit - 1 != k_draft) {
-                eng_.rollback_gdp_slot(sd.slot_id, n_emit - 1);
-            }
+            eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_draft + 1);
             ss.mtp_pos += ss.n_sync;
             for (int i = 0; i < n_emit; ++i) {
                 ss.processed_tokens.push_back(bout[b].verify_toks[i]);
@@ -1796,6 +1807,19 @@ int main(int argc, char** argv) {
     bool set_dflash_block = false; int val_dflash_block = 8;
     bool set_quant_dflash = false; chonk::WeightDType val_quant_dflash = chonk::WeightDType::INT4;
     bool set_eagle3_mtp = false; std::string val_eagle3_mtp;
+    // V8 CLI overrides (preserved across --preset!)
+    bool set_sparse_w2 = false; bool val_sparse_w2 = false;
+    bool set_relu2_tau = false; float val_relu2_tau = 0.0f;
+    bool set_gdp_v8 = false; bool val_gdp_v8 = false;
+    bool set_pdl = false; bool val_pdl = false;
+    bool set_prefill_v8 = false; bool val_prefill_v8 = false;
+    bool set_dsa_v8 = false; bool val_dsa_v8 = false;
+    bool set_vmm_kv = false; bool val_vmm_kv = false;
+    bool set_vision_fp8 = false; bool val_vision_fp8 = false;
+    bool set_keep_gdp_wo_fp8 = false; bool val_keep_gdp_wo_fp8 = false;
+    bool set_keep_last_dense_fp8 = false; bool val_keep_last_dense_fp8 = false;
+    bool set_mtp_kv_refresh = false; bool val_mtp_kv_refresh = false;
+    bool set_gpu_leviathan = false; bool val_gpu_leviathan = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1852,7 +1876,42 @@ int main(int argc, char** argv) {
             if (set_dflash_block) opts.dflash_block_size = val_dflash_block;
             if (set_quant_dflash) opts.quant_dflash = val_quant_dflash;
             if (set_eagle3_mtp) opts.eagle3_mtp_patch = val_eagle3_mtp;
+            if (set_sparse_w2) opts.use_sparse_w2 = val_sparse_w2;
+            if (set_relu2_tau) opts.relu2_tau = val_relu2_tau;
+            if (set_gdp_v8) opts.use_gdp_v8 = val_gdp_v8;
+            if (set_pdl) opts.enable_pdl = val_pdl;
+            if (set_prefill_v8) opts.use_prefill_v8 = val_prefill_v8;
+            if (set_dsa_v8) opts.use_dsa_v8 = val_dsa_v8;
+            if (set_vmm_kv) opts.use_vmm_kv = val_vmm_kv;
+            if (set_vision_fp8) opts.vision_fp8 = val_vision_fp8;
+            if (set_keep_gdp_wo_fp8) opts.keep_gdp_wo_fp8 = val_keep_gdp_wo_fp8;
+            if (set_keep_last_dense_fp8) opts.keep_last_dense_fp8 = val_keep_last_dense_fp8;
+            if (set_mtp_kv_refresh) opts.use_mtp_kv_refresh = val_mtp_kv_refresh;
+            if (set_gpu_leviathan) opts.use_gpu_leviathan = val_gpu_leviathan;
         }
+        else if (a == "--sparse-w2") { opts.use_sparse_w2 = true; set_sparse_w2 = true; val_sparse_w2 = true; }
+        else if (a == "--no-sparse-w2") { opts.use_sparse_w2 = false; set_sparse_w2 = true; val_sparse_w2 = false; }
+        else if (a == "--relu2-tau" && i + 1 < argc) { opts.relu2_tau = std::stof(argv[++i]); set_relu2_tau = true; val_relu2_tau = opts.relu2_tau; }
+        else if (a == "--gdp-v8") { opts.use_gdp_v8 = true; set_gdp_v8 = true; val_gdp_v8 = true; }
+        else if (a == "--no-gdp-v8") { opts.use_gdp_v8 = false; set_gdp_v8 = true; val_gdp_v8 = false; }
+        else if (a == "--pdl") { opts.enable_pdl = true; set_pdl = true; val_pdl = true; }
+        else if (a == "--no-pdl") { opts.enable_pdl = false; set_pdl = true; val_pdl = false; }
+        else if (a == "--prefill-v8") { opts.use_prefill_v8 = true; set_prefill_v8 = true; val_prefill_v8 = true; }
+        else if (a == "--no-prefill-v8") { opts.use_prefill_v8 = false; set_prefill_v8 = true; val_prefill_v8 = false; }
+        else if (a == "--dsa-v8") { opts.use_dsa_v8 = true; set_dsa_v8 = true; val_dsa_v8 = true; }
+        else if (a == "--no-dsa-v8") { opts.use_dsa_v8 = false; set_dsa_v8 = true; val_dsa_v8 = false; }
+        else if (a == "--vmm-kv") { opts.use_vmm_kv = true; set_vmm_kv = true; val_vmm_kv = true; }
+        else if (a == "--no-vmm-kv") { opts.use_vmm_kv = false; set_vmm_kv = true; val_vmm_kv = false; }
+        else if (a == "--vision-fp8") { opts.vision_fp8 = true; set_vision_fp8 = true; val_vision_fp8 = true; }
+        else if (a == "--no-vision-fp8") { opts.vision_fp8 = false; set_vision_fp8 = true; val_vision_fp8 = false; }
+        else if (a == "--keep-gdp-wo-fp8") { opts.keep_gdp_wo_fp8 = true; set_keep_gdp_wo_fp8 = true; val_keep_gdp_wo_fp8 = true; }
+        else if (a == "--no-keep-gdp-wo-fp8") { opts.keep_gdp_wo_fp8 = false; set_keep_gdp_wo_fp8 = true; val_keep_gdp_wo_fp8 = false; }
+        else if (a == "--keep-last-dense-fp8") { opts.keep_last_dense_fp8 = true; set_keep_last_dense_fp8 = true; val_keep_last_dense_fp8 = true; }
+        else if (a == "--no-keep-last-dense-fp8") { opts.keep_last_dense_fp8 = false; set_keep_last_dense_fp8 = true; val_keep_last_dense_fp8 = false; }
+        else if (a == "--mtp-kv-refresh") { opts.use_mtp_kv_refresh = true; set_mtp_kv_refresh = true; val_mtp_kv_refresh = true; }
+        else if (a == "--no-mtp-kv-refresh") { opts.use_mtp_kv_refresh = false; set_mtp_kv_refresh = true; val_mtp_kv_refresh = false; }
+        else if (a == "--gpu-leviathan") { opts.use_gpu_leviathan = true; set_gpu_leviathan = true; val_gpu_leviathan = true; }
+        else if (a == "--no-gpu-leviathan") { opts.use_gpu_leviathan = false; set_gpu_leviathan = true; val_gpu_leviathan = false; }
         else if (a == "--eagle3-mtp" && i + 1 < argc) { opts.eagle3_mtp_patch = argv[++i]; set_eagle3_mtp = true; val_eagle3_mtp = opts.eagle3_mtp_patch; }
         else if (a == "--dump-teacher-3tap" && i + 2 < argc) { dump_teacher_3tap_tokens = argv[++i]; dump_teacher_3tap_out = argv[++i]; }
         else if (a == "--dflash" && i + 1 < argc) { opts.dflash_dir = argv[++i]; set_dflash_dir = true; val_dflash_dir = opts.dflash_dir; }
@@ -1933,19 +1992,24 @@ int main(int argc, char** argv) {
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if (a == "--served-model-name" && i + 1 < argc) model_id = argv[++i];
         else {
-            std::fprintf(stderr,
-                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10] [--serve --port 8091]\n"
-                "       [--max-batch 1..16] [--kv-tokens N] [--draft-vocab N] [--no-vision] [--no-think-guard]\n"
+            const bool is_help = (a == "--help" || a == "-h");
+            std::fprintf(is_help ? stdout : stderr,
+                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo] [--serve --port 8091]\n"
+                "       [--max-batch 1..64] [--kv-tokens N] [--draft-vocab N] [--no-vision] [--vision-fp8|--no-vision-fp8] [--no-think-guard]\n"
+                "       [--sparse-w2|--no-sparse-w2] [--relu2-tau <f>] [--gdp-v8|--no-gdp-v8] [--pdl|--no-pdl]\n"
+                "       [--prefill-v8|--no-prefill-v8] [--dsa-v8|--no-dsa-v8] [--vmm-kv|--no-vmm-kv]\n"
+                "       [--keep-gdp-wo-fp8|--no-keep-gdp-wo-fp8] [--keep-last-dense-fp8|--no-keep-last-dense-fp8]\n"
+                "       [--mtp-kv-refresh|--no-mtp-kv-refresh] [--gpu-leviathan|--no-gpu-leviathan]\n"
                 "       [--fast-lm-head|--no-fast-lm-head] [--max-mtp 2..8] [--mtp-conf 0.26] [--prompt-lookup|--no-prompt-lookup] [--spec-tree [5|6]|--no-spec-tree]\n"
-                "       [--moe-k-min 6..10] [--moe-k-schedule 0..4] [--moe-mass 0..1] [--moe-tail-thresh 0.09] [--dual-stream-moe|--no-dual-stream-moe] [--mxfp4-s2|--no-mxfp4-s2]\n"
-                "       [--quant-mtp bf16|fp8|int4|q3nl|q2nl] [--mtp-moe-quant mxfp4|q3nl|q2nl] [--mtp-moe-k 1..10] [--mtp-fp8-kv|--no-mtp-fp8-kv]\n"
+                "       [--moe-k-min 6..10] [--moe-k-schedule 0..5] [--moe-mass 0..1] [--moe-tail-thresh 0.09] [--dual-stream-moe|--no-dual-stream-moe] [--mxfp4-s2|--no-mxfp4-s2]\n"
+                "       [--quant-mtp bf16|fp8|int4|nvfp4|q3nl|q2nl] [--mtp-moe-quant mxfp4|q3nl|q2nl] [--mtp-moe-k 1..10] [--mtp-fp8-kv|--no-mtp-fp8-kv]\n"
                 "       [--eagle3-mtp <patch.safetensors>] [--dump-teacher-3tap <tokens.bin> <out_3tap.bin>]\n"
-                "       [--quant-{gdp,dsa,shared,dense,latent,lm-head} bf16|fp8|mxfp4|int4|w3|q3nl|q2nl] [--sym-int4|--no-sym-int4]\n"
+                "       [--quant-{gdp,dsa,shared,dense,latent,lm-head} bf16|fp8|mxfp4|int4|nvfp4|w3|q3nl|q2nl] [--sym-int4|--no-sym-int4]\n"
                 "       [--quant-moe mxfp4|q3nl|q2nl] [--moe-wht64-file <path>] [--free-mxfp4-prefill]\n"
                 "       [--dflash <dir>] [--dflash-block 4..16] [--quant-dflash bf16|fp8|int4|q3nl]\n"
                 "       [--verify-golden <dir>] [--verify-vision <png> <bin>] [--profile] [--profile-prefill]\n"
                 "       [--mtp 0|3|4|5|6] [--max-seq 16384..1048576] [--prompt \"Hello\"] [--max-tokens 64]\n", argv[0]);
-            return 1;
+            return is_help ? 0 : 1;
         }
     }
 
@@ -1959,6 +2023,14 @@ int main(int argc, char** argv) {
     }
 
     try {
+        // V8: Pin GPU dispatch / main thread to Grace Cortex-X925 P-cores (zero-op on macOS/homogeneous CPUs!)
+        const bool pinned_pcore = chonk::pin_thread_to_pcores();
+        if (opts.verbose) {
+            const auto& topo = chonk::cached_pcore_topology();
+            std::printf("[CpuAffinity] Topology: %s | main_thread_pinned=%d\n",
+                        topo.summary().c_str(), int(pinned_pcore));
+        }
+
         if (!vision_img_path.empty()) {
             run_verify_vision(model_dir, vision_img_path, vision_golden_bin);
             return 0;
@@ -2011,9 +2083,10 @@ int main(int argc, char** argv) {
             chonk::SafetensorsLoader vloader;
             vloader.open(model_dir);
             std::string verr;
-            if (vision_enc.load(vloader, model_dir + "/params.json", &verr)) {
-                std::printf("[PixtralVision] Loaded 276 tensors (%.2f GiB VRAM) -> multimodal [IMG] ready!\n",
-                            static_cast<double>(vision_enc.vram_bytes()) / (1024.0 * 1024.0 * 1024.0));
+            if (vision_enc.load(vloader, model_dir + "/params.json", &verr, opts.vision_fp8)) {
+                std::printf("[PixtralVision] Loaded 276 tensors (%.2f GiB VRAM, fp8=%d) -> multimodal [IMG] ready!\n",
+                            static_cast<double>(vision_enc.vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                            int(vision_enc.is_fp8()));
             } else {
                 std::fprintf(stderr, "[PixtralVision] Warning: failed to load (%s); continuing text-only.\n", verr.c_str());
             }
@@ -2102,22 +2175,25 @@ int main(int argc, char** argv) {
             std::string serr;
             int bound = server.start(&serr);
             if (bound <= 0) { sched.stop(); throw std::runtime_error("HttpServer start failed: " + serr); }
-            std::printf("[spark.cu v7] Serving %s on http://%s:%d\n"
+            std::printf("[spark.cu v8] Serving %s on http://%s:%d\n"
                         "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=%d) | DFlash2=%d(B=%d,%s) | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
-                        "  Weights : gdp=%s dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.2f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d) | fp8_pf=%d w4a4_pf=%d\n"
-                        "  Features: vision=%d | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
+                        "  Weights : gdp=%s(wo_fp8=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.2f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
+                        "  V8      : sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
+                        "  Features: vision=%d(fp8=%d) | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
                         "  Endpoints: /v1/chat/completions, /v1/messages, /v1/models, /health, /metrics\n",
                         model_id.c_str(), host.c_str(), bound,
                         sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup),
                         int(eng.dflash_loaded()), eng.dflash_block_size(), weight_dtype_str(opts.quant_dflash),
                         opts.max_seq_len, eng.kv_pool_total_tokens(), opts.prefix_cache_slots,
-                        weight_dtype_str(opts.quant_gdp), weight_dtype_str(opts.quant_dsa), weight_dtype_str(opts.quant_shared),
+                        weight_dtype_str(opts.quant_gdp), int(opts.keep_gdp_wo_fp8), weight_dtype_str(opts.quant_dsa), weight_dtype_str(opts.quant_shared),
                         weight_dtype_str(opts.quant_dense), weight_dtype_str(opts.quant_latent),
                         weight_dtype_str(opts.quant_lm_head), int(opts.fast_lm_head), weight_dtype_str(opts.quant_router), int(opts.sym_int4),
                         weight_dtype_str(opts.quant_mtp), moe_quant_mode_str(opts.mtp_moe_quant), opts.mtp_moe_k, int(opts.mtp_fp8_kv),
                         moe_quant_mode_str(opts.quant_moe), opts.moe_k_min, opts.moe_k_schedule, opts.moe_mass_thresh, int(opts.dual_stream_moe), int(opts.use_mxfp4_s2), int(opts.keep_mxfp4_prefill),
-                        int(opts.draft_head), opts.draft_vocab_size, int(opts.use_fp8_prefill), int(opts.use_w4a4_moe_prefill),
-                        int(vision_enc.is_loaded()), int(enable_think_guard));
+                        int(opts.draft_head), opts.draft_vocab_size,
+                        int(opts.use_sparse_w2), opts.relu2_tau, int(opts.use_gdp_v8), int(opts.enable_pdl), int(opts.use_prefill_v8), int(opts.use_dsa_v8), int(opts.use_vmm_kv), int(opts.use_mtp_kv_refresh), int(opts.use_gpu_leviathan),
+                        int(opts.use_fp8_prefill), int(opts.use_nvfp4_prefill), int(opts.use_w4a4_moe_prefill),
+                        int(vision_enc.is_loaded()), int(vision_enc.is_fp8()), int(enable_think_guard));
             std::fflush(stdout);
             while (!g_stop_requested.load(std::memory_order_relaxed) && server.is_running()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));

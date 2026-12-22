@@ -355,7 +355,7 @@ __global__ void __launch_bounds__(128, 4) dsa_indexer_score_kernel(
 //        * Pass 1 caches P0-matching candidates (when p0_count <= 8192) into SMEM -> 0 DRAM reads in Pass 2!
 //        * Deterministic ascending-order compaction: 1024 elems/iter, 1 __syncthreads() per 1024 elems!
 // ============================================================================
-template <bool HAS_TREE_MASK>
+template <bool HAS_TREE_MASK, int SMEM_CAP = 8192>
 __device__ __forceinline__ void dsa_select_topk_impl(
     const float* __restrict__ srow,
     int32_t* __restrict__ out_row,
@@ -381,7 +381,7 @@ __device__ __forceinline__ void dsa_select_topk_impl(
         else return (s < pos_start) || (((mask_t >> (s - pos_start)) & 1u) != 0u);
     };
 
-    const bool use_smem = (seq_len <= 8192);
+    const bool use_smem = (seq_len <= SMEM_CAP);
     const bool f4_aligned = ((reinterpret_cast<uintptr_t>(srow) & 15u) == 0u);
 
     if (tid == 0) {
@@ -497,13 +497,13 @@ __device__ __forceinline__ void dsa_select_topk_impl(
     __syncthreads();
     {
         const uint32_t cur_prefix = prefix_val;
-        const bool cache_cand = (!use_smem) && (p0_count <= 8192u);
+        const bool cache_cand = (!use_smem) && (p0_count <= static_cast<uint32_t>(SMEM_CAP));
         auto proc_p1 = [&](uint32_t key) {
             if ((key & 0xFFE00000u) == cur_prefix) {
                 atomicAdd(&hist[(key >> 10) & 0x7FFu], 1u);
                 if (cache_cand) {
                     const uint32_t slot = atomicAdd(&cand_cnt, 1u);
-                    if (slot < 8192u) s_keys[slot] = key;
+                    if (slot < static_cast<uint32_t>(SMEM_CAP)) s_keys[slot] = key;
                 }
             }
         };
@@ -552,8 +552,8 @@ __device__ __forceinline__ void dsa_select_topk_impl(
                 const uint32_t key = s_keys[s];
                 if ((key & 0xFFFFFC00u) == cur_prefix) atomicAdd(&hist[key & 0x3FFu], 1u);
             }
-        } else if (p0_count <= 8192u) {
-            const uint32_t n_cand = min(cand_cnt, 8192u);
+        } else if (p0_count <= static_cast<uint32_t>(SMEM_CAP)) {
+            const uint32_t n_cand = min(cand_cnt, static_cast<uint32_t>(SMEM_CAP));
             for (uint32_t i = tid; i < n_cand; i += 256) {
                 const uint32_t key = s_keys[i];
                 if ((key & 0xFFFFFC00u) == cur_prefix) atomicAdd(&hist[key & 0x3FFu], 1u);
@@ -711,11 +711,69 @@ __global__ void dsa_indexer_select_topk_kernel(
     __shared__ uint32_t cand_cnt;
     __shared__ int remaining;
 
-    dsa_select_topk_impl<false>(
+    dsa_select_topk_impl<false, 8192>(
         scores + static_cast<size_t>(t) * score_stride, out_row,
         seq_len, topk, pos_start, 0u,
         s_keys, hist, warp_sums, warp_cnt, prefix_val, p0_count, cand_cnt, remaining);
     if (tid == 0) topk_len[t] = topk;
+}
+
+// High-occupancy 4-CTA/SM (24.5 KiB SMEM vs 41 KiB) exact FP32 Top-K for seq_len <= 4096!
+__global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_4k_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ topk_out,
+    int32_t* __restrict__ topk_len,
+    int pos_start,
+    int score_stride,
+    int topk,
+    int T) {
+
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+
+    const int seq_len = pos_start + t + 1;
+    int32_t* out_row = topk_out + static_cast<size_t>(t) * topk;
+
+    if (seq_len <= topk) {
+        for (int i = tid; i < seq_len; i += blockDim.x) out_row[i] = i;
+        if (tid == 0) topk_len[t] = seq_len;
+        return;
+    }
+
+    __shared__ uint32_t s_keys[4096];
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t warp_sums[8];
+    __shared__ int warp_cnt[2][8];
+    __shared__ uint32_t prefix_val;
+    __shared__ uint32_t p0_count;
+    __shared__ uint32_t cand_cnt;
+    __shared__ int remaining;
+
+    dsa_select_topk_impl<false, 4096>(
+        scores + static_cast<size_t>(t) * score_stride, out_row,
+        seq_len, topk, pos_start, 0u,
+        s_keys, hist, warp_sums, warp_cnt, prefix_val, p0_count, cand_cnt, remaining);
+    if (tid == 0) topk_len[t] = topk;
+}
+
+inline void launch_dsa_indexer_select_topk(
+    const float* scores,
+    int32_t* topk_out,
+    int32_t* topk_len,
+    int pos_start,
+    int score_stride,
+    int topk,
+    int T,
+    cudaStream_t stream = 0) {
+    if (T <= 0) return;
+    if (pos_start + T <= 4096) {
+        dsa_indexer_select_topk_4k_kernel<<<T, 256, 0, stream>>>(
+            scores, topk_out, topk_len, pos_start, score_stride, topk, T);
+    } else {
+        dsa_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
+            scores, topk_out, topk_len, pos_start, score_stride, topk, T);
+    }
 }
 
 // ============================================================================
@@ -1115,7 +1173,7 @@ __global__ void dsa_indexer_select_topk_dpos_kernel(
     __shared__ uint32_t cand_cnt;
     __shared__ int remaining;
 
-    dsa_select_topk_impl<false>(
+    dsa_select_topk_impl<false, 8192>(
         scores + static_cast<size_t>(t) * score_stride, out_row,
         seq_len, topk, pos_start, 0u,
         s_keys, hist, warp_sums, warp_cnt, prefix_val, p0_count, cand_cnt, remaining);
