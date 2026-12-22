@@ -396,6 +396,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
     const int32_t eos_id = cfg_.special_ids.eos;
     const int32_t think_end_id = cfg_.special_ids.think_end;
     const bool backend_chunked = backend_.supports_chunked_prefill();
+    const bool backend_batch_pf = backend_.supports_batch_prefill();
     const int32_t chunk_sz = std::max<int32_t>(256, cfg_.prefill_chunk_tokens);
     const int32_t tick_budget = std::max<int32_t>(chunk_sz, cfg_.prefill_token_budget_per_tick);
 
@@ -566,12 +567,108 @@ void ContinuousBatchScheduler::scheduler_loop() {
             prefilling_slots_count_.store(prefilling.size(), std::memory_order_relaxed);
         }
 
-        // 2. SRPT Admission + Non-Blocking Chunked Prefill Interleaving
+        // 2. SRPT Admission + Non-Blocking Chunked Prefill Interleaving + V9 Short-Prompt Packed Batch Prefill
         //    Token-budgeted: while active decode slots exist, cap total prefill work per tick
         //    to `tick_budget` (default 4096 tokens) so active C1..C64 decode streams NEVER stall
         //    behind a 32K/128K prefill or a burst of long prompts!
         int32_t prefill_tokens_spent = 0;
         const bool had_active_before = !active.empty();
+
+        // Inform backend of current total load (active + prefilling + waiting) for C9..C64 fast paths
+        backend_.set_scheduler_load_hint(
+            static_cast<int32_t>(active.size() + prefilling.size() + waiting_count_.load(std::memory_order_relaxed)));
+
+        // V9 Packed Batch Prefill: when >= 2 short text-only prompts are waiting & free slots exist,
+        // pack up to T_sum <= 2048 tokens into ONE shared trunk pass (16x fewer MoE weight reads on C16/C32 bursts!)
+        if (running_.load(std::memory_order_acquire) && backend_batch_pf && prefilling.empty()) {
+            const int32_t free_slots = max_batch_ - static_cast<int32_t>(active.size() + prefilling.size());
+            if (free_slots >= 2 && waiting_count_.load(std::memory_order_relaxed) >= 2) {
+                std::vector<std::shared_ptr<RequestHandle::SharedState>> batch_states;
+                int32_t t_sum = 0;
+                const int32_t max_pack_tokens = std::min<int32_t>(2048, tick_budget);
+                const int64_t now_us = now_steady_us();
+                {
+                    std::lock_guard<std::mutex> lk(queue_mutex_);
+                    while (static_cast<int32_t>(batch_states.size()) < free_slots && !waiting_queue_.empty()) {
+                        // Pick shortest eligible text-only prompt (<= 1024 tok) that fits in max_pack_tokens
+                        size_t pick_idx = waiting_queue_.size();
+                        double best_sc = std::numeric_limits<double>::infinity();
+                        for (size_t i = 0; i < waiting_queue_.size(); ++i) {
+                            const auto& st = waiting_queue_[i];
+                            const int32_t plen = static_cast<int32_t>(st->req.prompt_ids.size());
+                            if (!st->client_alive.load(std::memory_order_acquire)) continue;
+                            if (!st->req.images.empty() || plen <= 0 || plen > 1024 || st->req.sampling.max_tokens <= 0) continue;
+                            if (t_sum + plen > max_pack_tokens) continue;
+                            const double sc = cfg_.enable_srpt
+                                ? srpt_priority_score(plen, st->enqueued_us, now_us)
+                                : static_cast<double>(i);
+                            if (sc < best_sc) { best_sc = sc; pick_idx = i; }
+                        }
+                        if (pick_idx >= waiting_queue_.size()) break;
+                        t_sum += static_cast<int32_t>(waiting_queue_[pick_idx]->req.prompt_ids.size());
+                        batch_states.push_back(std::move(waiting_queue_[pick_idx]));
+                        waiting_queue_.erase(waiting_queue_.begin() + static_cast<std::ptrdiff_t>(pick_idx));
+                    }
+                    waiting_count_.store(waiting_queue_.size(), std::memory_order_relaxed);
+                }
+
+                if (batch_states.size() >= 2u) {
+                    std::vector<int32_t> sids;
+                    std::vector<BatchPrefillItem> items;
+                    sids.reserve(batch_states.size());
+                    items.reserve(batch_states.size());
+                    for (auto& st : batch_states) {
+                        const int32_t sid = alloc_free_slot();
+                        if (sid < 0) break;
+                        total_admitted_.fetch_add(1, std::memory_order_relaxed);
+                        sids.push_back(sid);
+                        BatchPrefillItem it;
+                        it.slot_id = sid;
+                        it.prompt_ids = &st->req.prompt_ids;
+                        it.sampling = st->req.sampling;
+                        items.push_back(it);
+                    }
+                    backend_.set_scheduler_load_hint(
+                        static_cast<int32_t>(active.size() + items.size() + waiting_count_.load(std::memory_order_relaxed)));
+                    const int64_t tb0 = now_steady_us();
+                    std::vector<PrefillResult> prs = backend_.prefill_batch(items);
+                    const int64_t tb1 = now_steady_us();
+                    const double wall_ms = static_cast<double>(std::max<int64_t>(0, tb1 - tb0)) / 1000.0;
+                    total_prefill_chunks_.fetch_add(1, std::memory_order_relaxed);
+
+                    for (size_t i = 0; i < items.size(); ++i) {
+                        auto& st = batch_states[i];
+                        const int32_t sid = sids[i];
+                        const int32_t p_len = static_cast<int32_t>(st->req.prompt_ids.size());
+                        const PrefillResult pr = (i < prs.size()) ? prs[i] : PrefillResult{};
+                        const double pms = (pr.prefill_ms > 0.0) ? pr.prefill_ms : wall_ms;
+                        if (!pr.ok) {
+                            backend_.free_slot(sid);
+                            slot_in_use_[static_cast<size_t>(sid)] = false;
+                            {
+                                std::lock_guard<std::mutex> lk(st->mu);
+                                st->error = pr.error;
+                                st->stats.prompt_tokens = p_len;
+                                st->stats.prefill_ms = pms;
+                                st->stats.finish_reason = "stop";
+                                st->finished.store(true, std::memory_order_release);
+                            }
+                            st->cv.notify_all();
+                            total_completed_.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            promote_prefilled_to_active(
+                                sid, std::move(st), p_len, pr.cached_prefix_tokens, pms, pr.first_token);
+                        }
+                    }
+                    prefill_tokens_spent += std::max<int32_t>(1, t_sum);
+                } else if (batch_states.size() == 1u) {
+                    // Put single item back at front for normal admission path
+                    std::lock_guard<std::mutex> lk(queue_mutex_);
+                    waiting_queue_.push_front(std::move(batch_states[0]));
+                    waiting_count_.store(waiting_queue_.size(), std::memory_order_relaxed);
+                }
+            }
+        }
 
         while (running_.load(std::memory_order_acquire)) {
             if (prefill_tokens_spent >= tick_budget && (!active.empty() || !prefilling.empty())) {
@@ -795,7 +892,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
             // Advance kv_pos for the `last_token` that step_batch just consumed into KV cache
             slot.desc.kv_pos += 1;
 
-            int32_t batch_toks[17];
+            int32_t batch_toks[32];
             int n_batch = 0;
             const char* finish_reason = nullptr;
             bool finish_cancelled = false;
@@ -854,7 +951,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
             int32_t primary_tok = forced_close ? think_end_id : out_ptr->token_id;
 
             if (accept_round_token(primary_tok) && !forced_close && out_ptr->num_extra_tokens > 0) {
-                const int32_t n_extra = std::min<int32_t>(16, out_ptr->num_extra_tokens);
+                const int32_t n_extra = std::min<int32_t>(31, out_ptr->num_extra_tokens);
                 for (int32_t e = 0; e < n_extra; ++e) {
                     slot.desc.kv_pos += 1;
                     int32_t etok = slot.desc.force_close_think ? think_end_id : out_ptr->extra_tokens[e];

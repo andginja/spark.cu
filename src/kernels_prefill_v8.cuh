@@ -3529,7 +3529,7 @@ __global__ void __launch_bounds__(256) quant_bf16_to_mxfp8_v8_kernel(
     const __nv_bfloat16* __restrict__ X,
     uint8_t* __restrict__ X_e4m3,
     uint32_t* __restrict__ X_sf_T,
-    uint32_t T, uint32_t K)
+    uint32_t T, uint32_t K, uint32_t T_stride)
 {
     const uint32_t k128    = blockIdx.x;
     const uint32_t t0      = blockIdx.y * 32u;
@@ -3579,8 +3579,9 @@ __global__ void __launch_bounds__(256) quant_bf16_to_mxfp8_v8_kernel(
     const uint32_t sf03 = sf01 | (__shfl_xor_sync(0xFFFFFFFFu, sf01, 4) << 16);
     if (lane8 == 0u) s_sf[tok_loc] = sf03;
     __syncthreads();
-    if (threadIdx.x < 32u && (t0 + threadIdx.x) < T) {
-        X_sf_T[static_cast<size_t>(k128) * T + (t0 + threadIdx.x)] = s_sf[threadIdx.x];
+    const uint32_t out_tok = t0 + threadIdx.x;
+    if (threadIdx.x < 32u && out_tok < T_stride) {
+        X_sf_T[static_cast<size_t>(k128) * T_stride + out_tok] = (out_tok < T) ? s_sf[threadIdx.x] : 0u;
     }
 }
 
@@ -3589,12 +3590,14 @@ inline void launch_quant_bf16_to_mxfp8_v8(
     uint8_t* d_X_e4m3,
     uint32_t* d_X_sf_T,
     int T, int K,
-    cudaStream_t stream = nullptr)
+    cudaStream_t stream = nullptr,
+    int T_stride = 0)
 {
     if (T <= 0 || K <= 0) return;
-    dim3 grid(K >> 7, (T + 31) / 32);
+    const int eff_stride = (T_stride >= T) ? T_stride : T;
+    dim3 grid(K >> 7, (eff_stride + 31) / 32);
     quant_bf16_to_mxfp8_v8_kernel<<<grid, 256, 0, stream>>>(
-        d_X, d_X_e4m3, d_X_sf_T, static_cast<uint32_t>(T), static_cast<uint32_t>(K));
+        d_X, d_X_e4m3, d_X_sf_T, static_cast<uint32_t>(T), static_cast<uint32_t>(K), static_cast<uint32_t>(eff_stride));
 }
 
 __global__ void __launch_bounds__(256) transpose_mxfp8_wsf_v8_kernel(

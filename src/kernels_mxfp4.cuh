@@ -5485,15 +5485,17 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) k_moe_gate_bf16_and_down
         return;
     }
 
-    // DownProj FP8 branch: preload X_bf16 -> s_dyn_u4 [M, K] FP16 ONCE in SMEM (0 conversions inside K-loop!)
+    // DownProj FP8 branch: preload X_bf16 * (1/32) -> s_dyn_u4 [M, K] FP16 ONCE in SMEM
+    // (1/32 prescale prevents FP16 bdot overflow when fp8_e4m3 up to +/-448 multiplies outlier activations!)
     const int k_oct = K >> 3;
     const uint4* x_g = reinterpret_cast<const uint4*>(X_bf16);
+    const __half2 h_div32 = __float2half2_rn(0.03125f);
     for (int idx = tid; idx < M * k_oct; idx += THREADS_PER_BLOCK) {
         const uint4 xv = ld_nc_u4(x_g + idx);
-        const __half2 h0 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x)));
-        const __half2 h1 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y)));
-        const __half2 h2 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z)));
-        const __half2 h3 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w)));
+        const __half2 h0 = __hmul2(__float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x))), h_div32);
+        const __half2 h1 = __hmul2(__float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y))), h_div32);
+        const __half2 h2 = __hmul2(__float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z))), h_div32);
+        const __half2 h3 = __hmul2(__float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w))), h_div32);
         uint4 ho;
         ho.x = *reinterpret_cast<const uint32_t*>(&h0);
         ho.y = *reinterpret_cast<const uint32_t*>(&h1);
@@ -5515,7 +5517,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) k_moe_gate_bf16_and_down
     for (int blk = lane; blk < k_blocks; blk += 32) {
         const uint4 lo = ld_mxfp4_evict_128b_u4(w_row + 2 * blk, l2_pol);
         const uint4 hi = ld_mxfp4_evict_128b_u4(w_row + 2 * blk + 1, l2_pol);
-        const float scale = ue8m0_to_f32(__ldg(s_row + blk));
+        const float scale = ue8m0_to_f32(__ldg(s_row + blk)) * 32.0f;
         const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
         __half2 bdot[M];
 #pragma unroll
@@ -5662,7 +5664,8 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 6) k_fused_lat_rmsnorm_up_f
         for (int i = 0; i < 6; ++i) {
             const int c = tid + i * 128;
             const __nv_bfloat16 bv = __float2bfloat16_rn(rx[i] * ir * __bfloat162float(__ldg(norm_w + c)));
-            sX[m][c] = __float2half_rn(__bfloat162float(bv));
+            // 1/32 prescale prevents FP16 bdot overflow when fp8_e4m3 (up to +/-448) multiplies outlier latent channels!
+            sX[m][c] = __float2half_rn(__bfloat162float(bv) * 0.03125f);
         }
         __syncthreads();
     }
@@ -5685,7 +5688,7 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 6) k_fused_lat_rmsnorm_up_f
         const int blk = lane + (it << 3);
         const uint4 lo = ld_mxfp4_evict_128b_u4(w_row + 2 * blk, l2_pol);
         const uint4 hi = ld_mxfp4_evict_128b_u4(w_row + 2 * blk + 1, l2_pol);
-        const float scale = ue8m0_to_f32(__ldg(s_row + blk));
+        const float scale = ue8m0_to_f32(__ldg(s_row + blk)) * 32.0f;
         const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
         __half2 bdot[M];
 #pragma unroll

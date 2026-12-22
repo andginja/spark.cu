@@ -51,8 +51,14 @@ struct BatchStepOutput {
     int32_t token_id = -1;                 // primary sampled token
     int32_t mtp_proposed = 0;              // optional speculative draft count
     int32_t mtp_accepted = 0;              // optional accepted draft count
-    int32_t extra_tokens[16] = {};         // optional additional accepted MTP/PL/DFlash2 tokens (in order after token_id)
+    int32_t extra_tokens[31] = {};         // V9: up to K=31 Suffix Big-Jump extra tokens after token_id!
     int32_t num_extra_tokens = 0;
+};
+
+struct BatchPrefillItem {
+    int32_t slot_id = -1;
+    const std::vector<int32_t>* prompt_ids = nullptr;
+    SamplingParams sampling;
 };
 
 // Clean backend interface wired by NemoChonkEngine (GPU) or mock backends (CPU unit tests).
@@ -67,11 +73,26 @@ public:
     // Above this threshold, backend routes cleanly to batched M=1 / MTP-1 decode.
     virtual int32_t max_mtp_batch_size() const { return max_batch_size(); }
 
+    // Optional V9 hint: inform backend of current total load (active + prefilling + waiting)
+    // so C9..C64 can skip unnecessary MTP KV sync and L43 non-final dense tokens!
+    virtual void set_scheduler_load_hint(int32_t active_and_waiting) { (void)active_and_waiting; }
+
     // Prefill a newly admitted request into physical `slot_id` (may reuse prefix cache).
     virtual PrefillResult prefill_slot(int32_t slot_id,
                                        const std::vector<int32_t>& prompt_ids,
                                        const SamplingParams& sampling,
                                        const std::vector<ImageAttachment>& images) = 0;
+
+    // Optional V9: pack multiple waiting short text prompts (up to T_sum <= 2048) into ONE shared trunk pass!
+    virtual bool supports_batch_prefill() const { return false; }
+    virtual std::vector<PrefillResult> prefill_batch(const std::vector<BatchPrefillItem>& items) {
+        std::vector<PrefillResult> out;
+        out.reserve(items.size());
+        for (const auto& it : items) {
+            out.push_back(prefill_slot(it.slot_id, *it.prompt_ids, it.sampling, {}));
+        }
+        return out;
+    }
 
     // Optional: return true if this backend implements incremental `prefill_slot_chunk()`
     // so long prompts (> prefill_chunk_tokens) interleave cleanly with active decode steps.

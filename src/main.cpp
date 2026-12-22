@@ -611,16 +611,17 @@ static void run_generation_core(
                         prev_emitted, prev_T_sync, next_tok,
                         kv_pos, mtp_pos, eff_mtp, allow_shortlist,
                         round_seed, sp.temperature, sp.min_p,
-                        verify_toks, draft_ids, draft_probs, sample_ids.data(), sample_vals.data());
+                        verify_toks, draft_ids, draft_probs, sample_ids.data(), sample_vals.data(),
+                        sp.top_p, sp.top_k);
                     mtp_pos += prev_T_sync;
                 }
-                if (eng.options().use_gpu_leviathan && sp.top_k <= 0 && (sp.top_p <= 0.0f || sp.top_p >= 1.0f)) {
+                if (eng.options().use_gpu_leviathan) {
                     n_acc = eng.verify_leviathan_gpu(
                         sample_ids.data(), sample_vals.data(),
                         verify_toks + 1, draft_ids, draft_probs,
                         eff_mtp, 256, 512, 512, 512,
                         sp.temperature, sp.min_p, round_seed, static_cast<uint64_t>(kv_pos),
-                        emitted);
+                        emitted, sp.top_p, sp.top_k);
                 } else {
                     for (int i = 0; i < eff_mtp; ++i) {
                         build_top512_probs(sample_ids.data() + i * 512, sample_vals.data() + i * 512, sp, probs_buf);
@@ -916,12 +917,94 @@ public:
           mtp_depth_(mtp_depth) {
         for (int s = 0; s < chonk::NemoChonkEngine::kMaxBatchSlots; ++s) {
             slots_[s].rng.seed(0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(s) * 1000003ULL);
+            slots_[s].sam.attach_global(&global_sam_);
         }
     }
 
     int32_t max_batch_size() const override { return max_batch_; }
     int32_t max_mtp_batch_size() const override {
         return std::min(max_batch_, chonk::NemoChonkEngine::kMaxMtpBatchSlots);
+    }
+    void set_scheduler_load_hint(int32_t total_load) override { load_hint_ = total_load; }
+    bool supports_batch_prefill() const override { return true; }
+
+    std::vector<chonk::PrefillResult> prefill_batch(
+        const std::vector<chonk::BatchPrefillItem>& items) override {
+        const int B = static_cast<int>(items.size());
+        std::vector<chonk::PrefillResult> out(static_cast<size_t>(B));
+        if (B <= 0) return out;
+        auto t0 = std::chrono::steady_clock::now();
+        try {
+            int slots_arr[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
+            const int32_t* tok_ptrs[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
+            int lens_arr[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
+            int32_t argmax_out[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
+            bool any_stoch = false;
+            bool skip_tail = (load_hint_ >= 9);
+            for (int b = 0; b < B; ++b) {
+                slots_arr[b] = items[b].slot_id;
+                tok_ptrs[b]  = items[b].prompt_ids->data();
+                lens_arr[b]  = static_cast<int>(items[b].prompt_ids->size());
+                if (items[b].sampling.temperature > 0.0f) any_stoch = true;
+            }
+            std::vector<int32_t> cids;
+            std::vector<float>   cvals;
+            if (any_stoch) {
+                cids.resize(static_cast<size_t>(B) * 512);
+                cvals.resize(static_cast<size_t>(B) * 512);
+            }
+            eng_.prefill_batch_slots(
+                B, slots_arr, tok_ptrs, lens_arr, skip_tail, argmax_out,
+                any_stoch ? cids.data() : nullptr, any_stoch ? cvals.data() : nullptr);
+
+            auto t1 = std::chrono::steady_clock::now();
+            const double avg_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(B);
+
+            for (int b = 0; b < B; ++b) {
+                const int s = items[b].slot_id;
+                const auto& pids = *items[b].prompt_ids;
+                const auto& sp = items[b].sampling;
+                auto& ss = slots_[s];
+                ss.reset_fields();
+                ss.sam.attach_global(&global_sam_);
+                ss.rng.seed(sp.seed ? static_cast<uint64_t>(sp.seed)
+                                    : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (s * 0x517cc1b727220a95ULL)));
+
+                int32_t first_tok = argmax_out[b];
+                if (sp.temperature > 0.0f) {
+                    std::vector<std::pair<int32_t, float>> probs;
+                    build_top512_probs(cids.data() + static_cast<size_t>(b) * 512,
+                                       cvals.data() + static_cast<size_t>(b) * 512, sp, probs);
+                    first_tok = sample_from_probs(probs, ss.rng);
+                }
+                bool prompt_ascii = true;
+                for (int32_t id : pids) {
+                    if (!is_ascii_token(tok_, id)) { prompt_ascii = false; break; }
+                }
+                if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
+                ss.allow_shortlist = prompt_ascii;
+                // Under high concurrency (load_hint_ > 8) skip MTP completely so prefill is zero-overhead!
+                ss.use_mtp = false;
+                ss.processed_tokens = pids;
+                if (eng_.options().enable_prompt_lookup) {
+                    ss.sam.feed(ss.processed_tokens);
+                    ss.sam.feed_one(first_tok);
+                }
+                ss.active = true;
+                ss.had_images = false;
+
+                out[b].first_token = first_tok;
+                out[b].cached_prefix_tokens = 0;
+                out[b].prefill_ms = avg_ms;
+                out[b].ok = true;
+            }
+        } catch (const std::exception& e) {
+            for (int b = 0; b < B; ++b) {
+                out[b].ok = false;
+                out[b].error = e.what();
+            }
+        }
+        return out;
     }
 
     chonk::PrefillResult prefill_slot(int32_t slot_id,
@@ -1019,15 +1102,22 @@ public:
                 eng_.reset_slot(slot_id);
             }
             const int T_rem = T_full - cached_prefix;
-            eng_.prefill_slot(
-                slot_id,
-                eff_ids.data() + cached_prefix,
-                T_rem,
-                d_img_concat,
-                img_positions.empty() ? nullptr : img_positions.data(),
-                total_img_tokens,
-                true,
-                cached_prefix);
+            const bool skip_tail_l43 = (sampling.max_tokens <= 1 || load_hint_ >= 9);
+            if (T_rem == 0) {
+                // V9 <5 ms Warm Exact Repeat: snapshot already restored KV pages, FP8 GDP state & ps.last_hidden!
+                eng_.compute_logits_from_slot_last_hidden(slot_id, T_full);
+            } else {
+                eng_.prefill_slot(
+                    slot_id,
+                    eff_ids.data() + cached_prefix,
+                    T_rem,
+                    d_img_concat,
+                    img_positions.empty() ? nullptr : img_positions.data(),
+                    total_img_tokens,
+                    true,
+                    cached_prefix,
+                    skip_tail_l43);
+            }
             if (d_img_concat) cudaFree(d_img_concat);
 
             // Sample first token from prefill logits
@@ -1051,14 +1141,34 @@ public:
             if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
             ss.allow_shortlist = prompt_ascii;
 
-            // Prepare MTP KV cache for this slot if MTP enabled & max_tokens > 1
-            const bool use_mtp = (mtp_depth_ >= 3 && eng_.options().load_mtp && sampling.max_tokens > 1);
+            // V9 Wave A3: Skip MTP prefill sync whenever active + waiting > 8 (C16/C32 never run MTP -> saves 100% MTP prefill!)
+            const bool use_peagle3 = (eng_.peagle3_loaded() && slot_id < 4 && sampling.max_tokens > 1 && load_hint_ <= 1);
+            const bool use_mtp = (!use_peagle3 && mtp_depth_ >= 3 && eng_.options().load_mtp &&
+                                  sampling.max_tokens > 1 && load_hint_ <= 8);
             ss.use_mtp = use_mtp;
             ss.processed_tokens = std::move(eff_ids);
             ss.sam.reset();
+            ss.sam.attach_global(&global_sam_);
             if (eng_.options().enable_prompt_lookup) {
                 ss.sam.feed(ss.processed_tokens);
                 ss.sam.feed_one(first_tok);
+            }
+            ss.peagle3_ctx_len = 0;
+            if (use_peagle3) {
+                // Sync P-EAGLE-3 / AR-EAGLE-3 3-taps from prefill (tail window up to 256 tokens on cold start)
+                const int sync_n = std::min(T_rem, 256);
+                if (sync_n > 0) {
+                    const int sync_pos = cached_prefix + (T_rem - sync_n);
+                    eng_.peagle3_sync_slot(slot_id, sync_n, sync_pos,
+                                           eng_.peagle3_is_ar() ? (ss.processed_tokens.data() + sync_pos) : nullptr,
+                                           /*from_verify_pool=*/false);
+                } else {
+                    const int32_t last_p = ss.processed_tokens.back();
+                    eng_.peagle3_sync_slot(slot_id, 1, T_full - 1,
+                                           eng_.peagle3_is_ar() ? &last_p : nullptr,
+                                           /*from_verify_pool=*/true);
+                }
+                ss.peagle3_ctx_len = T_full;
             }
             ss.mtp_pos = 0;
             if (use_mtp) {
@@ -1112,42 +1222,75 @@ public:
         const int32_t eos_id = tok_.special().eos;
 
         // ====================================================================
-        // V4 C1 Fast Path 1: Online Suffix Automaton (sa_spec / SuffixDecoding)!
-        //   51 ns/step O(1) suffix match across 65K window -> 0.0000 KL verify up to K=8 tokens!
+        // V9 C1 Fast Path 1: K=16/24/31 Hybrid Suffix Automaton (Per-Slot + Global Hot Pattern SAM!)
+        //   - Removes V8 sa_cap <= 8 limit: supports K=31 big jumps on greedy & K<=16 lossless T>0 SAM!
+        //   - Lazy MTP sync: defers MTP sync across consecutive SAM jumps (0 ms stall, 0.0000 KL)!
         // ====================================================================
         if (B == 1 && eng_.options().enable_prompt_lookup) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
             const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
-            const int slot_ckpt_max_k = (sd.slot_id < 4) ? (kMaxV - 1) : 8;
-            const int max_k = std::min({slot_ckpt_max_k, max_rem - 1, kv_avail});
-            if (!sd.force_close_think && sd.sampling.temperature <= 0.0f &&
-                sd.think_end_logit_bias <= 0.0f && max_k >= 3 && ss.sam.size() >= 6) {
-                const chonk::SamDraft sdraft = ss.sam.propose(max_k, 4);
-                if (sdraft.match_len >= 4 && sdraft.len >= 3) {
-                    const int sa_cap = (sdraft.match_len >= 10) ? 8 : ((sdraft.match_len >= 6) ? 6 : 4);
-                    const int K = std::min({sdraft.len, max_k, sa_cap});
-                    // Keep MTP KV cache aligned before verify overwrites d_slot_verify_hidden_!
-                    if (ss.use_mtp && ss.n_sync > 0 && ss.mtp_pos + ss.n_sync < eng_.options().max_seq_len) {
-                        eng_.forward_mtp_slot(sd.slot_id, ss.sync_toks, eng_.slot_last_hidden(sd.slot_id),
-                                              ss.n_sync, ss.mtp_pos, false);
-                        ss.mtp_pos += ss.n_sync;
-                        ss.n_sync = 0;
-                    }
+            const bool is_greedy = (sd.sampling.temperature <= 0.0f);
+            const int sam_hard_cap = is_greedy ? (kMaxV - 1) : 16; // K<=31 greedy, K<=16 lossless T>0 SAM!
+            const int max_k = std::min({sam_hard_cap, max_rem - 1, kv_avail});
+            const int min_match = is_greedy ? 4 : 6;
+            if (!sd.force_close_think && sd.think_end_logit_bias <= 0.0f && max_k >= 3 && ss.sam.slot_sam().size() >= 6) {
+                const chonk::SamDraft sdraft = ss.sam.propose(max_k, min_match);
+                if (sdraft.match_len >= min_match && sdraft.len >= 3) {
+                    const int K = std::min(sdraft.len, max_k);
                     int32_t verify_toks[kMaxV] = {};
                     int32_t target_toks[kMaxV] = {};
+                    int32_t emitted[kMaxV] = {};
                     verify_toks[0] = sd.last_token;
                     for (int k = 0; k < K; ++k) verify_toks[k + 1] = sdraft.tokens[k];
 
-                    eng_.step_trunk_verify_c1(sd.slot_id, verify_toks, K + 1, sd.kv_pos,
-                                              ss.allow_shortlist, target_toks);
-
                     int n_acc = 0;
-                    while (n_acc < K && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
-                    int32_t emitted[kMaxV] = {};
-                    for (int j = 0; j < n_acc; ++j) emitted[j] = verify_toks[j + 1];
-                    emitted[n_acc] = target_toks[n_acc];
+                    if (is_greedy) {
+                        eng_.step_trunk_verify_c1(sd.slot_id, verify_toks, K + 1, sd.kv_pos,
+                                                  ss.allow_shortlist, target_toks);
+                        while (n_acc < K && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
+                        for (int j = 0; j < n_acc; ++j) emitted[j] = verify_toks[j + 1];
+                        emitted[n_acc] = target_toks[n_acc];
+                    } else {
+                        // V9 Lossless T > 0 Deterministic-Draft SAM Rejection Sampling (0.0000 KL!)
+                        std::vector<int32_t> t_ids(static_cast<size_t>(K + 1) * 512);
+                        std::vector<float>   t_vals(static_cast<size_t>(K + 1) * 512);
+                        eng_.step_trunk_verify_c1(sd.slot_id, verify_toks, K + 1, sd.kv_pos,
+                                                  ss.allow_shortlist, target_toks, t_ids.data(), t_vals.data());
+                        std::vector<std::pair<int32_t, float>> probs;
+                        probs.reserve(512);
+                        std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+                        for (int j = 0; j < K; ++j) {
+                            build_top512_probs(t_ids.data() + static_cast<size_t>(j) * 512,
+                                               t_vals.data() + static_cast<size_t>(j) * 512, sd.sampling, probs);
+                            const int32_t dtok = verify_toks[j + 1];
+                            float pt = 0.0f;
+                            for (const auto& kv : probs) { if (kv.first == dtok) { pt = kv.second; break; } }
+                            if (udist(ss.rng) < pt) {
+                                emitted[j] = dtok;
+                                n_acc = j + 1;
+                            } else {
+                                std::vector<std::pair<int32_t, float>> res_p;
+                                float rsum = 0.0f;
+                                for (const auto& kv : probs) {
+                                    if (kv.first != dtok && kv.second > 0.0f) { res_p.push_back(kv); rsum += kv.second; }
+                                }
+                                if (rsum > 1e-12f) {
+                                    for (auto& kv : res_p) kv.second /= rsum;
+                                    emitted[j] = sample_from_probs(res_p, ss.rng);
+                                } else {
+                                    emitted[j] = sample_from_probs(probs, ss.rng);
+                                }
+                                break;
+                            }
+                        }
+                        if (n_acc == K) {
+                            build_top512_probs(t_ids.data() + static_cast<size_t>(K) * 512,
+                                               t_vals.data() + static_cast<size_t>(K) * 512, sd.sampling, probs);
+                            emitted[K] = sample_from_probs(probs, ss.rng);
+                        }
+                    }
 
                     int n_emit = std::min(n_acc + 1, max_rem);
                     for (int j = 0; j < n_emit; ++j) {
@@ -1157,12 +1300,18 @@ public:
                     if (eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos)) {
                         eng_.dflash_ingest_from_last_taps(sd.slot_id, n_emit, sd.kv_pos);
                     }
+                    if (eng_.peagle3_loaded() && sd.slot_id < 4 && ss.peagle3_ctx_len > 0) {
+                        eng_.peagle3_sync_slot(sd.slot_id, n_emit, ss.peagle3_ctx_len,
+                                               eng_.peagle3_is_ar() ? verify_toks : nullptr, true);
+                        ss.peagle3_ctx_len += n_emit;
+                    }
                     for (int j = 0; j < n_emit; ++j) {
                         ss.processed_tokens.push_back(verify_toks[j]);
                         ss.sync_toks[j] = emitted[j];
                         ss.sam.feed_one(emitted[j]);
                         if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                     }
+                    // Lazy MTP sync: leave latest n_emit tokens in ss.sync_toks[] (matches d_slot_verify_hidden_[0..n_emit-1]!)
                     ss.n_sync = n_emit;
 
                     chonk::BatchStepOutput bo;
@@ -1175,6 +1324,56 @@ public:
                     results[0] = bo;
                     return results;
                 }
+            }
+        }
+
+        // ====================================================================
+        // V9 Wave A4 Fast Path 1A: 100% L2-Pinned P-EAGLE-3 / AR-EAGLE-3 Drafter!
+        // ====================================================================
+        if (B == 1 && eng_.peagle3_loaded()) {
+            const auto& sd = active_slots[0];
+            auto& ss = slots_[sd.slot_id];
+            const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+            const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
+            if (sd.slot_id < 4 && ss.peagle3_ctx_len > 0 && !sd.force_close_think &&
+                sd.sampling.temperature <= 0.0f && sd.think_end_logit_bias <= 0.0f &&
+                max_rem >= 2 && kv_avail >= 2) {
+                int k_drafted = 0;
+                int32_t verify_toks[kMaxV] = {};
+                int32_t target_toks[kMaxV] = {};
+                eng_.step_peagle3_c1(
+                    sd.slot_id, sd.last_token, sd.kv_pos, ss.peagle3_ctx_len,
+                    ss.allow_shortlist, &k_drafted, verify_toks, target_toks);
+
+                int n_acc = 0;
+                while (n_acc < k_drafted && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
+                int32_t emitted[kMaxV] = {};
+                for (int j = 0; j < n_acc; ++j) emitted[j] = verify_toks[j + 1];
+                emitted[n_acc] = target_toks[n_acc];
+
+                int n_emit = std::min(n_acc + 1, max_rem);
+                for (int j = 0; j < n_emit; ++j) {
+                    if (emitted[j] == eos_id) { n_emit = j + 1; break; }
+                }
+                eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_drafted + 1);
+                eng_.peagle3_sync_slot(sd.slot_id, n_emit, ss.peagle3_ctx_len,
+                                       eng_.peagle3_is_ar() ? verify_toks : nullptr, true);
+                ss.peagle3_ctx_len += n_emit;
+                for (int j = 0; j < n_emit; ++j) {
+                    ss.processed_tokens.push_back(verify_toks[j]);
+                    if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
+                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                }
+
+                chonk::BatchStepOutput bo;
+                bo.slot_id = sd.slot_id;
+                bo.token_id = emitted[0];
+                bo.mtp_proposed = k_drafted;
+                bo.mtp_accepted = std::min(n_acc, n_emit - 1);
+                bo.num_extra_tokens = n_emit - 1;
+                for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
+                results[0] = bo;
+                return results;
             }
         }
 
@@ -1379,11 +1578,156 @@ public:
         }
 
         // ====================================================================
-        // V3/V7 C1 Fast Path 2: Cumulative-Product Dynamic MTP-1..6 (0.0000 KL!)
-        //   Active whenever user sets --max-mtp 2..8 (e.g. --max-mtp 4|5|6 --mtp-conf 0.26)!
+        // V9 Pillar 2D Fast Path 2A-Stoch: 1-Graph Lossless Stochastic Tree-5 (T > 0, ALL top_p/top_k!)
+        //   Without-replacement b0 + in-graph launch_leviathan_tree_gpu (48 B D2H, 1 sync, 0.0000 KL!)
+        // ====================================================================
+        if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().use_gpu_leviathan &&
+            (eng_.options().spec_tree_nodes >= 5 || eng_.options().mtp_morph)) {
+            const auto& sd = active_slots[0];
+            auto& ss = slots_[sd.slot_id];
+            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature > 0.0f &&
+                sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
+                sd.kv_pos + 5 < eng_.options().max_seq_len &&
+                ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
+                const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+                int32_t verify_toks[5] = {};
+                int32_t emitted[5] = {};
+                bool alt_won = false;
+                const uint64_t rseed = ss.rng();
+                const int n_acc = eng_.step_mtp_tree5_c1_sample_gpu(
+                    sd.slot_id, ss.sync_toks, ss.n_sync, sd.last_token,
+                    sd.kv_pos, ss.mtp_pos, ss.allow_shortlist,
+                    rseed, static_cast<uint32_t>(sd.kv_pos),
+                    sd.sampling.temperature, sd.sampling.min_p, sd.sampling.top_p, sd.sampling.top_k,
+                    verify_toks, emitted, &alt_won);
+
+                int n_emit = std::min(n_acc + 1, max_rem);
+                for (int j = 0; j < n_emit; ++j) {
+                    if (emitted[j] == eos_id) { n_emit = j + 1; break; }
+                }
+                int win_node = alt_won ? ((n_emit >= 2) ? 4 : 0) : (n_emit - 1);
+                const uint32_t tree_path = (alt_won && n_emit >= 2) ? (4u << 4) : 0u;
+                eng_.commit_gdp_tree_slot(sd.slot_id, n_emit, tree_path, win_node, 5);
+                if (alt_won && n_emit >= 2) {
+                    eng_.compact_tree_alt_branch_slot(sd.slot_id, sd.kv_pos, n_emit - 1, 4);
+                }
+                ss.mtp_pos += ss.n_sync;
+                for (int j = 0; j < n_emit; ++j) {
+                    const int32_t fed = (j == 0) ? verify_toks[0] : (alt_won ? verify_toks[4] : verify_toks[j]);
+                    ss.processed_tokens.push_back(fed);
+                    ss.sync_toks[j] = emitted[j];
+                    if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
+                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                }
+                ss.n_sync = n_emit;
+
+                chonk::BatchStepOutput bo;
+                bo.slot_id = sd.slot_id;
+                bo.token_id = emitted[0];
+                bo.mtp_proposed = 3;
+                bo.mtp_accepted = std::min(n_acc, n_emit - 1);
+                bo.num_extra_tokens = n_emit - 1;
+                for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
+                results[0] = bo;
+                return results;
+            }
+        }
+
+        // ====================================================================
+        // V9 Pillar 2A Fast Path 2A-Morph: 1-Graph CUDA 13 IF/ELSE Dynamic Chain-4 <-> Tree-5!
+        //   ONE trunk copy, ZERO host sync: auto-switches Chain-4 (confident) <-> Tree-5 (uncertain)!
+        // ====================================================================
+        if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().mtp_morph &&
+            eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while && eng_.options().max_mtp_depth < 2) {
+            const auto& sd = active_slots[0];
+            auto& ss = slots_[sd.slot_id];
+            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
+                sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
+                sd.kv_pos + 5 < eng_.options().max_seq_len &&
+                ss.mtp_pos + ss.n_sync + 3 < eng_.options().max_seq_len) {
+                const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+                int used_tree = 0;
+                int32_t verify_toks[5] = {};
+                int32_t target_toks[5] = {};
+                eng_.step_mtp_morph_c1(
+                    sd.slot_id, ss.sync_toks, ss.n_sync, sd.last_token,
+                    sd.kv_pos, ss.mtp_pos, ss.allow_shortlist,
+                    &used_tree, verify_toks, target_toks);
+
+                int32_t emitted[5] = {};
+                int32_t path_fed[5] = {};
+                int n_acc = 0;
+                bool alt_won = false;
+                if (used_tree == 0) {
+                    // Chain-4: 0 -> 1 -> 2 -> 3 -> 4
+                    while (n_acc < 4 && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
+                    for (int j = 0; j < n_acc; ++j) emitted[j] = verify_toks[j + 1];
+                    emitted[n_acc] = target_toks[n_acc];
+                    for (int j = 0; j <= n_acc; ++j) path_fed[j] = verify_toks[j];
+                } else {
+                    // Tree-5: 0 -> 1 -> 2 -> 3, and 0 -> 4(b0)
+                    if (target_toks[0] == verify_toks[1]) {
+                        n_acc = 1; emitted[0] = verify_toks[1]; path_fed[0] = verify_toks[0]; path_fed[1] = verify_toks[1];
+                        if (target_toks[1] == verify_toks[2]) {
+                            n_acc = 2; emitted[1] = verify_toks[2]; path_fed[2] = verify_toks[2];
+                            if (target_toks[2] == verify_toks[3]) {
+                                n_acc = 3; emitted[2] = verify_toks[3]; emitted[3] = target_toks[3]; path_fed[3] = verify_toks[3];
+                            } else {
+                                emitted[2] = target_toks[2];
+                            }
+                        } else {
+                            emitted[1] = target_toks[1];
+                        }
+                    } else if (target_toks[0] == verify_toks[4]) {
+                        alt_won = true; n_acc = 1;
+                        emitted[0] = verify_toks[4]; emitted[1] = target_toks[4];
+                        path_fed[0] = verify_toks[0]; path_fed[1] = verify_toks[4];
+                    } else {
+                        n_acc = 0; emitted[0] = target_toks[0]; path_fed[0] = verify_toks[0];
+                    }
+                }
+
+                int n_emit = std::min(n_acc + 1, max_rem);
+                for (int j = 0; j < n_emit; ++j) {
+                    if (emitted[j] == eos_id) { n_emit = j + 1; break; }
+                }
+                if (used_tree == 0) {
+                    eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, 5);
+                } else {
+                    int win_node = alt_won ? ((n_emit >= 2) ? 4 : 0) : (n_emit - 1);
+                    const uint32_t tree_path = (alt_won && n_emit >= 2) ? (4u << 4) : 0u;
+                    eng_.commit_gdp_tree_slot(sd.slot_id, n_emit, tree_path, win_node, 5);
+                    if (alt_won && n_emit >= 2) {
+                        eng_.compact_tree_alt_branch_slot(sd.slot_id, sd.kv_pos, n_emit - 1, 4);
+                    }
+                }
+                ss.mtp_pos += ss.n_sync;
+                for (int j = 0; j < n_emit; ++j) {
+                    ss.processed_tokens.push_back(path_fed[j]);
+                    ss.sync_toks[j] = emitted[j];
+                    if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
+                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                }
+                ss.n_sync = n_emit;
+
+                chonk::BatchStepOutput bo;
+                bo.slot_id = sd.slot_id;
+                bo.token_id = emitted[0];
+                bo.mtp_proposed = (used_tree == 0) ? 4 : 3;
+                bo.mtp_accepted = std::min(n_acc, n_emit - 1);
+                bo.num_extra_tokens = n_emit - 1;
+                for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
+                results[0] = bo;
+                return results;
+            }
+        }
+
+        // ====================================================================
+        // V3/V7/V9 C1 Fast Path 2: Cumulative-Product Dynamic MTP-1..6 (Live CUDA 13 WHILE or Host!)
+        //   Active whenever user sets --mtp-while OR --max-mtp 2..8!
         // ====================================================================
         if (B == 1 && mtp_depth_ >= 1 && eng_.options().load_mtp &&
-            eng_.options().max_mtp_depth >= 2) {
+            (eng_.options().mtp_while || eng_.options().max_mtp_depth >= 2)) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
@@ -1391,14 +1735,22 @@ public:
                 sd.kv_pos + 2 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
                 const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
-                const int max_k = std::max(1, std::min({eng_.options().max_mtp_depth, kMaxV - 1, std::max(1, max_rem - 1)}));
+                const int cfg_max = (eng_.options().max_mtp_depth >= 2) ? eng_.options().max_mtp_depth : 5;
+                const int max_k = std::max(1, std::min({cfg_max, kMaxV - 1, std::max(1, max_rem - 1)}));
                 int k_drafted = 0;
                 int32_t verify_toks[kMaxV] = {};
                 int32_t target_toks[kMaxV] = {};
-                eng_.step_mtp_dynamic_c1(
-                    sd.slot_id, sd.last_token, ss.sync_toks, ss.n_sync,
-                    sd.kv_pos, ss.mtp_pos, max_k, eng_.options().mtp_conf_thresh,
-                    ss.allow_shortlist, &k_drafted, verify_toks, target_toks);
+                if (eng_.options().mtp_while) {
+                    eng_.step_mtp_while_c1(
+                        sd.slot_id, sd.last_token, ss.sync_toks, ss.n_sync,
+                        sd.kv_pos, ss.mtp_pos, max_k, eng_.options().mtp_conf_thresh,
+                        ss.allow_shortlist, &k_drafted, verify_toks, target_toks);
+                } else {
+                    eng_.step_mtp_dynamic_c1(
+                        sd.slot_id, sd.last_token, ss.sync_toks, ss.n_sync,
+                        sd.kv_pos, ss.mtp_pos, max_k, eng_.options().mtp_conf_thresh,
+                        ss.allow_shortlist, &k_drafted, verify_toks, target_toks);
+                }
 
                 int n_acc = 0;
                 while (n_acc < k_drafted && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
@@ -1458,8 +1810,17 @@ public:
                     while (n_acc < eff_k && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
                     for (int j = 0; j < n_acc; ++j) emitted[j] = verify_toks[j + 1];
                     emitted[n_acc] = target_toks[n_acc];
+                } else if (eng_.options().use_gpu_leviathan) {
+                    // V9 Pillar 2D: 1-Graph Zero-Ping-Pong Stochastic MTP + In-Graph GPU Leviathan (48 B D2H, 1 sync, ALL top_p/top_k!)
+                    const uint64_t rseed = ss.rng();
+                    n_acc = eng_.step_mtp_fused_c1_sample_gpu(
+                        sd.slot_id, ss.sync_toks, ss.n_sync, sd.last_token,
+                        sd.kv_pos, ss.mtp_pos, eff_k, ss.allow_shortlist,
+                        rseed, static_cast<uint32_t>(sd.kv_pos),
+                        sd.sampling.temperature, sd.sampling.min_p, sd.sampling.top_p, sd.sampling.top_k,
+                        verify_toks, emitted);
                 } else {
-                    // V6 True Lossless Leviathan Stochastic Rejection Sampling (d_i ~ p_draft(temp, min_p))!
+                    // Host fallback when --no-gpu-leviathan is explicitly set
                     int32_t draft_ids[kMaxV * 512];
                     float draft_probs[kMaxV * 512];
                     int32_t sample_ids[kMaxV * 512];
@@ -1470,32 +1831,22 @@ public:
                         sd.kv_pos, ss.mtp_pos, eff_k, ss.allow_shortlist,
                         rseed, sd.sampling.temperature, sd.sampling.min_p,
                         verify_toks, draft_ids, draft_probs, sample_ids, sample_vals);
-                    if (eng_.options().use_gpu_leviathan && sd.sampling.top_k <= 0 &&
-                        (sd.sampling.top_p <= 0.0f || sd.sampling.top_p >= 1.0f)) {
-                        n_acc = eng_.verify_leviathan_gpu(
-                            sample_ids, sample_vals,
-                            verify_toks + 1, draft_ids, draft_probs,
-                            eff_k, 512, 512, 512, 512,
-                            sd.sampling.temperature, sd.sampling.min_p, rseed, static_cast<uint64_t>(sd.kv_pos),
-                            emitted);
-                    } else {
-                        std::vector<std::pair<int32_t, float>> probs_buf;
-                        for (int j = 0; j < eff_k; ++j) {
-                            build_top512_probs(sample_ids + j * 512, sample_vals + j * 512, sd.sampling, probs_buf);
-                            int32_t chosen = 0;
-                            if (spec_verify_stochastic_draft(probs_buf, draft_ids + j * 512, draft_probs + j * 512,
-                                                             verify_toks[j + 1], ss.rng, chosen)) {
-                                emitted[j] = verify_toks[j + 1];
-                                n_acc = j + 1;
-                            } else {
-                                emitted[j] = chosen;
-                                break;
-                            }
+                    std::vector<std::pair<int32_t, float>> probs_buf;
+                    for (int j = 0; j < eff_k; ++j) {
+                        build_top512_probs(sample_ids + j * 512, sample_vals + j * 512, sd.sampling, probs_buf);
+                        int32_t chosen = 0;
+                        if (spec_verify_stochastic_draft(probs_buf, draft_ids + j * 512, draft_probs + j * 512,
+                                                         verify_toks[j + 1], ss.rng, chosen)) {
+                            emitted[j] = verify_toks[j + 1];
+                            n_acc = j + 1;
+                        } else {
+                            emitted[j] = chosen;
+                            break;
                         }
-                        if (n_acc == eff_k) {
-                            build_top512_probs(sample_ids + eff_k * 512, sample_vals + eff_k * 512, sd.sampling, probs_buf);
-                            emitted[eff_k] = sample_from_probs(probs_buf, ss.rng);
-                        }
+                    }
+                    if (n_acc == eff_k) {
+                        build_top512_probs(sample_ids + eff_k * 512, sample_vals + eff_k * 512, sd.sampling, probs_buf);
+                        emitted[eff_k] = sample_from_probs(probs_buf, ss.rng);
                     }
                 }
 
@@ -1534,7 +1885,8 @@ public:
         bool all_mtp = (B <= 8 && mtp_depth_ >= 3 && eng_.options().load_mtp);
         for (int b = 0; b < B; ++b) {
             const auto& sd = active_slots[b];
-            if (sd.force_close_think || !slots_[sd.slot_id].use_mtp ||
+            // V9 Wave A3: Keep force_close_think per-slot WITHOUT kicking the entire batch out of step_mtp_batch!
+            if (!slots_[sd.slot_id].use_mtp ||
                 sd.kv_pos + k_draft + 1 >= eng_.options().max_seq_len) {
                 all_mtp = false;
             }
@@ -1624,13 +1976,19 @@ public:
 
         eng_.step_mtp_batch(B, slot_arr, bin, bout);
 
+        int cgb_acc[kMaxMtpB] = {};
+        int cgb_mver[kMaxMtpB] = {};
         for (int b = 0; b < B; ++b) {
             const auto& sd = active_slots[b];
             auto& ss = slots_[sd.slot_id];
             int32_t emitted[4] = {};
             int n_acc = 0;
 
-            if (sd.sampling.temperature <= 0.0f) {
+            if (sd.force_close_think) {
+                // V9 Wave A3: Per-slot force_close_think override without kicking sibling slots out of MTP!
+                emitted[0] = sd.think_end_token_id;
+                n_acc = 0;
+            } else if (sd.sampling.temperature <= 0.0f) {
                 while (n_acc < k_draft && bout[b].target_toks[n_acc] == bout[b].verify_toks[n_acc + 1]) ++n_acc;
                 for (int i = 0; i < n_acc; ++i) emitted[i] = bout[b].verify_toks[i + 1];
                 emitted[n_acc] = bout[b].target_toks[n_acc];
@@ -1675,7 +2033,8 @@ public:
                 if (emitted[i] == eos_id) { n_emit = i + 1; break; }
             }
 
-            eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_draft + 1);
+            cgb_acc[b]  = n_emit - 1;
+            cgb_mver[b] = k_draft + 1;
             ss.mtp_pos += ss.n_sync;
             for (int i = 0; i < n_emit; ++i) {
                 ss.processed_tokens.push_back(bout[b].verify_toks[i]);
@@ -1694,6 +2053,8 @@ public:
             for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
             results[b] = bo;
         }
+        // V9 Wave A2/A3: 1-Launch Batched GDP Commit across all B slots (replaces B sequential launches!)
+        eng_.commit_gdp_batch(B, slot_arr, cgb_acc, cgb_mver);
         return results;
     }
 
@@ -1704,6 +2065,11 @@ public:
             if (slots_[s].active) ++active_slots;
         }
         auto& ss = slots_[slot_id];
+        if (eng_.options().enable_prompt_lookup && ss.processed_tokens.size() >= 16) {
+            const size_t n = ss.processed_tokens.size();
+            const size_t take = std::min<size_t>(n, 2048);
+            chonk::HybridSuffixDrafter::feed_global(global_sam_, ss.processed_tokens.data() + (n - take), static_cast<int>(take));
+        }
         if (active_slots <= 1 && ss.active && !ss.had_images &&
             eng_.options().enable_prefix_cache && ss.processed_tokens.size() >= 64) {
             eng_.save_prefix_snapshot_from_slot(slot_id, ss.processed_tokens, eng_.slot_last_hidden(slot_id), false);
@@ -1721,10 +2087,11 @@ private:
         bool had_images = false;
         bool allow_shortlist = true;
         int mtp_pos = 0;
+        int peagle3_ctx_len = 0;
         int n_sync = 0;
         int32_t sync_toks[chonk::NemoChonkEngine::kMaxVerifySlots] = {};
         std::vector<int32_t> processed_tokens;
-        chonk::SuffixAutomaton sam{chonk::SuffixAutomaton::kDefaultMaxTokens};
+        chonk::HybridSuffixDrafter sam{chonk::SuffixAutomaton::kDefaultMaxTokens};
         std::mt19937_64 rng;
 
         void reset_fields() {
@@ -1733,6 +2100,7 @@ private:
             had_images = false;
             allow_shortlist = true;
             mtp_pos = 0;
+            peagle3_ctx_len = 0;
             n_sync = 0;
             std::memset(sync_toks, 0, sizeof(sync_toks));
             processed_tokens.clear();
@@ -1745,6 +2113,8 @@ private:
     const chonk::TekkenTokenizer& tok_;
     int max_batch_;
     int mtp_depth_;
+    int32_t load_hint_ = 1;
+    chonk::SuffixAutomaton global_sam_{chonk::SuffixAutomaton::kDefaultMaxTokens};
     SlotRunState slots_[chonk::NemoChonkEngine::kMaxBatchSlots];
 };
 
@@ -1820,6 +2190,19 @@ int main(int argc, char** argv) {
     bool set_keep_last_dense_fp8 = false; bool val_keep_last_dense_fp8 = false;
     bool set_mtp_kv_refresh = false; bool val_mtp_kv_refresh = false;
     bool set_gpu_leviathan = false; bool val_gpu_leviathan = false;
+    // V9 CLI overrides (preserved across --preset!)
+    bool set_w1_spec_c = false; float val_w1_spec_c = 0.0f;
+    bool set_w1_spec_tau = false; float val_w1_spec_tau = 0.0f;
+    bool set_w1_spec_r1 = false; bool val_w1_spec_r1 = false;
+    bool set_v9_kl_arb = false; bool val_v9_kl_arb = false;
+    bool set_moe_ratio = false; float val_moe_ratio = 0.0f;
+    bool set_gdp_fp8 = false; bool val_gdp_fp8 = false;
+    bool set_w2_cluster4 = false; bool val_w2_cluster4 = false;
+    bool set_w2_mlp768 = false; bool val_w2_mlp768 = false;
+    bool set_mtp_morph = false; bool val_mtp_morph = false;
+    bool set_mtp_morph_tau = false; float val_mtp_morph_tau = 0.35f;
+    bool set_mtp_while = false; bool val_mtp_while = false;
+    bool set_peagle3 = false; std::string val_peagle3;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1888,7 +2271,38 @@ int main(int argc, char** argv) {
             if (set_keep_last_dense_fp8) opts.keep_last_dense_fp8 = val_keep_last_dense_fp8;
             if (set_mtp_kv_refresh) opts.use_mtp_kv_refresh = val_mtp_kv_refresh;
             if (set_gpu_leviathan) opts.use_gpu_leviathan = val_gpu_leviathan;
+            if (set_w1_spec_c) opts.w1_spectral_c = val_w1_spec_c;
+            if (set_w1_spec_tau) opts.w1_spectral_tau = val_w1_spec_tau;
+            if (set_w1_spec_r1) opts.w1_spectral_r1 = val_w1_spec_r1;
+            if (set_v9_kl_arb) opts.v9_kl_arbitrage = val_v9_kl_arb;
+            if (set_moe_ratio) opts.moe_adaptive_ratio = val_moe_ratio;
+            if (set_gdp_fp8) opts.gdp_state_fp8 = val_gdp_fp8;
+            if (set_w2_cluster4) opts.w2_cluster4 = val_w2_cluster4;
+            if (set_w2_mlp768) opts.w2_mlp768 = val_w2_mlp768;
+            if (set_mtp_morph) opts.mtp_morph = val_mtp_morph;
+            if (set_mtp_morph_tau) opts.mtp_morph_tau = val_mtp_morph_tau;
+            if (set_mtp_while) opts.mtp_while = val_mtp_while;
+            if (set_peagle3) opts.peagle3_path = val_peagle3;
         }
+        else if (a == "--w1-spectral-c" && i + 1 < argc) { opts.w1_spectral_c = std::stof(argv[++i]); set_w1_spec_c = true; val_w1_spec_c = opts.w1_spectral_c; }
+        else if (a == "--w1-spectral-tau" && i + 1 < argc) { opts.w1_spectral_tau = std::stof(argv[++i]); set_w1_spec_tau = true; val_w1_spec_tau = opts.w1_spectral_tau; }
+        else if (a == "--w1-spectral-r1") { opts.w1_spectral_r1 = true; set_w1_spec_r1 = true; val_w1_spec_r1 = true; }
+        else if (a == "--v9-kl-arbitrage") { opts.v9_kl_arbitrage = true; set_v9_kl_arb = true; val_v9_kl_arb = true; }
+        else if (a == "--no-v9-kl-arbitrage") { opts.v9_kl_arbitrage = false; set_v9_kl_arb = true; val_v9_kl_arb = false; }
+        else if (a == "--moe-adaptive-ratio" && i + 1 < argc) { opts.moe_adaptive_ratio = std::stof(argv[++i]); set_moe_ratio = true; val_moe_ratio = opts.moe_adaptive_ratio; }
+        else if (a == "--moe-adaptive-mass" && i + 1 < argc) { opts.moe_mass_thresh = std::stof(argv[++i]); set_moe_mass = true; val_moe_mass = opts.moe_mass_thresh; }
+        else if (a == "--gdp-state-fp8") { opts.gdp_state_fp8 = true; set_gdp_fp8 = true; val_gdp_fp8 = true; }
+        else if (a == "--gdp-state-fp32") { opts.gdp_state_fp8 = false; set_gdp_fp8 = true; val_gdp_fp8 = false; }
+        else if (a == "--w2-cluster4") { opts.w2_cluster4 = true; set_w2_cluster4 = true; val_w2_cluster4 = true; }
+        else if (a == "--no-w2-cluster4") { opts.w2_cluster4 = false; set_w2_cluster4 = true; val_w2_cluster4 = false; }
+        else if (a == "--w2-mlp768") { opts.w2_mlp768 = true; set_w2_mlp768 = true; val_w2_mlp768 = true; }
+        else if (a == "--no-w2-mlp768") { opts.w2_mlp768 = false; set_w2_mlp768 = true; val_w2_mlp768 = false; }
+        else if (a == "--mtp-morph") { opts.mtp_morph = true; set_mtp_morph = true; val_mtp_morph = true; }
+        else if (a == "--no-mtp-morph") { opts.mtp_morph = false; set_mtp_morph = true; val_mtp_morph = false; }
+        else if (a == "--mtp-morph-tau" && i + 1 < argc) { opts.mtp_morph_tau = std::stof(argv[++i]); set_mtp_morph_tau = true; val_mtp_morph_tau = opts.mtp_morph_tau; }
+        else if (a == "--mtp-while") { opts.mtp_while = true; set_mtp_while = true; val_mtp_while = true; }
+        else if (a == "--no-mtp-while") { opts.mtp_while = false; set_mtp_while = true; val_mtp_while = false; }
+        else if (a == "--peagle3" && i + 1 < argc) { opts.peagle3_path = argv[++i]; set_peagle3 = true; val_peagle3 = opts.peagle3_path; }
         else if (a == "--sparse-w2") { opts.use_sparse_w2 = true; set_sparse_w2 = true; val_sparse_w2 = true; }
         else if (a == "--no-sparse-w2") { opts.use_sparse_w2 = false; set_sparse_w2 = true; val_sparse_w2 = false; }
         else if (a == "--relu2-tau" && i + 1 < argc) { opts.relu2_tau = std::stof(argv[++i]); set_relu2_tau = true; val_relu2_tau = opts.relu2_tau; }
@@ -1965,7 +2379,7 @@ int main(int argc, char** argv) {
         else if (a == "--moe-k-min" && i + 1 < argc) { opts.moe_k_min = std::stoi(argv[++i]); set_moe_k_min = true; val_moe_k_min = opts.moe_k_min; }
         else if (a == "--moe-mass" && i + 1 < argc) { opts.moe_mass_thresh = std::stof(argv[++i]); set_moe_mass = true; val_moe_mass = opts.moe_mass_thresh; }
         else if (a == "--moe-tail-thresh" && i + 1 < argc) { opts.moe_tail_thresh = std::stof(argv[++i]); set_moe_tail = true; val_moe_tail = opts.moe_tail_thresh; }
-        else if (a == "--moe-k-schedule" && i + 1 < argc) { opts.moe_k_schedule = std::stoi(argv[++i]); set_moe_k_sched = true; val_moe_k_sched = opts.moe_k_schedule; }
+        else if ((a == "--moe-k-schedule" || a == "--moe-layer-schedule") && i + 1 < argc) { opts.moe_k_schedule = std::stoi(argv[++i]); set_moe_k_sched = true; val_moe_k_sched = opts.moe_k_schedule; }
         else if (a == "--quant-moe" && i + 1 < argc) { opts.quant_moe = parse_moe_quant_mode(argv[++i]); set_quant_moe = true; val_quant_moe = opts.quant_moe; }
         else if (a == "--moe-wht64-file" && i + 1 < argc) { opts.moe_wht64_file = argv[++i]; opts.quant_moe = chonk::MoeQuantMode::Wht64File; set_moe_file = true; val_moe_file = opts.moe_wht64_file; }
         else if (a == "--nonmoe-wht64-file" && i + 1 < argc) { opts.nonmoe_wht64_file = argv[++i]; set_nonmoe_file = true; val_nonmoe_file = opts.nonmoe_wht64_file; }
@@ -1994,7 +2408,10 @@ int main(int argc, char** argv) {
         else {
             const bool is_help = (a == "--help" || a == "-h");
             std::fprintf(is_help ? stdout : stderr,
-                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo] [--serve --port 8091]\n"
+                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless] [--serve --port 8091]\n"
+                "       [--w1-spectral-c <f>] [--w1-spectral-tau <f>] [--w1-spectral-r1] [--v9-kl-arbitrage|--no-v9-kl-arbitrage]\n"
+                "       [--gdp-state-fp8|--gdp-state-fp32] [--w2-cluster4] [--w2-mlp768] [--mtp-morph|--no-mtp-morph] [--mtp-morph-tau <f>] [--mtp-while] [--peagle3 <path.safetensors>]\n"
+                "       [--moe-adaptive-ratio <f>] [--moe-layer-schedule 0..6] [--moe-adaptive-mass 0..1]\n"
                 "       [--max-batch 1..64] [--kv-tokens N] [--draft-vocab N] [--no-vision] [--vision-fp8|--no-vision-fp8] [--no-think-guard]\n"
                 "       [--sparse-w2|--no-sparse-w2] [--relu2-tau <f>] [--gdp-v8|--no-gdp-v8] [--pdl|--no-pdl]\n"
                 "       [--prefill-v8|--no-prefill-v8] [--dsa-v8|--no-dsa-v8] [--vmm-kv|--no-vmm-kv]\n"
@@ -2013,7 +2430,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!set_mtp && mtp_depth == 0 && (opts.spec_tree_nodes >= 5 || opts.max_mtp_depth >= 2)) {
+    if (!set_mtp && mtp_depth == 0 && (opts.spec_tree_nodes >= 5 || opts.max_mtp_depth >= 2 || opts.mtp_morph || opts.mtp_while)) {
         mtp_depth = 3;
     }
 
@@ -2175,22 +2592,24 @@ int main(int argc, char** argv) {
             std::string serr;
             int bound = server.start(&serr);
             if (bound <= 0) { sched.stop(); throw std::runtime_error("HttpServer start failed: " + serr); }
-            std::printf("[spark.cu v8] Serving %s on http://%s:%d\n"
-                        "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=%d) | DFlash2=%d(B=%d,%s) | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
-                        "  Weights : gdp=%s(wo_fp8=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.2f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
-                        "  V8      : sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
+            std::printf("[spark.cu v9] Serving %s on http://%s:%d\n"
+                        "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, morph=%d(tau=%.2f), while=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=K31:%d) | PEagle3=%d(B=%d,ar=%d) | DFlash2=%d(B=%d,%s) | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
+                        "  Weights : gdp=%s(wo_fp8=%d,kl_arb=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.3f,ratio=%.3f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
+                        "  V9      : w1_spec_c=%.2f(tau=%.2f,r1=%d) gdp_fp8s=%d w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
                         "  Features: vision=%d(fp8=%d) | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
                         "  Endpoints: /v1/chat/completions, /v1/messages, /v1/models, /health, /metrics\n",
                         model_id.c_str(), host.c_str(), bound,
-                        sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup),
+                        sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), int(opts.mtp_morph), opts.mtp_morph_tau, int(opts.mtp_while), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup),
+                        int(eng.peagle3_loaded()), eng.peagle3_block_size(), int(eng.peagle3_is_ar()),
                         int(eng.dflash_loaded()), eng.dflash_block_size(), weight_dtype_str(opts.quant_dflash),
                         opts.max_seq_len, eng.kv_pool_total_tokens(), opts.prefix_cache_slots,
-                        weight_dtype_str(opts.quant_gdp), int(opts.keep_gdp_wo_fp8), weight_dtype_str(opts.quant_dsa), weight_dtype_str(opts.quant_shared),
+                        weight_dtype_str(opts.quant_gdp), int(opts.keep_gdp_wo_fp8), int(opts.v9_kl_arbitrage), weight_dtype_str(opts.quant_dsa), weight_dtype_str(opts.quant_shared),
                         weight_dtype_str(opts.quant_dense), weight_dtype_str(opts.quant_latent),
                         weight_dtype_str(opts.quant_lm_head), int(opts.fast_lm_head), weight_dtype_str(opts.quant_router), int(opts.sym_int4),
                         weight_dtype_str(opts.quant_mtp), moe_quant_mode_str(opts.mtp_moe_quant), opts.mtp_moe_k, int(opts.mtp_fp8_kv),
-                        moe_quant_mode_str(opts.quant_moe), opts.moe_k_min, opts.moe_k_schedule, opts.moe_mass_thresh, int(opts.dual_stream_moe), int(opts.use_mxfp4_s2), int(opts.keep_mxfp4_prefill),
+                        moe_quant_mode_str(opts.quant_moe), opts.moe_k_min, opts.moe_k_schedule, opts.moe_mass_thresh, opts.moe_adaptive_ratio, int(opts.dual_stream_moe), int(opts.use_mxfp4_s2), int(opts.keep_mxfp4_prefill),
                         int(opts.draft_head), opts.draft_vocab_size,
+                        opts.w1_spectral_c, opts.w1_spectral_tau, int(opts.w1_spectral_r1), int(opts.gdp_state_fp8), int(opts.w2_cluster4), int(opts.w2_mlp768),
                         int(opts.use_sparse_w2), opts.relu2_tau, int(opts.use_gdp_v8), int(opts.enable_pdl), int(opts.use_prefill_v8), int(opts.use_dsa_v8), int(opts.use_vmm_kv), int(opts.use_mtp_kv_refresh), int(opts.use_gpu_leviathan),
                         int(opts.use_fp8_prefill), int(opts.use_nvfp4_prefill), int(opts.use_w4a4_moe_prefill),
                         int(vision_enc.is_loaded()), int(vision_enc.is_fp8()), int(enable_think_guard));
