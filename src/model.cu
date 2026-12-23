@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "prefix_plan.hpp"
 #include "kernels_mxfp4.cuh"
 #include "kernels_int4.cuh"
 #include "kernels_fp8.cuh"
@@ -4036,6 +4037,12 @@ void NemoChonkEngine::save_prefix_snapshot_into(
     const int need_pages = (static_cast<int>(tokens.size()) + kKvPageSize - 1) / kKvPageSize;
     if (static_cast<int>(slot_pages_[seq_slot].size()) < need_pages) return;
 
+    // A single long prompt must never pin most of the pool: cap snapshots at 64K tokens and at
+    // 1/8 of the pool. Long prompts are re-prefilled instead of starving every other conversation.
+    static constexpr int kSnapshotTokenBudget = 65536;
+    if (static_cast<int>(tokens.size()) > kSnapshotTokenBudget) return;
+    if (total_kv_pages_ > 0 && need_pages > total_kv_pages_ / 8) return;
+
     ensure_prefix_slot_allocated(pslot);
     auto& ps = prefix_snap_[pslot];
     release_prefix_slot_pages(pslot);
@@ -5169,14 +5176,15 @@ void NemoChonkEngine::run_dsa(
                 const int cur_end = cur_pos + bt;
                 const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
                 if (max_pos_end_all > cfg_.dsa.topk) {
-                    if (bt >= 16 && identity_paged) {
-                        // Zero-copy identity-paged fast path -> SM121 TC Indexer!
+                    if (bt >= 16) {
+                        // TC indexer works on paged KV too: resolve pages while staging the K tile.
                         dim3 sgrid((cur_end + 63) / 64, (bt + 15) / 16);
                         dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128, 0, stream_>>>(
                             d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
                             d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
                             st.idx_k_fp8, st.idx_k_scale,
-                            d_idx_scores_, cur_pos, score_stride, bt);
+                            d_idx_scores_, cur_pos, score_stride, bt,
+                            identity_paged ? nullptr : pt_gpu);
                     } else {
                         dim3 sgrid((cur_end + 127) / 128, bt);
                         dsa_indexer_score_kernel<<<sgrid, 128, 0, stream_>>>(
@@ -5314,12 +5322,21 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
         const int cur_end = cur_pos + bt;
         const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
         if (max_pos_end_all > cfg_.dsa.topk) {
-            dim3 sgrid((cur_end + 127) / 128, bt);
-            dsa_indexer_score_kernel<<<sgrid, 128, 0, s>>>(
-                d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
-                d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
-                st.idx_k_fp8, st.idx_k_scale,
-                d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
+            if (bt >= 16) {
+                dim3 sgrid((cur_end + 63) / 64, (bt + 15) / 16);
+                dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128, 0, s>>>(
+                    d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
+                    d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
+                    st.idx_k_fp8, st.idx_k_scale,
+                    d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
+            } else {
+                dim3 sgrid((cur_end + 127) / 128, bt);
+                dsa_indexer_score_kernel<<<sgrid, 128, 0, s>>>(
+                    d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
+                    d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
+                    st.idx_k_fp8, st.idx_k_scale,
+                    d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
+            }
         }
         launch_dsa_indexer_select_topk(
             d_idx_scores_,
@@ -7124,6 +7141,10 @@ void NemoChonkEngine::prefill_slot(
     //     and 0-wasted-token Turn-2 suffix reuse, plus natural eff_chunk (8192) boundaries for 16K/32K+ prompts!
     const int eff_chunk = effective_prefill_chunk();
     const bool auto_snap = (opts_.enable_prefix_cache && opts_.prefix_cache_slots > 0 && kv_pos_start == 0 && !has_vision);
+    // At most a few evenly spaced resume points per long prefill (plus the final one below).
+    // Snapshotting every chunk pinned the whole prompt in KV and evicted every other conversation.
+    std::vector<int> snap_cuts;
+    if (auto_snap) snap_cuts = plan_snapshot_cuts(kv_pos_start, kv_pos_start + T, 0, eff_chunk);
 
     const bool do_dflash_prefill = (dflash_w_.loaded && slot < 4 && kv_pos_start + T <= dflash_max_ctx_ &&
                                     (kv_pos_start == 0 || (dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == kv_pos_start)));
@@ -7162,7 +7183,8 @@ void NemoChonkEngine::prefill_slot(
         }
         off += chunk;
 
-        if (auto_snap && ((off < T && T > eff_chunk && off % eff_chunk == 0) || (save_final_snap && off == T && T >= 512))) {
+        if (auto_snap && (std::binary_search(snap_cuts.begin(), snap_cuts.end(), off) ||
+                          (save_final_snap && off == T && T >= 512))) {
             std::vector<int32_t> mid_toks(tokens, tokens + off);
             save_prefix_snapshot_from_slot(
                 slot, mid_toks, d_final_hidden_ + static_cast<size_t>(off - 1) * cfg_.dim, false,

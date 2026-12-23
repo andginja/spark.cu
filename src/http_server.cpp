@@ -1108,6 +1108,11 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
         record_metrics(stats);
 
+        if (!stats.error.empty()) {
+            send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
+            return;
+        }
+
         ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
         std::string finish_reason = !parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason;
 
@@ -1184,8 +1189,20 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     }, stats);
 
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
-    parser.finish(emit_event);
     record_metrics(stats);
+
+    if (!stats.error.empty()) {
+        if (client_ok) {
+            std::string err_payload =
+                "{\"error\":{\"message\":" + json_quote(stats.error) +
+                ",\"type\":\"server_error\",\"code\":\"kv_pool_exhausted\"}}";
+            send_sse_data(fd, err_payload);
+            send_sse_data(fd, "[DONE]");
+        }
+        return;
+    }
+
+    parser.finish(emit_event);
 
     if (client_ok) {
         std::string finish_reason = parser.has_tool_calls() ? "tool_calls" : stats.finish_reason;
@@ -1408,6 +1425,11 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
         record_metrics(stats);
 
+        if (!stats.error.empty()) {
+            send_anthropic_error(fd, 500, "Internal Server Error", "server_error", stats.error);
+            return;
+        }
+
         ParsedAssistantOutput parsed = tokenizer_.parse_assistant_output(generated_ids);
         const char* stop_reason = map_stop_reason(stats.finish_reason, !parsed.tool_calls.empty());
 
@@ -1538,9 +1560,20 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     }, stats);
 
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+    record_metrics(stats);
+
+    if (!stats.error.empty()) {
+        if (client_ok) {
+            std::string err_payload =
+                "{\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":" +
+                json_quote(stats.error) + "}}";
+            send_anthropic_sse(fd, "error", err_payload);
+        }
+        return;
+    }
+
     parser.finish(emit_event);
     close_block();
-    record_metrics(stats);
 
     if (client_ok) {
         const char* stop_reason = map_stop_reason(stats.finish_reason, parser.has_tool_calls());

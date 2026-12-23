@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "kv_budget.hpp"
 #include "json_min.hpp"
 #include "tekken.hpp"
 #include "http_server.hpp"
@@ -1106,6 +1107,7 @@ public:
 
                     out[b].first_token = first_tok;
                     out[b].cached_prefix_tokens = 0;
+                    out[b].prompt_tokens = lens_arr[b];
                     out[b].prefill_ms = avg_ms;
                     out[b].ok = true;
                 }
@@ -1392,6 +1394,7 @@ public:
             auto t1 = std::chrono::steady_clock::now();
             res.first_token = first_tok;
             res.cached_prefix_tokens = initial_cached_prefix;
+            res.prompt_tokens = T_full;
             res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             res.ok = true;
         } catch (const std::exception& e) {
@@ -2794,6 +2797,13 @@ int main(int argc, char** argv) {
 
             chonk::SchedulerConfig sched_cfg;
             sched_cfg.max_batch = std::max(1, std::min(max_batch, chonk::NemoChonkEngine::kMaxBatchSlots));
+            {
+                const auto kv_check = chonk::check_kv_headroom(
+                    eng.kv_pool_total_tokens(), sched_cfg.max_batch, opts.max_seq_len);
+                if (kv_check.warn) {
+                    std::fprintf(stderr, "[spark.cu] WARNING: %s\n", kv_check.message.c_str());
+                }
+            }
             sched_cfg.special_ids = tokenizer.special();
             sched_cfg.enable_think_guard = enable_think_guard;
             sched_cfg.is_paragraph_boundary = [&](int32_t tok) {

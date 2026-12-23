@@ -90,6 +90,9 @@ public:
             std::this_thread::sleep_for(std::chrono::microseconds(step_delay_us_));
         }
         std::lock_guard<std::mutex> lk(mu_);
+        if (fail_at_step_ > 0 && ++step_calls_ >= fail_at_step_) {
+            throw std::runtime_error("Paged KV pool exhausted (test)");
+        }
         const int32_t b = static_cast<int32_t>(active_slots.size());
         if (b > peak_batch_) peak_batch_ = b;
         batch_sizes_seen_.push_back(b);
@@ -114,6 +117,12 @@ public:
             outs.push_back(o);
         }
         return outs;
+    }
+
+    void fail_at_step(int32_t n) {
+        std::lock_guard<std::mutex> lk(mu_);
+        fail_at_step_ = n;
+        step_calls_ = 0;
     }
 
     void free_slot(int32_t slot_id) override {
@@ -160,6 +169,8 @@ private:
     int32_t prefill_calls_ = 0;
     int32_t free_calls_ = 0;
     int32_t force_close_seen_ = 0;
+    int32_t fail_at_step_ = -1;
+    int32_t step_calls_ = 0;
     std::vector<int32_t> batch_sizes_seen_;
     std::vector<float> biases_seen_;
 };
@@ -524,5 +535,41 @@ int main(int argc, char** argv) {
     }
 
     std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");
-    return 0;
+    
+    // 9. A KV/GPU exception inside step_batch must fail the request, not abort the process (#3).
+    {
+        MockBatchBackend backend(2, 0);
+        SchedulerConfig cfg;
+        cfg.max_batch = 2;
+        ContinuousBatchScheduler sched(backend, cfg);
+        sched.start();
+
+        backend.set_plan_for_seed(900, std::vector<int32_t>(200, 42));
+        backend.fail_at_step(2);
+
+        ScheduledRequest req;
+        req.request_id = "kv-abort";
+        req.prompt_ids = {1, 2, 3};
+        req.sampling.max_tokens = 100;
+        GenerationStats st;
+        sched.submit_and_stream(std::move(req), [](int32_t) { return true; }, st);
+        CHECK(!st.error.empty());
+        CHECK(st.finish_reason == "error");
+
+        // The scheduler thread survived: a fresh request still completes.
+        backend.fail_at_step(-1);
+        backend.set_plan_for_seed(901, std::vector<int32_t>{5, 6, 7, 2});
+        ScheduledRequest req2;
+        req2.request_id = "after-kv-error";
+        req2.prompt_ids = {1, 2, 3};
+        req2.sampling.max_tokens = 10;
+        GenerationStats st2;
+        sched.submit_and_stream(std::move(req2), [](int32_t) { return true; }, st2);
+        CHECK(st2.error.empty());
+        CHECK(st2.completion_tokens > 0);
+        sched.stop();
+        std::printf("[PASS] step_batch exception fails the request and keeps the scheduler alive (#3)\n");
+    }
+
+return 0;
 }
