@@ -637,6 +637,7 @@ class DFlashDSparkV10Config:
     dspark_kv_heads: int = 2
     dspark_head_dim: int = 128
     dspark_ff: int = 1536
+    init_alpha: float = 0.0         # Residual gate init for alpha_l1 & dspark_alpha (0.05 unlocks L1+DSpark grads from Step 1)
     quant_plan: str = "q2nl_k5"
     vocab_size: int = 262144
 
@@ -763,7 +764,7 @@ class PretrainedDFlashMoEDSABlock(nn.Module):
             if "alpha_l1" in weights:
                 self.alpha_l1 = p_fp32("alpha_l1")
             else:
-                self.alpha_l1 = nn.Parameter(torch.zeros(cfg.dim, dtype=torch.float32))
+                self.alpha_l1 = nn.Parameter(torch.full((cfg.dim,), cfg.init_alpha, dtype=torch.float32))
         else:
             self.alpha_l1 = None
 
@@ -982,8 +983,8 @@ class DSparkL2SequentialHead(nn.Module):
         self.layers = nn.ModuleList([DSparkCausalSwiGLULayer(cfg) for _ in range(cfg.dspark_layers)])
         self.out_norm = nn.Parameter(torch.ones(D_h, dtype=torch.float32))
         self.proj_out = nn.Linear(D_h, D_t, bias=False)
-        # Zero-initialized residual gate so Step 0 preserves exact pretrained backbone output!
-        self.dspark_alpha = nn.Parameter(torch.zeros(D_t, dtype=torch.float32))
+        # Residual gate (0.0 for exact Step-0 identity; small 0.05 unlocks immediate DSpark grads!)
+        self.dspark_alpha = nn.Parameter(torch.full((D_t,), cfg.init_alpha, dtype=torch.float32))
 
         self._init_weights()
 
@@ -1165,6 +1166,61 @@ class DFlashDSparkV10Model(nn.Module):
             c_emb = None
         h_ref = self.dspark(h_bb, c_emb)
         return h_ref, h_bb
+
+    @torch.no_grad()
+    def draft_block_1pass_dspark(
+        self,
+        ctx_taps: torch.Tensor,    # [T_ctx, 3, D]
+        ctx_tokens: torch.Tensor,  # [T_ctx]
+        x0_tok: int,
+        K: int,
+        temperature: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact 1-Pass 2L DFlash Backbone + Causal L2-Pinned DSpark Sequential Refinement (`~0.15ms`!).
+
+        Runs the 2L MoE-DSA backbone ONCE on `[x_0, MASK, ..., MASK]` to produce `h_bb [1, K, D]`,
+        then runs DSpark causally slot-by-slot `m = 0..K-1` feeding each drafted token `y_{m-1}`!
+        """
+        device = ctx_taps.device
+        h_fused_all = self.fuse_3tap(ctx_taps.unsqueeze(0))
+        T_ctx = ctx_taps.shape[0]
+        if T_ctx > 1:
+            (k0, v0), (k1, v1) = self.build_ctx_kv_from_prefix(
+                ctx_tokens[:-1].unsqueeze(0), h_fused_all[:, :-1, :]
+            )
+        else:
+            k0 = torch.empty((1, 1, 0, self.cfg.head_dim), dtype=h_fused_all.dtype, device=device)
+            v0 = torch.empty_like(k0)
+            k1 = torch.empty_like(k0)
+            v1 = torch.empty_like(k0)
+
+        h_anchor = h_fused_all[:, -1, :]
+        slot_p1 = torch.full((1, K), -1, dtype=torch.int64, device=device)
+        slot_p1[0, 0] = x0_tok
+        _, h_bb = self.forward_draft_block(
+            h_anchor, slot_p1, k0, v0, k1, v1, ctx_mask=None, dspark_cond_tokens=None
+        )
+
+        # Causal sequential DSpark refinement: slot m receives [x_0, y_0, ..., y_{m-1}]
+        cond_toks = torch.full((1, K), -1, dtype=torch.int64, device=device)
+        cond_toks[0, 0] = x0_tok
+        h_out_slots = torch.empty((K, self.cfg.dim), dtype=h_bb.dtype, device=device)
+        draft_toks = torch.empty((K,), dtype=torch.int64, device=device)
+
+        for m in range(K):
+            c_slice = cond_toks[:, : m + 1]
+            c_emb = F.embedding(c_slice.clamp_min(0), self.tok_embeddings)
+            h_ref_m = self.dspark(h_bb[:, : m + 1, :], c_emb)[:, m, :]  # [1, D]
+            h_out_slots[m] = h_ref_m[0]
+            lg_m = fp32_lm_head_mm(h_ref_m.to(self.lm_head.dtype), self.lm_head)[0]
+            if temperature > 0.0:
+                tok_m = int(torch.multinomial(F.softmax(lg_m / temperature, dim=-1), num_samples=1).item())
+            else:
+                tok_m = int(lg_m.argmax(dim=-1).item())
+            draft_toks[m] = tok_m
+            if m + 1 < K:
+                cond_toks[0, m + 1] = tok_m
+        return h_out_slots, draft_toks
 
     @torch.no_grad()
     def draft_block_inference(
@@ -1511,6 +1567,7 @@ def compute_v10_loss(
     w_pass2_cat: float = 0.55,
     w_cos: float = 0.05,
     stochastic_prob: float = 0.50,
+    self_cond_prob: float = 0.35,
     lm_chunk_size: int = 512,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Unified V10 loss:
@@ -1579,7 +1636,7 @@ def compute_v10_loss(
     cond_p1 = torch.full((N_blk, K), -1, dtype=torch.int64, device=device)
     cond_p1[:, 0] = x0_toks
 
-    h_ref1, _ = model.forward_draft_block(
+    h_ref1, h_bb1 = model.forward_draft_block(
         h_anchor, slot_p1, k0_blk, v0_blk, k1_blk, v1_blk, ctx_mask=ctx_mask, dspark_cond_tokens=cond_p1
     )
 
@@ -1602,9 +1659,8 @@ def compute_v10_loss(
         dim=-1,
     )).mean()
 
-    # --- Pass 2: PARD-2 Conditioned-Anchor Token (CAT) + 50% Stochastic T=1.0 Rollout ---
+    # --- Build sequential token conditioning (50% Stochastic T=1.0 + 50% Greedy/Self-Conditioned) ---
     with torch.no_grad():
-        # Sample T=1.0 teacher rollout tokens for 50% of anchors
         t_probs = F.softmax(tgt_logits.float(), dim=-1)  # [N_blk, K, K_top]
         sampled_k_idx = torch.multinomial(
             t_probs.reshape(N_blk * K, -1), num_samples=1
@@ -1612,10 +1668,9 @@ def compute_v10_loss(
         stoch_toks = tgt_ids.gather(-1, sampled_k_idx).squeeze(-1)  # [N_blk, K]
         gt_next_toks = tokens[b_slot, (tgt_pos + 1).clamp_max(L - 1)]
 
-        # 50% stochastic T=1.0 anchors vs 50% greedy/self-conditioned anchors
+        # 50% stochastic T=1.0 anchors vs 50% greedy/self-conditioned anchors (HASS-ramped self_cond_prob!)
         use_stoch = (torch.rand((N_blk, 1), device=device) < stochastic_prob)
-        # Mix self-predicted p1_argmax (50%) and GT/stochastic teacher tokens (50%)
-        use_self = (torch.rand((N_blk, K), device=device) < 0.50)
+        use_self = (torch.rand((N_blk, K), device=device) < self_cond_prob) if self_cond_prob > 0.0 else torch.zeros((N_blk, K), dtype=torch.bool, device=device)
         base_cond = torch.where(use_stoch, stoch_toks, gt_next_toks)
         cond_next = torch.where(use_self, p1_argmax, base_cond)
 
@@ -1625,12 +1680,33 @@ def compute_v10_loss(
         if K > 1:
             slot_p2[:, 1:] = cond_next[:, :-1]
 
-        # PARD-2 CAT random partial-masking on backbone input (keep prefix 0..r visible, mask r+1..K-1)
-        # while DSpark receives the full causal previous-token conditioning!
+        # PARD-2 CAT random partial-masking on Pass-2 backbone input
         cat_cut = torch.randint(1, max(2, K + 1), (N_blk, 1), device=device)
         mask_tail = (slot_offs >= cat_cut)
         slot_p2_bb = torch.where(mask_tail, torch.full_like(slot_p2, -1), slot_p2)
 
+    # --- Pass 1b (FREE!): 1-Pass Masked DFlash Backbone `h_bb1` + Sequential Causal DSpark! ---
+    c_emb_seq = F.embedding(slot_p2.clamp_min(0), model.tok_embeddings)
+    h_ref1_seq = model.dspark(h_bb1, c_emb_seq)
+    streak_w1s, _ = compute_specdiff2_streak_weights(
+        h_ref1_seq, model.lm_head, tgt_ids, tgt_logits,
+        gamma=gamma, streak_blend=streak_blend, chunk_size=lm_chunk_size,
+    )
+    loss_p1s, kl1s, ce1s, _, _ = chunked_streak_kl_ce(
+        h_ref1_seq.reshape(N_blk * K, -1),
+        model.lm_head,
+        tgt_ids.reshape(N_blk * K, -1),
+        tgt_logits.reshape(N_blk * K, -1),
+        streak_w1s.reshape(N_blk * K),
+        temp=1.0, w_kl=0.70, w_ce=0.30, chunk_size=lm_chunk_size,
+    )
+    cos1s = (1.0 - F.cosine_similarity(
+        h_ref1_seq.float().reshape(N_blk * K, -1),
+        tgt_hf.float().reshape(N_blk * K, -1),
+        dim=-1,
+    )).mean()
+
+    # --- Pass 2: PARD-2 Conditioned-Anchor Token (CAT) + Sequential DSpark ---
     h_ref2, _ = model.forward_draft_block(
         h_anchor, slot_p2_bb, k0_blk, v0_blk, k1_blk, v1_blk, ctx_mask=ctx_mask, dspark_cond_tokens=slot_p2
     )
@@ -1653,12 +1729,17 @@ def compute_v10_loss(
         dim=-1,
     )).mean()
 
-    total_loss = w_pass1 * (loss_p1 + w_cos * cos1) + w_pass2_cat * (loss_p2 + w_cos * cos2)
+    total_loss = (
+        0.25 * (loss_p1 + w_cos * cos1)
+        + 0.40 * (loss_p1s + w_cos * cos1s)
+        + 0.35 * (loss_p2 + w_cos * cos2)
+    )
     alpha_l1_mag = float(model.layer1.alpha_l1.detach().abs().mean().item()) if model.layer1.alpha_l1 is not None else 0.0
     alpha_ds_mag = float(model.dspark.dspark_alpha.detach().abs().mean().item())
     stats = {
         "loss": float(total_loss.detach()),
         "p1_kl": float(kl1.detach()),
+        "p1s_kl": float(kl1s.detach()),
         "p1_ce": float(ce1.detach()),
         "p2_kl": float(kl2.detach()),
         "p2_ce": float(ce2.detach()),
@@ -1679,8 +1760,13 @@ def evaluate_v10_drafter(
     device: torch.device,
     max_eval_seqs: int = 64,
     anchors_per_seq: int = 6,
+    mode: str = "1pass_dspark",
 ) -> dict[str, Any]:
-    """Exact held-out evaluation of `E[L]` at `K = 4, 6, 8, 12` for BOTH `T = 0.0` AND `T = 1.0`."""
+    """Exact held-out evaluation of `E[L]` at `K = 4, 6, 8, 12` for BOTH `T = 0.0` AND `T = 1.0`.
+
+    `mode="1pass_dspark"` evaluates exact 1-Pass 2L DFlash + Causal L2-Pinned DSpark (fast ~0.15ms runtime path).
+    `mode="2pass_cat"` evaluates 2-Pass PARD-2 CAT + DSpark.
+    """
     model.eval()
     K_max = model.cfg.k_max
     n_eval = min(len(val_ds), max_eval_seqs)
@@ -1707,18 +1793,29 @@ def evaluate_v10_drafter(
             anchors = np.linspace(a_min, a_max, num=min(anchors_per_seq, a_max - a_min + 1), dtype=int).tolist()
 
         for a in anchors:
-            # Evaluate at K=k_block for K<=k_block (exact deployment block size) and K=K_max for K>k_block
             K_blk = min(model.cfg.k_block, K_max)
-            h_pred_blk, _ = model.draft_block_inference(
-                taps[: a + 1], tokens[1 : a + 2], int(tokens[a + 1].item()), K=K_blk, use_pass2_cat=True, temperature=0.0
-            )
-            if K_max > K_blk:
-                h_pred_max, _ = model.draft_block_inference(
-                    taps[: a + 1], tokens[1 : a + 2], int(tokens[a + 1].item()), K=K_max, use_pass2_cat=True, temperature=0.0
+            if mode == "1pass_dspark":
+                h_pred_blk, _ = model.draft_block_1pass_dspark(
+                    taps[: a + 1], tokens[1 : a + 2], int(tokens[a + 1].item()), K=K_blk, temperature=0.0
                 )
-                h_pred = torch.cat([h_pred_blk, h_pred_max[K_blk:]], dim=0)
+                if K_max > K_blk:
+                    h_pred_max, _ = model.draft_block_1pass_dspark(
+                        taps[: a + 1], tokens[1 : a + 2], int(tokens[a + 1].item()), K=K_max, temperature=0.0
+                    )
+                    h_pred = torch.cat([h_pred_blk, h_pred_max[K_blk:]], dim=0)
+                else:
+                    h_pred = h_pred_blk
             else:
-                h_pred = h_pred_blk
+                h_pred_blk, _ = model.draft_block_inference(
+                    taps[: a + 1], tokens[1 : a + 2], int(tokens[a + 1].item()), K=K_blk, use_pass2_cat=True, temperature=0.0
+                )
+                if K_max > K_blk:
+                    h_pred_max, _ = model.draft_block_inference(
+                        taps[: a + 1], tokens[1 : a + 2], int(tokens[a + 1].item()), K=K_max, use_pass2_cat=True, temperature=0.0
+                    )
+                    h_pred = torch.cat([h_pred_blk, h_pred_max[K_blk:]], dim=0)
+                else:
+                    h_pred = h_pred_blk
             draft_logits = fp32_lm_head_mm(h_pred.to(model.lm_head.dtype), model.lm_head)  # [K_max, V]
             draft_probs = F.softmax(draft_logits, dim=-1)
             draft_arg = draft_logits.argmax(dim=-1)
@@ -1991,12 +2088,14 @@ def main() -> None:
     ap.add_argument("--gamma", type=float, default=0.85)
     ap.add_argument("--streak-blend", type=float, default=0.65)
     ap.add_argument("--stochastic-prob", type=float, default=0.50, help="50% stochastic T=1.0 rollout conditioning")
+    ap.add_argument("--init-alpha", type=float, default=0.05, help="Initial value for alpha_l1 & dspark_alpha gates")
     ap.add_argument("--val-frac", type=float, default=0.03)
     ap.add_argument("--eval-seqs", type=int, default=128)
     ap.add_argument("--lm-chunk-size", type=int, default=512)
     ap.add_argument("--low-vram-experts", action="store_true", help="Keep 2x512 experts packed MXFP4 on GPU (~3.4 GB vs ~12.9 GB)")
     ap.add_argument("--no-grad-checkpoint", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--max-steps", type=int, default=0, help="Stop after N optimizer steps (0 = full epochs)")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
 
@@ -2045,6 +2144,7 @@ def main() -> None:
         k_block=args.k_block,
         k_max=args.k_max,
         dspark_dim=args.dspark_dim,
+        init_alpha=args.init_alpha,
         expert_mode=args.expert_mode,
         expert_lora_rank=args.expert_lora_rank,
         quant_plan=args.quant_plan,
@@ -2056,23 +2156,35 @@ def main() -> None:
         use_grad_checkpoint=(not args.no_grad_checkpoint),
     )
 
-    # Differential LR: faster LR (2x) for newly initialized pos_embed, dwconv, alpha_l1, DSpark head
-    fast_params, base_params = [], []
+    # Differential LR groups:
+    #  - l0_params (0.4x LR): protects warm-started v9 Layer 0 (~6e-5 at lr=1.5e-4, matching v9 sweet spot!)
+    #  - l1_params (1.0x LR): pretrained layers.64 + lora + fc3tap adapting to DFlash
+    #  - dspark_params (2.5x LR): fresh 17.3M sequential refiner
+    #  - gate_params (5.0x LR, 0 WD): alpha_l1, dspark_alpha, pos_embed, mask_embed, dwconv_w, slot_pos
+    gate_params, dspark_params, l1_params, l0_params = [], [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if any(k in name for k in ("pos_embed", "mask_embed", "dwconv", "alpha_l1", "dspark", "mtp_fc_3tap")):
-            fast_params.append(p)
+        if any(k in name for k in ("alpha_l1", "dspark_alpha", "pos_embed", "mask_embed", "dwconv", "slot_pos")):
+            gate_params.append(p)
+        elif "dspark." in name:
+            dspark_params.append(p)
+        elif name.startswith("layer1.") or "mtp_fc_3tap" in name or "expert_lora" in name:
+            l1_params.append(p)
         else:
-            base_params.append(p)
+            l0_params.append(p)
 
-    opt_kwargs: dict[str, Any] = {"weight_decay": args.weight_decay, "betas": (0.9, 0.95)}
+    lr_mults = [0.4, 1.0, 2.5, 5.0]
+    param_groups = [
+        {"params": l0_params, "lr": args.lr * lr_mults[0], "weight_decay": args.weight_decay},
+        {"params": l1_params, "lr": args.lr * lr_mults[1], "weight_decay": args.weight_decay},
+        {"params": dspark_params, "lr": args.lr * lr_mults[2], "weight_decay": args.weight_decay},
+        {"params": gate_params, "lr": args.lr * lr_mults[3], "weight_decay": 0.0},
+    ]
+    opt_kwargs: dict[str, Any] = {"betas": (0.9, 0.95)}
     if device.type == "cuda":
         opt_kwargs["fused"] = True
-    optimizer = torch.optim.AdamW(
-        [{"params": base_params, "lr": args.lr}, {"params": fast_params, "lr": args.lr * 2.0}],
-        **opt_kwargs,
-    )
+    optimizer = torch.optim.AdamW(param_groups, **opt_kwargs)
 
     steps_per_epoch = max(1, math.ceil(len(train_ds) / (args.batch_size * args.grad_accum)))
     total_steps = steps_per_epoch * args.epochs
@@ -2087,7 +2199,9 @@ def main() -> None:
     # Step-0 Baseline Evaluation (before any gradient step!)
     ev0 = evaluate_v10_drafter(model, val_ds, device, max_eval_seqs=min(32, args.eval_seqs))
     print(
-        f"[Step 0 Baseline] T=0.0 E[L]={ev0['overall']['E_L_t0']} | T=1.0 E[L]={ev0['overall']['E_L_t1']}",
+        f"[Step 0 Baseline] T=0.0 E[L]={ev0['overall']['E_L_t0']} | T=1.0 E[L]={ev0['overall']['E_L_t1']}\n"
+        f"  alpha_t0={ev0['overall']['alpha_t0'][:8]}\n"
+        f"  alpha_t1={ev0['overall']['alpha_t1'][:8]}",
         flush=True,
     )
 
@@ -2108,6 +2222,9 @@ def main() -> None:
         for off in range(0, len(order), args.batch_size):
             bpos = order[off : off + args.batch_size]
             batch = train_ds.get_batch(bpos, device, lm_head_fallback=model.lm_head)
+            # HASS-style ramp for self-predicted prefix conditioning: 0.0 for first 25% of training, then 0.0 -> 0.40
+            prog_ss = max(0.0, (global_step / max(1, total_steps) - 0.25) / 0.75)
+            cur_self_prob = min(0.40, 0.40 * prog_ss)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
                 loss, stats = compute_v10_loss(
                     model, batch,
@@ -2116,6 +2233,7 @@ def main() -> None:
                     gamma=args.gamma,
                     streak_blend=args.streak_blend,
                     stochastic_prob=args.stochastic_prob,
+                    self_cond_prob=cur_self_prob,
                     lm_chunk_size=args.lm_chunk_size,
                 )
             (loss / args.grad_accum).backward()
@@ -2125,28 +2243,43 @@ def main() -> None:
 
             if accum >= args.grad_accum or (off + args.batch_size >= len(order)):
                 sc = lr_scale(global_step)
-                optimizer.param_groups[0]["lr"] = args.lr * sc
-                optimizer.param_groups[1]["lr"] = args.lr * 2.0 * sc
+                for gi, mult in enumerate(lr_mults):
+                    optimizer.param_groups[gi]["lr"] = args.lr * mult * sc
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 accum = 0
                 global_step += 1
-                if global_step % 20 == 0:
+                log_every = 10 if args.max_steps > 0 else 20
+                if global_step % log_every == 0 or (args.max_steps > 0 and global_step >= args.max_steps):
+                    dt_ep = time.time() - t0
+                    sec_per_step = dt_ep / max(1, global_step - ep * steps_per_epoch)
+                    vram_pk = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
                     print(
                         f"  ep {ep + 1} step {global_step}/{total_steps} | lr={args.lr * sc:.2e} | "
-                        f"loss={run_loss / max(1, n_b):.4f} | p1_kl={stats['p1_kl']:.3f} p2_kl={stats['p2_kl']:.3f} | "
-                        f"|a_l1|={stats['alpha_l1']:.4f} |a_ds|={stats['alpha_dspark']:.4f}",
+                        f"loss={run_loss / max(1, n_b):.4f} | p1={stats['p1_kl']:.3f} p1s={stats['p1s_kl']:.3f} p2={stats['p2_kl']:.3f} | "
+                        f"|a_l1|={stats['alpha_l1']:.4f} |a_ds|={stats['alpha_dspark']:.4f} | "
+                        f"{sec_per_step:.2f}s/step | peakVRAM={vram_pk:.1f}GB",
                         flush=True,
                     )
+                if args.max_steps > 0 and global_step >= args.max_steps:
+                    break
 
-        ev = evaluate_v10_drafter(model, val_ds, device, max_eval_seqs=args.eval_seqs)
+        eval_n = min(32, args.eval_seqs) if args.max_steps > 0 else args.eval_seqs
+        ev = evaluate_v10_drafter(model, val_ds, device, max_eval_seqs=eval_n, mode="1pass_dspark")
+        ev2 = evaluate_v10_drafter(model, val_ds, device, max_eval_seqs=eval_n, mode="2pass_cat")
         ov = ev["overall"]
+        ov2 = ev2["overall"]
         ep_s = time.time() - t0
         tr_loss = run_loss / max(1, n_b)
         print(
-            f"[Epoch {ep + 1}/{args.epochs}] {ep_s:.1f}s | train_loss={tr_loss:.4f} | "
-            f"T=0.0 E[L]={ov['E_L_t0']} | T=1.0 E[L]={ov['E_L_t1']}",
+            f"[Epoch {ep + 1}/{args.epochs}] {ep_s:.1f}s | train_loss={tr_loss:.4f}\n"
+            f"  [1-Pass DFlash+DSpark] T=0.0 E[L]={ov['E_L_t0']} | T=1.0 E[L]={ov['E_L_t1']}\n"
+            f"    alpha_t0={ov['alpha_t0'][:8]}\n"
+            f"    alpha_t1={ov['alpha_t1'][:8]}\n"
+            f"  [2-Pass PARD2 +DSpark] T=0.0 E[L]={ov2['E_L_t0']} | T=1.0 E[L]={ov2['E_L_t1']}\n"
+            f"    alpha_t0={ov2['alpha_t0'][:8]}\n"
+            f"    alpha_t1={ov2['alpha_t1'][:8]}",
             flush=True,
         )
         for dom, dstat in ev["by_domain"].items():
@@ -2156,8 +2289,14 @@ def main() -> None:
                 flush=True,
             )
 
-        score = 0.65 * ov["E_L_t0"]["8"] + 0.35 * ov["E_L_t1"]["8"]
-        ep_rec = {"epoch": ep + 1, "seconds": round(ep_s, 2), "train_loss": round(tr_loss, 5), "eval": ev}
+        score = max(
+            0.65 * ov["E_L_t0"]["8"] + 0.35 * ov["E_L_t1"]["8"],
+            0.65 * ov2["E_L_t0"]["8"] + 0.35 * ov2["E_L_t1"]["8"],
+        )
+        ep_rec = {
+            "epoch": ep + 1, "seconds": round(ep_s, 2), "train_loss": round(tr_loss, 5),
+            "eval_1pass_dspark": ev, "eval_2pass_cat": ev2,
+        }
         history.append(ep_rec)
 
         extra_meta = {
@@ -2178,6 +2317,8 @@ def main() -> None:
             json.dumps({"config": cfg.to_metadata(), "history": history}, indent=2) + "\n",
             encoding="utf-8",
         )
+        if args.max_steps > 0 and global_step >= args.max_steps:
+            break
 
 
 if __name__ == "__main__":

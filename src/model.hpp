@@ -443,8 +443,8 @@ struct EngineOptions {
             //   - Zero-Atomic Col-Sparse FP8 shared_w2 (H=4096/12288, M=1..12, -1.1 ms/step FREE)
             //   - Hardware FP16 RNE Contiguous GDP S_state (12.0 MiB/slot, max_steps=12, ALL 32 slots!)
             //   - Zero-Atomic Deterministic w2_mlp768 v3 (T>=32, 100% bit-exact!)
-            //   - Exact T>0 Bushy Stochastic Tree-5 (Block+SpecTr-WOR) + DoSA++ Exact 1M Page Pruning
-            //   - K=1 Batched MTP unlocked up to B=16 + cap_e3 L43 tail-skip fix!
+            //   - DoSA++ Exact 1M Page Pruning + opt-in --bushy-tree5 (Exact T>0 Bushy Stochastic Tree-5)
+            //   - K=1 Batched MTP default B=8 (C16 K=0 beats K=1; override via --batch-mtp 16) + cap_e3 L43 tail-skip fix!
             o = from_preset("v9-exact");
             o.w1_spectral_c = 0.0f;
             o.w1_bitplane_c = 1.0f;
@@ -455,10 +455,10 @@ struct EngineOptions {
             o.shared_w2_sparse_v10 = true;
             o.w2_mlp768 = true;
             o.w2_mlp768_det = true;
-            o.bushy_tree5 = true;
+            o.bushy_tree5 = false;
             o.dosa_v10 = true;
             o.prefill_sp24 = false;
-            o.batch_mtp_max_b = 16;
+            o.batch_mtp_max_b = 8;
         } else if (name == "v10-lossless") {
             // V10 Certified True-Lossless Frontier Champion (MeanKL <= 0.010, Top5 == 100.00%!):
             //   - Everything in v10-exact + Conformal Bijective MXFP4 Bit-Plane W1 (c=0.45, 41.7% W1 DRAM save,

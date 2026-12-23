@@ -911,10 +911,12 @@ public:
                           chonk::PixtralVisionEncoder* vision,
                           const chonk::TekkenTokenizer& tok,
                           int max_batch,
-                          int mtp_depth)
+                          int mtp_depth,
+                          bool default_stoch_tree5 = false)
         : eng_(eng), vision_(vision), tok_(tok),
           max_batch_(std::max(1, std::min(max_batch, chonk::NemoChonkEngine::kMaxBatchSlots))),
-          mtp_depth_(mtp_depth) {
+          mtp_depth_(mtp_depth),
+          default_stoch_tree5_(default_stoch_tree5) {
         for (int s = 0; s < chonk::NemoChonkEngine::kMaxBatchSlots; ++s) {
             slots_[s].rng.seed(0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(s) * 1000003ULL);
             slots_[s].sam.attach_global(&global_sam_);
@@ -923,7 +925,7 @@ public:
 
     int32_t max_batch_size() const override { return max_batch_; }
     int32_t max_mtp_batch_size() const override {
-        return std::min(max_batch_, chonk::NemoChonkEngine::kMaxMtpBatchSlots);
+        return std::min({max_batch_, eng_.options().batch_mtp_max_b, chonk::NemoChonkEngine::kMaxMtpBatchSlots});
     }
     void set_scheduler_load_hint(int32_t total_load) override { load_hint_ = total_load; }
     bool supports_batch_prefill() const override { return true; }
@@ -940,7 +942,7 @@ public:
             int lens_arr[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
             int32_t argmax_out[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
             bool any_stoch = false;
-            bool skip_tail = (load_hint_ >= 9);
+            bool skip_tail = (load_hint_ > max_mtp_batch_size());
             for (int b = 0; b < B; ++b) {
                 slots_arr[b] = items[b].slot_id;
                 tok_ptrs[b]  = items[b].prompt_ids->data();
@@ -983,8 +985,16 @@ public:
                 }
                 if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
                 ss.allow_shortlist = prompt_ascii;
-                // Under high concurrency (load_hint_ > 8) skip MTP completely so prefill is zero-overhead!
-                ss.use_mtp = false;
+                // Wave 2C: Seed Batched MTP directly from packed prefill_batch() whenever load_hint_ <= max_mtp_batch_size()
+                // (unlocks C4, C8, and C16 step_mtp_batch with zero MTP prefill overhead; 3-tap EAGLE-3 scattered in prefill_batch_slots!).
+                const bool use_mtp = (load_hint_ <= max_mtp_batch_size() && mtp_depth_ >= 3 &&
+                                      eng_.options().load_mtp && sp.max_tokens > 1);
+                ss.use_mtp = use_mtp;
+                if (use_mtp) {
+                    ss.mtp_pos = 0;
+                    ss.n_sync = 1;
+                    ss.sync_toks[0] = first_tok;
+                }
                 ss.processed_tokens = pids;
                 if (eng_.options().enable_prompt_lookup) {
                     ss.sam.feed(ss.processed_tokens);
@@ -1102,7 +1112,7 @@ public:
                 eng_.reset_slot(slot_id);
             }
             const int T_rem = T_full - cached_prefix;
-            const bool skip_tail_l43 = (sampling.max_tokens <= 1 || load_hint_ >= 9);
+            const bool skip_tail_l43 = (sampling.max_tokens <= 1 || load_hint_ > max_mtp_batch_size());
             if (T_rem == 0) {
                 // V9 <5 ms Warm Exact Repeat: snapshot already restored KV pages, FP8 GDP state & ps.last_hidden!
                 eng_.compute_logits_from_slot_last_hidden(slot_id, T_full);
@@ -1141,10 +1151,10 @@ public:
             if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
             ss.allow_shortlist = prompt_ascii;
 
-            // V9 Wave A3: Skip MTP prefill sync whenever active + waiting > 8 (C16/C32 never run MTP -> saves 100% MTP prefill!)
+            // V9/V10: Skip MTP prefill sync whenever active + waiting > max_mtp_batch_size() (e.g. C32 never runs MTP!)
             const bool use_peagle3 = (eng_.peagle3_loaded() && slot_id < 4 && sampling.max_tokens > 1 && load_hint_ <= 1);
             const bool use_mtp = (!use_peagle3 && mtp_depth_ >= 3 && eng_.options().load_mtp &&
-                                  sampling.max_tokens > 1 && load_hint_ <= 8);
+                                  sampling.max_tokens > 1 && load_hint_ <= max_mtp_batch_size());
             ss.use_mtp = use_mtp;
             ss.processed_tokens = std::move(eff_ids);
             ss.sam.reset();
@@ -1697,7 +1707,7 @@ public:
         //   Without-replacement b0 + in-graph launch_leviathan_tree_gpu (48 B D2H, 1 sync, 0.0000 KL!)
         // ====================================================================
         if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().use_gpu_leviathan &&
-            (eng_.options().spec_tree_nodes >= 5 || eng_.options().mtp_morph)) {
+            (eng_.options().spec_tree_nodes >= 5 || eng_.options().mtp_morph || default_stoch_tree5_)) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature > 0.0f &&
@@ -2228,6 +2238,7 @@ private:
     const chonk::TekkenTokenizer& tok_;
     int max_batch_;
     int mtp_depth_;
+    bool default_stoch_tree5_ = false;
     int32_t load_hint_ = 1;
     chonk::SuffixAutomaton global_sam_{chonk::SuffixAutomaton::kDefaultMaxTokens};
     SlotRunState slots_[chonk::NemoChonkEngine::kMaxBatchSlots];
@@ -2369,7 +2380,14 @@ int main(int argc, char** argv) {
             int saved_max_seq = opts.max_seq_len;
             int saved_kv = opts.kv_pool_tokens;
             int saved_bmtp = opts.batch_mtp_depth;
-            opts = chonk::EngineOptions::from_preset(argv[++i]);
+            const std::string preset_name = argv[++i];
+            opts = chonk::EngineOptions::from_preset(preset_name);
+            if (preset_name == "v10-lossless" || preset_name == "v10-exact") {
+                // Wave 2C: v9 depth-3 Tree-5 (0->a0->a1->a2, 0->b0, max_emitted=4, draft_top_p=1.0)
+                // beats Bushy Tree-5 (max_emitted=3) on eagle3_v9_stock_20k at T=1.0 top_p=0.95;
+                // keep --bushy-tree5 opt-in for high-entropy T>=1.0 top_p=1.0!
+                opts.bushy_tree5 = false;
+            }
             if (saved_max_seq != 8192) opts.max_seq_len = saved_max_seq;
             if (saved_kv != 0) opts.kv_pool_tokens = saved_kv;
             if (set_draft_vocab) opts.draft_vocab_size = val_draft_vocab;
@@ -2768,8 +2786,9 @@ int main(int argc, char** argv) {
                 return b.find('\n') != std::string_view::npos;
             };
 
+            const bool default_stoch_tree5 = (!set_spec_tree && (opts.gdp_state_fp16 || opts.w1_bitplane_c > 0.0f));
             NemoChonkBatchBackend backend(eng, vision_enc.is_loaded() ? &vision_enc : nullptr,
-                                          tokenizer, sched_cfg.max_batch, mtp_depth);
+                                          tokenizer, sched_cfg.max_batch, mtp_depth, default_stoch_tree5);
             chonk::ContinuousBatchScheduler sched(backend, sched_cfg);
             sched.start();
 

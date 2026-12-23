@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "cpu_affinity.hpp"
 #include "json_min.hpp"
 
 #include <arpa/inet.h>
@@ -727,6 +728,10 @@ MetricsSnapshot HttpServer::metrics_snapshot() const {
 // ---------------------------------------------------------------------------
 
 void HttpServer::accept_loop() {
+    // Isolate HTTP accept + all detached client handler threads onto P-cores [1..N-1],
+    // leaving P-core 0 exclusively for ContinuousBatchScheduler GPU dispatch (zero-op on macOS).
+    (void)pin_thread_to_http_pcores();
+
     while (running_.load()) {
         int lfd = listen_fd_;
         if (lfd < 0) break;
@@ -737,30 +742,40 @@ void HttpServer::accept_loop() {
         if (rc <= 0) continue;
         if (!(pfd.revents & POLLIN)) continue;
 
-        sockaddr_in cli{};
-        socklen_t clen = sizeof(cli);
-        int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&cli), &clen);
-        if (cfd < 0) continue;
+        // Drain all simultaneously queued connections in a tight burst without extra poll sleeps.
+        while (running_.load()) {
+            sockaddr_in cli{};
+            socklen_t clen = sizeof(cli);
+            int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&cli), &clen);
+            if (cfd < 0) break;
 
-        int nodelay = 1;
-        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            int nodelay = 1;
+            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 #ifdef SO_NOSIGPIPE
-        int nosig = 1;
-        ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+            int nosig = 1;
+            ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
-        {
-            std::lock_guard<std::mutex> lk(inflight_mutex_);
-            ++inflight_handlers_;
-        }
-        std::thread([this, cfd]() {
-            handle_client(cfd);
-            ::close(cfd);
-            std::lock_guard<std::mutex> lk(inflight_mutex_);
-            --inflight_handlers_;
-            if (inflight_handlers_ == 0) {
-                inflight_cv_.notify_all();
+            {
+                std::lock_guard<std::mutex> lk(inflight_mutex_);
+                ++inflight_handlers_;
             }
-        }).detach();
+            std::thread([this, cfd]() {
+                handle_client(cfd);
+                ::close(cfd);
+                std::lock_guard<std::mutex> lk(inflight_mutex_);
+                --inflight_handlers_;
+                if (inflight_handlers_ == 0) {
+                    inflight_cv_.notify_all();
+                }
+            }).detach();
+
+            pollfd more{};
+            more.fd = lfd;
+            more.events = POLLIN;
+            if (::poll(&more, 1, 0) <= 0 || !(more.revents & POLLIN)) {
+                break;
+            }
+        }
     }
 }
 
@@ -1135,16 +1150,19 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
     ToolCallStreamParser parser(tokenizer_, seq ^ static_cast<uint64_t>(created));
 
+    std::string sse_buf;
+    sse_buf.reserve(chunk_prefix.size() + 256);
+
     auto emit_event = [&](const StreamEvent& ev) {
         if (!client_ok) return;
         std::string delta_json = ToolCallStreamParser::format_openai_delta(ev);
         if (delta_json.empty()) return;
-        std::string payload;
-        payload.reserve(chunk_prefix.size() + delta_json.size() + 32);
-        payload += chunk_prefix;
-        payload += delta_json;
-        payload += ",\"finish_reason\":null}]}";
-        client_ok = send_sse_data(fd, payload);
+        sse_buf.clear();
+        sse_buf += "data: ";
+        sse_buf += chunk_prefix;
+        sse_buf += delta_json;
+        sse_buf += ",\"finish_reason\":null}]}\n\n";
+        client_ok = send_all(fd, sse_buf);
     };
 
     dispatch_generation(req, [&](int32_t token_id) -> bool {
@@ -1439,6 +1457,9 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
 
     ToolCallStreamParser parser(tokenizer_, seq ^ static_cast<uint64_t>(now_epoch_sec()));
 
+    std::string sse_buf;
+    sse_buf.reserve(512);
+
     auto emit_event = [&](const StreamEvent& ev) {
         if (!client_ok) return;
         switch (ev.kind) {
@@ -1453,11 +1474,13 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                         ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}");
                 }
                 if (client_ok) {
-                    std::string d = "{\"type\":\"content_block_delta\",\"index\":" + std::to_string(blk_index) +
-                                    ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":";
-                    append_json_escaped(d, ev.text);
-                    d += "}}";
-                    client_ok = send_anthropic_sse(fd, "content_block_delta", d);
+                    sse_buf.clear();
+                    sse_buf += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":";
+                    sse_buf += std::to_string(blk_index);
+                    sse_buf += ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":";
+                    append_json_escaped(sse_buf, ev.text);
+                    sse_buf += "}}\n\n";
+                    client_ok = send_all(fd, sse_buf);
                 }
                 break;
             case StreamEventKind::Content:
@@ -1471,11 +1494,13 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                         ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
                 }
                 if (client_ok) {
-                    std::string d = "{\"type\":\"content_block_delta\",\"index\":" + std::to_string(blk_index) +
-                                    ",\"delta\":{\"type\":\"text_delta\",\"text\":";
-                    append_json_escaped(d, ev.text);
-                    d += "}}";
-                    client_ok = send_anthropic_sse(fd, "content_block_delta", d);
+                    sse_buf.clear();
+                    sse_buf += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":";
+                    sse_buf += std::to_string(blk_index);
+                    sse_buf += ",\"delta\":{\"type\":\"text_delta\",\"text\":";
+                    append_json_escaped(sse_buf, ev.text);
+                    sse_buf += "}}\n\n";
+                    client_ok = send_all(fd, sse_buf);
                 }
                 break;
             case StreamEventKind::ToolCallStart:

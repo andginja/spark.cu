@@ -435,6 +435,12 @@ static void test_bitplane_w1_exact_and_conformal() {
             moe_mxfp4_w1_dedup_h2_kernel<8, 2, 128, 4><<<384, 128>>>(
                 d_w1_raw_ptrs, d_s1_ptrs, d_num_u, d_u_exp, d_u_mask, d_u_slot,
                 d_x, d_h_ref, N_mid, K_lat, d_s1_s2_ptrs, d_alive);
+        } else if (M == 5) {
+            build_moe_dedup_kernel<5><<<1, 32>>>(
+                d_topk_ids, d_topk_w, d_num_u, d_u_exp, d_u_mask, d_u_slot, d_u_rw, M);
+            moe_mxfp4_w1_dedup_h2_kernel<8, 2, 128, 5><<<384, 128>>>(
+                d_w1_raw_ptrs, d_s1_ptrs, d_num_u, d_u_exp, d_u_mask, d_u_slot,
+                d_x, d_h_ref, N_mid, K_lat, d_s1_s2_ptrs, d_alive);
         } else {
             build_moe_dedup_kernel<8><<<1, 32>>>(
                 d_topk_ids, d_topk_w, d_num_u, d_u_exp, d_u_mask, d_u_slot, d_u_rw, M);
@@ -472,6 +478,7 @@ static void test_bitplane_w1_exact_and_conformal() {
         TEST_ASSERT(skip_pct >= 50.0, "M=%d c=0.45 skip rate %.1f%% unexpectedly low!", M, skip_pct);
     };
     run_mask_test(4);
+    run_mask_test(5);
     run_mask_test(8);
 
     // ---- 2c. M=8 & M=12 List-Dedup (MAX_M=8 & MAX_M=12) Bit-Exact & Conformal ----
@@ -797,6 +804,344 @@ static void test_permute_moe_layer(bool per_expert_h) {
     std::printf("  PASS: Exact W2(ReLU^2(W1 x)) equivalence confirmed (< 1e-5)!\n");
 }
 
+// ============================================================================
+// Test 5: Live GB10 Wall-Clock Microbenchmark (Dense MXFP4-S2 W1 vs Bit-Plane W1)
+//   Models Mistral 5 Nano: E=512, k=10, N_mid=4096, K_lat=768, 28 layers cold-DRAM
+//   at M = 1, 4, 5, 8 under realistic scattered 70% and 80% ReLU^2 sparsity!
+// ============================================================================
+__device__ __forceinline__ uint8_t bench_quant_e2m1_dev(float v) {
+    const uint8_t sign = (v < 0.0f) ? 8u : 0u;
+    const float a = fabsf(v);
+    uint8_t m = 0u;
+    if      (a < 0.25f) m = 0u;
+    else if (a < 0.75f) m = 1u;
+    else if (a < 1.25f) m = 2u;
+    else if (a < 1.75f) m = 3u;
+    else if (a < 2.50f) m = 4u;
+    else if (a < 3.50f) m = 5u;
+    else if (a < 5.00f) m = 6u;
+    else                m = 7u;
+    return static_cast<uint8_t>(sign | m);
+}
+
+__device__ __forceinline__ float bench_hash_norm(uint32_t s) {
+    // Fast Irwin-Hall approximate N(0, 1) from 32-bit hash (zero cuRAND overhead!)
+    s ^= s >> 16; s *= 0x7feb352du; s ^= s >> 15; s *= 0x846ca68bu; s ^= s >> 16;
+    const uint32_t a = (s & 0xFFu) + ((s >> 8) & 0xFFu) + ((s >> 16) & 0xFFu) + ((s >> 24) & 0xFFu);
+    return (static_cast<float>(a) - 510.0f) * (1.0f / 147.2f);
+}
+
+__global__ void k_init_bench_w1_v10(
+    uint8_t* __restrict__ w1_raw,   // [E, N_mid, 384]
+    uint8_t* __restrict__ s1_raw,   // [E, N_mid, 24]
+    int E,
+    int N_mid,
+    int active_pct) {               // 30 -> ~70% sparsity, 20 -> ~80% sparsity
+
+    const int e   = static_cast<int>(blockIdx.y);
+    const int row = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (e >= E || row >= N_mid) return;
+
+    // Scatter active rows pseudo-randomly across warps (realistic warp-divergence stress!)
+    uint32_t rh = static_cast<uint32_t>(row) * 2654435761u ^ static_cast<uint32_t>(e) * 2246822519u;
+    rh ^= rh >> 16;
+    const bool is_active = static_cast<int>(rh % 100u) < active_pct;
+
+    uint8_t* wr = w1_raw + (static_cast<size_t>(e) * N_mid + row) * 384u;
+    uint8_t* sr = s1_raw + (static_cast<size_t>(e) * N_mid + row) * 24u;
+
+    const uint8_t base_exp = static_cast<uint8_t>(122 + (row & 3));
+    for (int b = 0; b < 24; ++b) {
+        sr[b] = static_cast<uint8_t>(base_exp + ((b + row) & 3));
+    }
+    for (int b = 0; b < 24; ++b) {
+        for (int j = 0; j < 16; ++j) {
+            const int k0 = b * 32 + 2 * j;
+            const int k1 = k0 + 1;
+            const uint32_t seed0 = rh ^ (static_cast<uint32_t>(k0) * 0x9e3779b1u);
+            const uint32_t seed1 = rh ^ (static_cast<uint32_t>(k1) * 0x9e3779b1u);
+            float v0 = (k0 < 16) ? ((is_active ? 3.2f : -3.6f) + 0.7f * bench_hash_norm(seed0))
+                                 : (1.1f * bench_hash_norm(seed0));
+            float v1 = (k1 < 16) ? ((is_active ? 3.2f : -3.6f) + 0.7f * bench_hash_norm(seed1))
+                                 : (1.1f * bench_hash_norm(seed1));
+            wr[b * 16 + j] = static_cast<uint8_t>(bench_quant_e2m1_dev(v0) | (bench_quant_e2m1_dev(v1) << 4));
+        }
+    }
+}
+
+static void bench_gb10_wallclock_w1() {
+    std::printf("\n[Test 5] Live GB10 Wall-Clock Microbenchmark: Dense MXFP4-S2 W1 vs Bit-Plane W1\n");
+    std::printf("         Config: E=512, k=10, N_mid=4096, K_lat=768, 28L cold-DRAM (768 MiB W1 slab)\n");
+
+    const int E = 512, N_mid = 4096, K_lat = 768, TOP_K = 10, N_LAYERS = 28;
+    const size_t w1_one   = static_cast<size_t>(N_mid) * (K_lat / 2); // 1.5 MiB
+    const size_t s1_one   = static_cast<size_t>(N_mid) * (K_lat / 32);
+    const size_t w1_bytes = static_cast<size_t>(E) * w1_one;          // 768 MiB
+    const size_t s1_bytes = static_cast<size_t>(E) * s1_one;          // 48 MiB
+
+    uint8_t *d_w1_raw = nullptr, *d_w1_bp = nullptr, *d_s1 = nullptr;
+    uint64_t* d_s1_s2 = nullptr;
+    const uint8_t **d_w1_raw_ptrs = nullptr, **d_w1_bp_ptrs = nullptr, **d_s1_ptrs = nullptr;
+    const uint64_t** d_s1_s2_ptrs = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_w1_raw, w1_bytes));
+    CUDA_CHECK(cudaMalloc(&d_w1_bp,  w1_bytes));
+    CUDA_CHECK(cudaMalloc(&d_s1,     s1_bytes));
+    CUDA_CHECK(cudaMalloc(&d_s1_s2,  static_cast<size_t>(E) * N_mid * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&d_w1_raw_ptrs, E * sizeof(uint8_t*)));
+    CUDA_CHECK(cudaMalloc(&d_w1_bp_ptrs,  E * sizeof(uint8_t*)));
+    CUDA_CHECK(cudaMalloc(&d_s1_ptrs,     E * sizeof(uint8_t*)));
+    CUDA_CHECK(cudaMalloc(&d_s1_s2_ptrs,  E * sizeof(uint64_t*)));
+
+    std::vector<const uint8_t*>  h_w1_raw_p(E), h_w1_bp_p(E), h_s1_p(E);
+    std::vector<const uint64_t*> h_s1_s2_p(E);
+    for (int e = 0; e < E; ++e) {
+        h_w1_raw_p[e] = d_w1_raw + static_cast<size_t>(e) * w1_one;
+        h_w1_bp_p[e]  = d_w1_bp  + static_cast<size_t>(e) * w1_one;
+        h_s1_p[e]     = d_s1     + static_cast<size_t>(e) * s1_one;
+        h_s1_s2_p[e]  = d_s1_s2  + static_cast<size_t>(e) * N_mid;
+    }
+    CUDA_CHECK(cudaMemcpy(d_w1_raw_ptrs, h_w1_raw_p.data(), E * sizeof(uint8_t*),  cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w1_bp_ptrs,  h_w1_bp_p.data(),  E * sizeof(uint8_t*),  cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_s1_ptrs,     h_s1_p.data(),     E * sizeof(uint8_t*),  cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_s1_s2_ptrs,  h_s1_s2_p.data(),  E * sizeof(uint64_t*), cudaMemcpyHostToDevice));
+
+    // Realistic heavy-tailed X_lat_h [8, 768]
+    const int MAX_BM = 8;
+    std::mt19937 rng(20261223u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<__half> h_x(static_cast<size_t>(MAX_BM) * K_lat);
+    for (int m = 0; m < MAX_BM; ++m) {
+        for (int k = 0; k < K_lat; ++k) {
+            float val = (k < 16) ? (1.6f + 0.35f * nd(rng)) : (0.045f * nd(rng));
+            h_x[static_cast<size_t>(m) * K_lat + k] = __float2half_rn(val);
+        }
+    }
+
+    __half *d_x = nullptr, *d_h_dense = nullptr, *d_h_bp = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x,       h_x.size() * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_h_dense, static_cast<size_t>(MAX_BM) * TOP_K * N_mid * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_h_bp,    static_cast<size_t>(MAX_BM) * TOP_K * N_mid * sizeof(__half)));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__half), cudaMemcpyHostToDevice));
+
+    // Pre-build 28 layers of dedup tables on GPU (cycling across ALL 512 experts with realistic Zipfian sharing!)
+    const int MAX_U = 128;
+    int32_t *d_topk_ids = nullptr;
+    float   *d_topk_w   = nullptr;
+    int32_t *d_num_u    = nullptr;
+    int32_t *d_u_exp    = nullptr;
+    uint8_t *d_u_mask   = nullptr;
+    int32_t *d_u_slot   = nullptr;
+    float   *d_u_rw     = nullptr;
+    uint64_t* d_stats   = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_topk_ids, static_cast<size_t>(N_LAYERS) * MAX_BM * TOP_K * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_topk_w,   static_cast<size_t>(N_LAYERS) * MAX_BM * TOP_K * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_num_u,    static_cast<size_t>(N_LAYERS) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_exp,    static_cast<size_t>(N_LAYERS) * MAX_U * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_mask,   static_cast<size_t>(N_LAYERS) * MAX_U * sizeof(uint8_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_slot,   static_cast<size_t>(N_LAYERS) * MAX_U * MAX_BM * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_u_rw,     static_cast<size_t>(N_LAYERS) * MAX_U * MAX_BM * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_stats,    3 * sizeof(uint64_t)));
+
+    cudaEvent_t ev_start, ev_stop;
+    CUDA_CHECK(cudaEventCreate(&ev_start));
+    CUDA_CHECK(cudaEventCreate(&ev_stop));
+
+    const int sparsity_levels[2] = {70, 80};
+    const int M_list[4] = {1, 4, 5, 8};
+
+    for (int sp_idx = 0; sp_idx < 2; ++sp_idx) {
+        const int sp_pct     = sparsity_levels[sp_idx];
+        const int active_pct = 100 - sp_pct;
+
+        dim3 gi((N_mid + 255) / 256, E);
+        k_init_bench_w1_v10<<<gi, 256>>>(d_w1_raw, d_s1, E, N_mid, active_pct);
+        CUDA_CHECK(cudaMemcpy(d_w1_bp, d_w1_raw, w1_bytes, cudaMemcpyDeviceToDevice));
+        for (int e = 0; e < E; ++e) {
+            pack_mxfp4_s2_w1_kernel<<<(N_mid + 255) / 256, 256>>>(
+                d_s1 + static_cast<size_t>(e) * s1_one, d_s1_s2 + static_cast<size_t>(e) * N_mid, N_mid, K_lat);
+        }
+        CUDA_CHECK(repack_w1_mxfp4_to_bitplane_v10(d_w1_bp, E, N_mid, K_lat));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::printf("\n  --- Target ReLU^2 Sparsity: %d%% (active=%d%%, c_conf=0.45) ---\n", sp_pct, active_pct);
+        std::printf("  %-4s | %-6s | %-11s | %-11s | %-8s | %-8s | %-10s | %-9s\n",
+                    "M", "avg_U", "Dense 28L", "BP-W1 28L", "Speedup", "Save%%", "Skip%%", "Cos");
+        std::printf("  -----+--------+-------------+-------------+----------+----------+------------+----------\n");
+
+        for (int mi = 0; mi < 4; ++mi) {
+            const int M = M_list[mi];
+
+            // Generate 28 layers of realistic routing across all 512 experts:
+            // 25% hot-shared experts (within a 32-expert rotating window) + 75% uniform across all 512 experts
+            // -> yields realistic Mistral-5-Nano unique expert counts (M=1:10, M=4:~33, M=5:~40, M=8:~59)
+            std::vector<int32_t> h_ids(static_cast<size_t>(N_LAYERS) * M * TOP_K);
+            std::vector<float>   h_ws(static_cast<size_t>(N_LAYERS) * M * TOP_K, 0.1f);
+            std::mt19937 r_rng(1000u + static_cast<uint32_t>(M * 97 + sp_pct));
+            for (int l = 0; l < N_LAYERS; ++l) {
+                const int hot_base = (l * 19) % E;
+                for (int t = 0; t < M; ++t) {
+                    int used[10];
+                    for (int k = 0; k < TOP_K; ++k) {
+                        int cand = 0;
+                        for (;;) {
+                            if (k < 3) cand = (hot_base + static_cast<int>(r_rng() % 24u)) % E;
+                            else       cand = static_cast<int>(r_rng() % static_cast<uint32_t>(E));
+                            bool dup = false;
+                            for (int p = 0; p < k; ++p) if (used[p] == cand) { dup = true; break; }
+                            if (!dup) break;
+                        }
+                        used[k] = cand;
+                        h_ids[(static_cast<size_t>(l) * M + t) * TOP_K + k] = cand;
+                    }
+                }
+            }
+            CUDA_CHECK(cudaMemcpy(d_topk_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_topk_w,   h_ws.data(),  h_ws.size()  * sizeof(float),   cudaMemcpyHostToDevice));
+
+            // Pre-compute dedup metadata for all 28 layers (not timed in W1 kernel benchmark)
+            double avg_U = static_cast<double>(TOP_K);
+            if (M > 1) {
+                for (int l = 0; l < N_LAYERS; ++l) {
+                    const int32_t* ids_l = d_topk_ids + static_cast<size_t>(l) * M * TOP_K;
+                    const float*   ws_l  = d_topk_w   + static_cast<size_t>(l) * M * TOP_K;
+                    int32_t* nu_l = d_num_u + l;
+                    int32_t* ue_l = d_u_exp  + static_cast<size_t>(l) * MAX_U;
+                    uint8_t* um_l = d_u_mask + static_cast<size_t>(l) * MAX_U;
+                    int32_t* us_l = d_u_slot + static_cast<size_t>(l) * MAX_U * M;
+                    float*   ur_l = d_u_rw   + static_cast<size_t>(l) * MAX_U * M;
+                    if (M == 4)      build_moe_dedup_kernel<4><<<1, 32>>>(ids_l, ws_l, nu_l, ue_l, um_l, us_l, ur_l, M);
+                    else if (M == 5) build_moe_dedup_kernel<5><<<1, 32>>>(ids_l, ws_l, nu_l, ue_l, um_l, us_l, ur_l, M);
+                    else             build_moe_dedup_kernel<8><<<1, 32>>>(ids_l, ws_l, nu_l, ue_l, um_l, us_l, ur_l, M);
+                }
+                std::vector<int32_t> h_nu(N_LAYERS);
+                CUDA_CHECK(cudaMemcpy(h_nu.data(), d_num_u, N_LAYERS * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                int sum_u = 0;
+                for (int l = 0; l < N_LAYERS; ++l) sum_u += h_nu[l];
+                avg_U = static_cast<double>(sum_u) / N_LAYERS;
+            }
+
+            auto run_dense_28l = [&]() {
+                for (int l = 0; l < N_LAYERS; ++l) {
+                    if (M == 1) {
+                        dim3 g1((N_mid + 31) / 32, TOP_K);
+                        moe_mxfp4_w1_t1_s2_kernel<10><<<g1, 128>>>(
+                            d_w1_raw_ptrs, d_s1_ptrs, d_topk_ids + static_cast<size_t>(l) * TOP_K,
+                            d_x, d_h_dense, N_mid, K_lat, d_s1_s2_ptrs, nullptr);
+                    } else if (M == 4) {
+                        moe_mxfp4_w1_dedup_h2_kernel<8, 2, 128, 4><<<384, 128>>>(
+                            d_w1_raw_ptrs, d_s1_ptrs, d_num_u + l,
+                            d_u_exp + static_cast<size_t>(l) * MAX_U,
+                            d_u_mask + static_cast<size_t>(l) * MAX_U,
+                            d_u_slot + static_cast<size_t>(l) * MAX_U * M,
+                            d_x, d_h_dense, N_mid, K_lat, d_s1_s2_ptrs, nullptr);
+                    } else if (M == 5) {
+                        moe_mxfp4_w1_dedup_h2_kernel<8, 2, 128, 5><<<384, 128>>>(
+                            d_w1_raw_ptrs, d_s1_ptrs, d_num_u + l,
+                            d_u_exp + static_cast<size_t>(l) * MAX_U,
+                            d_u_mask + static_cast<size_t>(l) * MAX_U,
+                            d_u_slot + static_cast<size_t>(l) * MAX_U * M,
+                            d_x, d_h_dense, N_mid, K_lat, d_s1_s2_ptrs, nullptr);
+                    } else {
+                        moe_mxfp4_w1_dedup_h2_kernel<8, 2, 128, 8><<<384, 128>>>(
+                            d_w1_raw_ptrs, d_s1_ptrs, d_num_u + l,
+                            d_u_exp + static_cast<size_t>(l) * MAX_U,
+                            d_u_mask + static_cast<size_t>(l) * MAX_U,
+                            d_u_slot + static_cast<size_t>(l) * MAX_U * M,
+                            d_x, d_h_dense, N_mid, K_lat, d_s1_s2_ptrs, nullptr);
+                    }
+                }
+            };
+
+            auto run_bp_28l = [&](uint64_t* stats_ptr) {
+                for (int l = 0; l < N_LAYERS; ++l) {
+                    if (M == 1) {
+                        launch_moe_w1_bitplane_v10_t1(
+                            d_w1_bp_ptrs, d_s1_ptrs, d_topk_ids + static_cast<size_t>(l) * TOP_K,
+                            d_x, d_h_bp, TOP_K, N_mid, K_lat, 0.45f, 0.0f, 0.0f, 16.0f,
+                            d_s1_s2_ptrs, nullptr, stats_ptr);
+                    } else {
+                        launch_moe_w1_bitplane_v10_mask(
+                            d_w1_bp_ptrs, d_s1_ptrs, d_num_u + l,
+                            d_u_exp + static_cast<size_t>(l) * MAX_U,
+                            d_u_mask + static_cast<size_t>(l) * MAX_U,
+                            d_u_slot + static_cast<size_t>(l) * MAX_U * M,
+                            d_x, d_h_bp, M, M, N_mid, K_lat, 0.45f, 0.0f, 0.0f, 16.0f,
+                            d_s1_s2_ptrs, nullptr, stats_ptr);
+                    }
+                }
+            };
+
+            // Measure actual skip rate & cosine on layer 27 (output of last layer)
+            CUDA_CHECK(cudaMemset(d_stats, 0, 3 * sizeof(uint64_t)));
+            run_dense_28l();
+            run_bp_28l(d_stats);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            uint64_t st[3] = {};
+            CUDA_CHECK(cudaMemcpy(st, d_stats, sizeof(st), cudaMemcpyDeviceToHost));
+            const double skip_pct = 100.0 * static_cast<double>(st[2]) / std::max<uint64_t>(1, st[0]);
+
+            const size_t out_n = static_cast<size_t>(M) * TOP_K * N_mid;
+            std::vector<__half> h_d(out_n), h_b(out_n);
+            CUDA_CHECK(cudaMemcpy(h_d.data(), d_h_dense, out_n * sizeof(__half), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_b.data(), d_h_bp,    out_n * sizeof(__half), cudaMemcpyDeviceToHost));
+            const Parity par = eval_parity_half(h_d, h_b);
+
+            // Warmup & time (5 full 28-layer passes each -> stable cold-DRAM median!)
+            const int WARMUP = 2, ITERS = 5;
+            for (int w = 0; w < WARMUP; ++w) run_dense_28l();
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaEventRecord(ev_start));
+            for (int it = 0; it < ITERS; ++it) run_dense_28l();
+            CUDA_CHECK(cudaEventRecord(ev_stop));
+            CUDA_CHECK(cudaEventSynchronize(ev_stop));
+            float dense_total_ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&dense_total_ms, ev_start, ev_stop));
+            const double dense_28l_ms = static_cast<double>(dense_total_ms) / ITERS;
+
+            for (int w = 0; w < WARMUP; ++w) run_bp_28l(nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaEventRecord(ev_start));
+            for (int it = 0; it < ITERS; ++it) run_bp_28l(nullptr);
+            CUDA_CHECK(cudaEventRecord(ev_stop));
+            CUDA_CHECK(cudaEventSynchronize(ev_stop));
+            float bp_total_ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&bp_total_ms, ev_start, ev_stop));
+            const double bp_28l_ms = static_cast<double>(bp_total_ms) / ITERS;
+
+            const double speedup = dense_28l_ms / bp_28l_ms;
+            const double save_pct = 100.0 * (dense_28l_ms - bp_28l_ms) / dense_28l_ms;
+
+            std::printf("  M=%-2d | %6.1f | %8.3f ms | %8.3f ms | %7.2fx | %+6.1f%% | %9.1f%% | %.7f\n",
+                        M, avg_U, dense_28l_ms, bp_28l_ms, speedup, save_pct, skip_pct, par.cosine);
+        }
+    }
+
+    CUDA_CHECK(cudaEventDestroy(ev_start));
+    CUDA_CHECK(cudaEventDestroy(ev_stop));
+    CUDA_CHECK(cudaFree(d_w1_raw));
+    CUDA_CHECK(cudaFree(d_w1_bp));
+    CUDA_CHECK(cudaFree(d_s1));
+    CUDA_CHECK(cudaFree(d_s1_s2));
+    CUDA_CHECK(cudaFree(d_w1_raw_ptrs));
+    CUDA_CHECK(cudaFree(d_w1_bp_ptrs));
+    CUDA_CHECK(cudaFree(d_s1_ptrs));
+    CUDA_CHECK(cudaFree(d_s1_s2_ptrs));
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_h_dense));
+    CUDA_CHECK(cudaFree(d_h_bp));
+    CUDA_CHECK(cudaFree(d_topk_ids));
+    CUDA_CHECK(cudaFree(d_topk_w));
+    CUDA_CHECK(cudaFree(d_num_u));
+    CUDA_CHECK(cudaFree(d_u_exp));
+    CUDA_CHECK(cudaFree(d_u_mask));
+    CUDA_CHECK(cudaFree(d_u_slot));
+    CUDA_CHECK(cudaFree(d_u_rw));
+    CUDA_CHECK(cudaFree(d_stats));
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int dev = 0;
@@ -810,6 +1155,7 @@ int main() {
     test_bitplane_w1_exact_and_conformal();
     test_permute_moe_layer(false);
     test_permute_moe_layer(true);
+    bench_gb10_wallclock_w1();
 
     std::printf("\nALL V10 BIT-PLANE W1 & MOE PERMUTE TESTS PASSED!\n");
     return 0;
