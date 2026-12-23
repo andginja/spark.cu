@@ -2828,7 +2828,7 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                     gs.conv_q_shadow = static_cast<__nv_bfloat16*>(gpu_alloc(24ULL * 3 * 128 * sizeof(__nv_bfloat16)));
                     gs.conv_k_shadow = static_cast<__nv_bfloat16*>(gpu_alloc(24ULL * 3 * 3 * 128 * sizeof(__nv_bfloat16)));
                     gs.conv_v_shadow = static_cast<__nv_bfloat16*>(gpu_alloc(24ULL * 3 * 3 * 64 * sizeof(__nv_bfloat16)));
-                    const size_t t_cap = static_cast<size_t>((s < 4) ? kMaxVerifySlots : 4);
+                    const size_t t_cap = static_cast<size_t>((s < 4) ? kMaxVerifySlots : 8);
                     const size_t b_kpost = align256(t_cap * 24ULL * 3 * 128 * sizeof(float));
                     const size_t b_vpost = align256(t_cap * 24ULL * 3 * 64 * sizeof(__nv_bfloat16));
                     const size_t b_dec   = align256(t_cap * 24ULL * sizeof(float));
@@ -3613,7 +3613,7 @@ void NemoChonkEngine::rollback_gdp_slot(int slot_id, int accepted_idx) {
     if (slot_id < 0 || slot_id >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
     if (opts_.use_gdp_v8) {
         if (slot_id >= kMaxMtpBatchSlots) return;
-        const int max_steps = (slot_id < 4) ? kMaxVerifySlots : 4;
+        const int max_steps = (slot_id < 4) ? kMaxVerifySlots : 8;
         if (accepted_idx < 0 || accepted_idx >= max_steps) throw std::runtime_error("Invalid GDP v8 rollback slot");
         const auto& rb = gdp_rb_ptrs_[slot_id];
         if (rb.d_layer_caches != nullptr && cfg_.num_gdp_layers > 0) {

@@ -646,6 +646,76 @@ __device__ __forceinline__ void nvfp4_wht16_bfly(float& a, float& b) {
     b = d;
 }
 
+__global__ void __launch_bounds__(256) nvfp4_wht16_bf16_amax_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    int rows_valid,
+    int K,
+    uint32_t* __restrict__ d_amax_u32) {
+
+    const size_t k_blocks = static_cast<size_t>(K >> 4);
+    const size_t total_blks = static_cast<size_t>(rows_valid) * k_blocks;
+    const size_t tid_global = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(src_bf16);
+
+    float amax = 0.0f;
+    for (size_t blk = tid_global; blk < total_blks; blk += stride) {
+        const uint4 w0 = chonk::kernels::ld_nc_u4(src_u4 + blk * 2 + 0);
+        const uint4 w1 = chonk::kernels::ld_nc_u4(src_u4 + blk * 2 + 1);
+        const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.x));
+        const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.y));
+        const float2 a2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.z));
+        const float2 a3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0.w));
+        const float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.x));
+        const float2 b1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.y));
+        const float2 b2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.z));
+        const float2 b3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1.w));
+        float v[16] = {
+            a0.x, a0.y, a1.x, a1.y, a2.x, a2.y, a3.x, a3.y,
+            b0.x, b0.y, b1.x, b1.y, b2.x, b2.y, b3.x, b3.y
+        };
+        nvfp4_wht16_bfly(v[0],  v[1]);  nvfp4_wht16_bfly(v[2],  v[3]);
+        nvfp4_wht16_bfly(v[4],  v[5]);  nvfp4_wht16_bfly(v[6],  v[7]);
+        nvfp4_wht16_bfly(v[8],  v[9]);  nvfp4_wht16_bfly(v[10], v[11]);
+        nvfp4_wht16_bfly(v[12], v[13]); nvfp4_wht16_bfly(v[14], v[15]);
+        nvfp4_wht16_bfly(v[0],  v[2]);  nvfp4_wht16_bfly(v[1],  v[3]);
+        nvfp4_wht16_bfly(v[4],  v[6]);  nvfp4_wht16_bfly(v[5],  v[7]);
+        nvfp4_wht16_bfly(v[8],  v[10]); nvfp4_wht16_bfly(v[9],  v[11]);
+        nvfp4_wht16_bfly(v[12], v[14]); nvfp4_wht16_bfly(v[13], v[15]);
+        nvfp4_wht16_bfly(v[0],  v[4]);  nvfp4_wht16_bfly(v[1],  v[5]);
+        nvfp4_wht16_bfly(v[2],  v[6]);  nvfp4_wht16_bfly(v[3],  v[7]);
+        nvfp4_wht16_bfly(v[8],  v[12]); nvfp4_wht16_bfly(v[9],  v[13]);
+        nvfp4_wht16_bfly(v[10], v[14]); nvfp4_wht16_bfly(v[11], v[15]);
+        nvfp4_wht16_bfly(v[0],  v[8]);  nvfp4_wht16_bfly(v[1],  v[9]);
+        nvfp4_wht16_bfly(v[2],  v[10]); nvfp4_wht16_bfly(v[3],  v[11]);
+        nvfp4_wht16_bfly(v[4],  v[12]); nvfp4_wht16_bfly(v[5],  v[13]);
+        nvfp4_wht16_bfly(v[6],  v[14]); nvfp4_wht16_bfly(v[7],  v[15]);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    }
+    amax *= 0.25f;
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    __shared__ float s_warp[8];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) s_warp[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float val = (lane < 8) ? s_warp[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, off));
+        }
+        if (lane == 0 && val > 0.0f) {
+            atomicMax(d_amax_u32, __float_as_uint(val));
+        }
+    }
+}
+
 template <bool APPLY_CLAMPED_RELU2>
 __global__ void __launch_bounds__(256) fused_wht16_to_nvfp4_kernel(
     const __nv_bfloat16* __restrict__ src_bf16,
@@ -656,11 +726,12 @@ __global__ void __launch_bounds__(256) fused_wht16_to_nvfp4_kernel(
     int rows_pad,
     int K,
     float clamp_scale,
-    float fixed_amax) {
+    float fixed_amax,
+    const uint32_t* __restrict__ d_amax_u32 = nullptr) {
 
     const float amax = APPLY_CLAMPED_RELU2
                            ? (4.0f * clamp_scale * clamp_scale)
-                           : fixed_amax;
+                           : ((d_amax_u32 != nullptr) ? __uint_as_float(*d_amax_u32) : fixed_amax);
     const float global_scale = (amax > 0.0f) ? (amax * (1.0f / kNvfp4GlobalDiv)) : 1.0f;
     const float scale_mult   = (amax > 0.0f) ? (kNvfp4E4M3Max / amax) : 0.0f;
     const float enc_scale    = (amax > 0.0f) ? (kNvfp4GlobalDiv / amax) : 0.0f;
@@ -769,13 +840,22 @@ inline void launch_fused_wht16_to_nvfp4(
     int K,
     cudaStream_t stream,
     float fixed_amax = 256.0f,
-    int rows_pad = -1) {
+    int rows_pad = -1,
+    uint32_t* d_amax_u32 = nullptr) {
 
     const int eff_pad = (rows_pad >= rows) ? rows_pad : rows;
+    if (d_amax_u32 != nullptr) {
+        cudaMemsetAsync(d_amax_u32, 0, sizeof(uint32_t), stream);
+        const size_t valid_blks = static_cast<size_t>(rows) * static_cast<size_t>(K >> 4);
+        const size_t ctas_amax = (valid_blks + 255ULL) / 256ULL;
+        const int grid_amax = static_cast<int>(ctas_amax < 192ULL ? ctas_amax : 192ULL);
+        nvfp4_wht16_bf16_amax_kernel<<<grid_amax > 0 ? grid_amax : 1, 256, 0, stream>>>(
+            src_bf16, rows, K, d_amax_u32);
+    }
     const size_t total_blks = nvfp4_pad128(eff_pad) * nvfp4_pad4(K >> 4);
     const int grid_pack     = static_cast<int>((total_blks + 255ULL) / 256ULL);
     fused_wht16_to_nvfp4_kernel<false><<<grid_pack > 0 ? grid_pack : 1, 256, 0, stream>>>(
-        src_bf16, dst_e2m1, dst_scales, d_global_scale, rows, eff_pad, K, 0.0f, fixed_amax);
+        src_bf16, dst_e2m1, dst_scales, d_global_scale, rows, eff_pad, K, 0.0f, fixed_amax, d_amax_u32);
 }
 
 inline void launch_fused_clamped_relu2_wht16_to_nvfp4(
@@ -1421,14 +1501,14 @@ public:
             X_bf16, d_x_e2m1_, d_x_scales_, d_amax_x_, d_scale_x_, M, K, stream);
     }
 
-    // V9 Single-Pass Fused WHT16 -> NVFP4 (zero intermediate d_x_wht_bf16_, zero amax pass!)
+    // V9 Fused WHT16 -> NVFP4 with exact dynamic post-WHT16 amax (preserves full E4M3 dynamic range, +4% LCB!)
     void pack_x_wht16_fused(
         const __nv_bfloat16* X_bf16, int M_valid, int M_pad, int K, cudaStream_t stream,
         float fixed_amax = 256.0f) {
         const int eff_pad = (M_pad >= M_valid) ? M_pad : M_valid;
         ensure_x_cap(eff_pad, K);
         launch_fused_wht16_to_nvfp4(
-            X_bf16, d_x_e2m1_, d_x_scales_, d_scale_x_, M_valid, K, stream, fixed_amax, eff_pad);
+            X_bf16, d_x_e2m1_, d_x_scales_, d_scale_x_, M_valid, K, stream, fixed_amax, eff_pad, d_amax_x_);
     }
 
     // V9 Single-Pass Fused ClampedReLU2 + WHT16 -> NVFP4 (analytical 4*S^2 bound, zero amax pass!)

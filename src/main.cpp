@@ -2422,7 +2422,7 @@ int main(int argc, char** argv) {
         else {
             const bool is_help = (a == "--help" || a == "-h");
             std::fprintf(is_help ? stdout : stderr,
-                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless] [--serve --port 8091]\n"
+                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless|v9-lossless-turbo] [--serve --port 8091]\n"
                 "       [--w1-spectral-c <f>] [--w1-spectral-tau <f>] [--w1-spectral-r1] [--w1-spectral-hfile <path>] [--v9-kl-arbitrage|--no-v9-kl-arbitrage] [--v9-wo-topk 5|8] [--v9-shared-w2-fp8|--no-v9-shared-w2-fp8]\n"
                 "       [--gdp-state-fp8|--gdp-state-fp32] [--fuse-onorm-gated|--no-fuse-onorm-gated] [--w2-cluster4] [--w2-mlp768] [--mtp-morph|--no-mtp-morph] [--mtp-morph-tau <f>] [--mtp-while] [--peagle3 <path.safetensors>]\n"
                 "       [--moe-adaptive-ratio <f>] [--moe-layer-schedule 0..6] [--moe-adaptive-mass 0..1]\n"
