@@ -1328,6 +1328,58 @@ public:
         }
 
         // ====================================================================
+        // V10 Pillar 1 Fast Path 1A-V10: 2L Pretrained-DFlash-MTP + 9.85 MiB L2 DSpark!
+        // ====================================================================
+        if (B == 1 && eng_.dflash_v10_loaded()) {
+            const auto& sd = active_slots[0];
+            auto& ss = slots_[sd.slot_id];
+            const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+            const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
+            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
+                sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
+                max_rem >= 2 && kv_avail >= 4) {
+                int m_ver = 0;
+                int32_t verify_toks[kMaxV] = {};
+                int32_t target_toks[kMaxV] = {};
+                eng_.step_dflash_v10_c1(
+                    sd.slot_id, ss.sync_toks, ss.n_sync, sd.last_token,
+                    sd.kv_pos, ss.mtp_pos, ss.allow_shortlist,
+                    &m_ver, verify_toks, target_toks);
+
+                const int k_drafted = std::max(0, m_ver - 1);
+                int n_acc = 0;
+                while (n_acc < k_drafted && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
+                int32_t emitted[kMaxV] = {};
+                for (int j = 0; j < n_acc; ++j) emitted[j] = verify_toks[j + 1];
+                emitted[n_acc] = target_toks[n_acc];
+
+                int n_emit = std::min(n_acc + 1, max_rem);
+                for (int j = 0; j < n_emit; ++j) {
+                    if (emitted[j] == eos_id) { n_emit = j + 1; break; }
+                }
+                eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, m_ver);
+                ss.mtp_pos += ss.n_sync;
+                for (int j = 0; j < n_emit; ++j) {
+                    ss.processed_tokens.push_back(verify_toks[j]);
+                    ss.sync_toks[j] = emitted[j];
+                    if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
+                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                }
+                ss.n_sync = n_emit;
+
+                chonk::BatchStepOutput bo;
+                bo.slot_id = sd.slot_id;
+                bo.token_id = emitted[0];
+                bo.mtp_proposed = k_drafted;
+                bo.mtp_accepted = std::min(n_acc, n_emit - 1);
+                bo.num_extra_tokens = n_emit - 1;
+                for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
+                results[0] = bo;
+                return results;
+            }
+        }
+
+        // ====================================================================
         // V9 Wave A4 Fast Path 1A: 100% L2-Pinned P-EAGLE-3 / AR-EAGLE-3 Drafter!
         // ====================================================================
         if (B == 1 && eng_.peagle3_loaded()) {
@@ -1569,6 +1621,69 @@ public:
                 bo.slot_id = sd.slot_id;
                 bo.token_id = emitted[0];
                 bo.mtp_proposed = (tree_n == 6) ? 4 : 3;
+                bo.mtp_accepted = std::min(n_acc, n_emit - 1);
+                bo.num_extra_tokens = n_emit - 1;
+                for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
+                results[0] = bo;
+                return results;
+            }
+        }
+
+        // ====================================================================
+        // V10 Pillar 4 Fast Path 2A-Bushy: 1-Graph Exact T>0 Bushy Stochastic Tree-5 (Block+SpecTr-WOR!)
+        //   Topology: 0 -> {1:a0, 2:b0, 3:c0}, 1:a0 -> 4:a1 (M=5, ONLY 1 extra MTP draft step, 0.0000 KL!)
+        // ====================================================================
+        if (B == 1 && mtp_depth_ >= 3 && eng_.options().load_mtp && eng_.options().use_gpu_leviathan &&
+            eng_.options().bushy_tree5) {
+            const auto& sd = active_slots[0];
+            auto& ss = slots_[sd.slot_id];
+            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature > 0.0f &&
+                sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
+                sd.kv_pos + 5 < eng_.options().max_seq_len &&
+                ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
+                const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
+                int32_t verify_toks[5] = {};
+                int32_t emitted[4] = {};
+                int32_t commit_idx[3] = {0, -1, -1};
+                uint32_t accepted_path = 0u;
+                const uint64_t rseed = ss.rng();
+                const int n_acc = eng_.step_mtp_bushy_tree5_c1_sample_gpu(
+                    sd.slot_id, ss.sync_toks, ss.n_sync, sd.last_token,
+                    sd.kv_pos, ss.mtp_pos, ss.allow_shortlist,
+                    rseed, static_cast<uint32_t>(sd.kv_pos),
+                    sd.sampling.temperature, sd.sampling.min_p, sd.sampling.top_p, sd.sampling.top_k,
+                    verify_toks, emitted, commit_idx, &accepted_path);
+
+                int n_emit = std::min(n_acc + 1, max_rem);
+                for (int j = 0; j < n_emit; ++j) {
+                    if (emitted[j] == eos_id) { n_emit = j + 1; break; }
+                }
+                const int win_node = (n_emit >= 1 && commit_idx[n_emit - 1] >= 0) ? commit_idx[n_emit - 1] : 0;
+                // Truncate accepted_path to n_emit nibbles if clamped by max_rem/EOS
+                const uint32_t trunc_mask = (n_emit >= 3) ? 0xFFFu : ((n_emit == 2) ? 0xFFu : 0xFu);
+                const uint32_t eff_path = accepted_path & trunc_mask;
+                eng_.commit_gdp_tree_slot(sd.slot_id, n_emit, eff_path, win_node, 5);
+                if (n_emit == 2 && commit_idx[1] > 1) {
+                    // Winning branch is b0 (node 2) or c0 (node 3) -> compact into slot 1!
+                    eng_.compact_tree_alt_branch_slot(sd.slot_id, sd.kv_pos, 1, commit_idx[1], 1);
+                } else if (n_emit == 3 && commit_idx[2] == 4) {
+                    // Winning path is 0 -> 1(a0) -> 4(a1) -> node 0 & 1 are contiguous, compact node 4 into slot 2!
+                    eng_.compact_tree_alt_branch_slot(sd.slot_id, sd.kv_pos, 1, 4, 2);
+                }
+                ss.mtp_pos += ss.n_sync;
+                for (int j = 0; j < n_emit; ++j) {
+                    const int node_j = (commit_idx[j] >= 0) ? commit_idx[j] : 0;
+                    ss.processed_tokens.push_back(verify_toks[node_j]);
+                    ss.sync_toks[j] = emitted[j];
+                    if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
+                    if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
+                }
+                ss.n_sync = n_emit;
+
+                chonk::BatchStepOutput bo;
+                bo.slot_id = sd.slot_id;
+                bo.token_id = emitted[0];
+                bo.mtp_proposed = 2;
                 bo.mtp_accepted = std::min(n_acc, n_emit - 1);
                 bo.num_extra_tokens = n_emit - 1;
                 for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
@@ -1876,13 +1991,13 @@ public:
             }
         }
 
-        // Check if all active slots can run Batched 1-Graph MTP together (B = 1..8)
-        // B = 1..4 supports up to k_draft=3 (M_ver<=16); B = 5..8 uses k_draft=1 (M_ver<=16);
-        // B = 9..64 (C16/C32/C64) runs step_m1_batch (436+ tok/s C16, 650+ tok/s C32, zero wasted spec tokens!)
+        // Check if all active slots can run Batched 1-Graph MTP together (B = 1..batch_mtp_max_b, up to 16/32!)
+        // B = 1..4 supports up to k_draft=3 (M_ver<=16); B = 5..batch_mtp_max_b uses k_draft=1 (B=16 -> M_ver=32 on w2_mlp768_det!)
         const int k_draft = (B >= 5) ? 1 : ((B >= 3 && eng_.options().batch_mtp_depth >= 1 && eng_.options().batch_mtp_depth <= 3)
                                 ? eng_.options().batch_mtp_depth : 3);
         const int sync_stride = (B >= 5) ? 2 : ((B >= 3 && k_draft < 3) ? (k_draft + 1) : 4);
-        bool all_mtp = (B <= 8 && mtp_depth_ >= 3 && eng_.options().load_mtp);
+        const int max_mtp_b = std::max(1, std::min(eng_.options().batch_mtp_max_b, kMaxMtpB));
+        bool all_mtp = (B <= max_mtp_b && mtp_depth_ >= 3 && eng_.options().load_mtp);
         for (int b = 0; b < B; ++b) {
             const auto& sd = active_slots[b];
             // V9 Wave A3: Keep force_close_think per-slot WITHOUT kicking the entire batch out of step_mtp_batch!
@@ -2207,6 +2322,19 @@ int main(int argc, char** argv) {
     bool set_mtp_morph_tau = false; float val_mtp_morph_tau = 0.437f;
     bool set_mtp_while = false; bool val_mtp_while = false;
     bool set_peagle3 = false; std::string val_peagle3;
+    // V10 CLI overrides (preserved across --preset!)
+    bool set_w1_bp_c = false; float val_w1_bp_c = 0.0f;
+    bool set_w1_bp_csign = false; float val_w1_bp_csign = 0.0f;
+    bool set_w1_bp_inplace = false; bool val_w1_bp_inplace = false;
+    bool set_gdp_fp16 = false; bool val_gdp_fp16 = false;
+    bool set_shared_w2_v10 = false; bool val_shared_w2_v10 = false;
+    bool set_w2_mlp768_det = false; bool val_w2_mlp768_det = false;
+    bool set_bushy_tree5 = false; bool val_bushy_tree5 = false;
+    bool set_bushy_draft_inv_t = false; float val_bushy_draft_inv_t = 0.0f;
+    bool set_dosa_v10 = false; bool val_dosa_v10 = false;
+    bool set_prefill_sp24 = false; bool val_prefill_sp24 = false;
+    bool set_dflash_v10 = false; std::string val_dflash_v10;
+    bool set_batch_mtp_max_b = false; int val_batch_mtp_max_b = 8;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2217,7 +2345,21 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_ids = parse_csv_ints(argv[++i]);
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (a == "--mtp" && i + 1 < argc) { mtp_depth = std::stoi(argv[++i]); set_mtp = true; }
-        else if (a == "--batch-mtp" && i + 1 < argc) opts.batch_mtp_depth = std::stoi(argv[++i]);
+        else if (a == "--batch-mtp" && i + 1 < argc) {
+            int bm = std::stoi(argv[++i]);
+            if (bm >= 4) {
+                opts.batch_mtp_max_b = std::min(bm, chonk::NemoChonkEngine::kMaxMtpBatchSlots);
+                set_batch_mtp_max_b = true;
+                val_batch_mtp_max_b = opts.batch_mtp_max_b;
+            } else {
+                opts.batch_mtp_depth = bm;
+            }
+        }
+        else if (a == "--batch-mtp-max-b" && i + 1 < argc) {
+            opts.batch_mtp_max_b = std::max(1, std::min(std::stoi(argv[++i]), chonk::NemoChonkEngine::kMaxMtpBatchSlots));
+            set_batch_mtp_max_b = true;
+            val_batch_mtp_max_b = opts.batch_mtp_max_b;
+        }
         else if (a == "--max-batch" && i + 1 < argc) max_batch = std::stoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc) temperature = std::stof(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc) opts.max_seq_len = std::stoi(argv[++i]);
@@ -2291,7 +2433,37 @@ int main(int argc, char** argv) {
             if (set_mtp_morph_tau) opts.mtp_morph_tau = val_mtp_morph_tau;
             if (set_mtp_while) opts.mtp_while = val_mtp_while;
             if (set_peagle3) opts.peagle3_path = val_peagle3;
+            if (set_w1_bp_c) opts.w1_bitplane_c = val_w1_bp_c;
+            if (set_w1_bp_csign) opts.w1_bitplane_csign = val_w1_bp_csign;
+            if (set_w1_bp_inplace) opts.w1_bitplane_inplace = val_w1_bp_inplace;
+            if (set_gdp_fp16) { opts.gdp_state_fp16 = val_gdp_fp16; if (val_gdp_fp16) opts.gdp_state_fp8 = false; }
+            if (set_shared_w2_v10) opts.shared_w2_sparse_v10 = val_shared_w2_v10;
+            if (set_w2_mlp768_det) opts.w2_mlp768_det = val_w2_mlp768_det;
+            if (set_bushy_tree5) opts.bushy_tree5 = val_bushy_tree5;
+            if (set_bushy_draft_inv_t) opts.bushy_draft_inv_temp = val_bushy_draft_inv_t;
+            if (set_dosa_v10) opts.dosa_v10 = val_dosa_v10;
+            if (set_prefill_sp24) opts.prefill_sp24 = val_prefill_sp24;
+            if (set_dflash_v10) opts.dflash_v10_path = val_dflash_v10;
+            if (set_batch_mtp_max_b) opts.batch_mtp_max_b = val_batch_mtp_max_b;
         }
+        else if (a == "--w1-bitplane-c" && i + 1 < argc) { opts.w1_bitplane_c = std::stof(argv[++i]); set_w1_bp_c = true; val_w1_bp_c = opts.w1_bitplane_c; }
+        else if (a == "--w1-bitplane-csign" && i + 1 < argc) { opts.w1_bitplane_csign = std::stof(argv[++i]); set_w1_bp_csign = true; val_w1_bp_csign = opts.w1_bitplane_csign; }
+        else if (a == "--w1-bitplane-inplace") { opts.w1_bitplane_inplace = true; set_w1_bp_inplace = true; val_w1_bp_inplace = true; }
+        else if (a == "--no-w1-bitplane-inplace") { opts.w1_bitplane_inplace = false; set_w1_bp_inplace = true; val_w1_bp_inplace = false; }
+        else if (a == "--gdp-state-fp16") { opts.gdp_state_fp16 = true; opts.gdp_state_fp8 = false; set_gdp_fp16 = true; val_gdp_fp16 = true; set_gdp_fp8 = true; val_gdp_fp8 = false; }
+        else if (a == "--no-gdp-state-fp16") { opts.gdp_state_fp16 = false; set_gdp_fp16 = true; val_gdp_fp16 = false; }
+        else if (a == "--shared-w2-sparse-v10") { opts.shared_w2_sparse_v10 = true; set_shared_w2_v10 = true; val_shared_w2_v10 = true; }
+        else if (a == "--no-shared-w2-sparse-v10") { opts.shared_w2_sparse_v10 = false; set_shared_w2_v10 = true; val_shared_w2_v10 = false; }
+        else if (a == "--w2-mlp768-det") { opts.w2_mlp768_det = true; set_w2_mlp768_det = true; val_w2_mlp768_det = true; }
+        else if (a == "--no-w2-mlp768-det") { opts.w2_mlp768_det = false; set_w2_mlp768_det = true; val_w2_mlp768_det = false; }
+        else if (a == "--bushy-tree5") { opts.bushy_tree5 = true; set_bushy_tree5 = true; val_bushy_tree5 = true; }
+        else if (a == "--no-bushy-tree5") { opts.bushy_tree5 = false; set_bushy_tree5 = true; val_bushy_tree5 = false; }
+        else if (a == "--bushy-draft-inv-temp" && i + 1 < argc) { opts.bushy_draft_inv_temp = std::stof(argv[++i]); set_bushy_draft_inv_t = true; val_bushy_draft_inv_t = opts.bushy_draft_inv_temp; }
+        else if (a == "--dosa-v10") { opts.dosa_v10 = true; set_dosa_v10 = true; val_dosa_v10 = true; }
+        else if (a == "--no-dosa-v10") { opts.dosa_v10 = false; set_dosa_v10 = true; val_dosa_v10 = false; }
+        else if (a == "--prefill-sp24") { opts.prefill_sp24 = true; set_prefill_sp24 = true; val_prefill_sp24 = true; }
+        else if (a == "--no-prefill-sp24") { opts.prefill_sp24 = false; set_prefill_sp24 = true; val_prefill_sp24 = false; }
+        else if (a == "--dflash-v10" && i + 1 < argc) { opts.dflash_v10_path = argv[++i]; set_dflash_v10 = true; val_dflash_v10 = opts.dflash_v10_path; }
         else if (a == "--w1-spectral-c" && i + 1 < argc) { opts.w1_spectral_c = std::stof(argv[++i]); set_w1_spec_c = true; val_w1_spec_c = opts.w1_spectral_c; }
         else if (a == "--w1-spectral-tau" && i + 1 < argc) { opts.w1_spectral_tau = std::stof(argv[++i]); set_w1_spec_tau = true; val_w1_spec_tau = opts.w1_spectral_tau; }
         else if (a == "--w1-spectral-r1") { opts.w1_spectral_r1 = true; set_w1_spec_r1 = true; val_w1_spec_r1 = true; }
@@ -2303,8 +2475,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-v9-shared-w2-fp8") { opts.v9_shared_w2_fp8 = false; set_v9_sh_w2_fp8 = true; val_v9_sh_w2_fp8 = false; }
         else if (a == "--moe-adaptive-ratio" && i + 1 < argc) { opts.moe_adaptive_ratio = std::stof(argv[++i]); set_moe_ratio = true; val_moe_ratio = opts.moe_adaptive_ratio; }
         else if (a == "--moe-adaptive-mass" && i + 1 < argc) { opts.moe_mass_thresh = std::stof(argv[++i]); set_moe_mass = true; val_moe_mass = opts.moe_mass_thresh; }
-        else if (a == "--gdp-state-fp8") { opts.gdp_state_fp8 = true; set_gdp_fp8 = true; val_gdp_fp8 = true; }
-        else if (a == "--gdp-state-fp32") { opts.gdp_state_fp8 = false; set_gdp_fp8 = true; val_gdp_fp8 = false; }
+        else if (a == "--gdp-state-fp8") { opts.gdp_state_fp8 = true; opts.gdp_state_fp16 = false; set_gdp_fp8 = true; val_gdp_fp8 = true; set_gdp_fp16 = true; val_gdp_fp16 = false; }
+        else if (a == "--gdp-state-fp32") { opts.gdp_state_fp8 = false; opts.gdp_state_fp16 = false; set_gdp_fp8 = true; val_gdp_fp8 = false; set_gdp_fp16 = true; val_gdp_fp16 = false; }
         else if (a == "--fuse-onorm-gated") { opts.fuse_onorm_gated = true; set_fuse_onorm = true; val_fuse_onorm = true; }
         else if (a == "--no-fuse-onorm-gated") { opts.fuse_onorm_gated = false; set_fuse_onorm = true; val_fuse_onorm = false; }
         else if (a == "--w2-cluster4") { opts.w2_cluster4 = true; set_w2_cluster4 = true; val_w2_cluster4 = true; }
@@ -2422,7 +2594,9 @@ int main(int argc, char** argv) {
         else {
             const bool is_help = (a == "--help" || a == "-h");
             std::fprintf(is_help ? stdout : stderr,
-                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless|v9-lossless-turbo] [--serve --port 8091]\n"
+                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless|v9-lossless-turbo|v10-exact|v10-lossless] [--serve --port 8091]\n"
+                "       [--w1-bitplane-c <f>] [--w1-bitplane-csign <f>] [--w1-bitplane-inplace] [--gdp-state-fp16] [--shared-w2-sparse-v10] [--w2-mlp768-det]\n"
+                "       [--bushy-tree5] [--bushy-draft-inv-temp <f>] [--dosa-v10] [--prefill-sp24] [--dflash-v10 <path.safetensors>] [--batch-mtp 1..16]\n"
                 "       [--w1-spectral-c <f>] [--w1-spectral-tau <f>] [--w1-spectral-r1] [--w1-spectral-hfile <path>] [--v9-kl-arbitrage|--no-v9-kl-arbitrage] [--v9-wo-topk 5|8] [--v9-shared-w2-fp8|--no-v9-shared-w2-fp8]\n"
                 "       [--gdp-state-fp8|--gdp-state-fp32] [--fuse-onorm-gated|--no-fuse-onorm-gated] [--w2-cluster4] [--w2-mlp768] [--mtp-morph|--no-mtp-morph] [--mtp-morph-tau <f>] [--mtp-while] [--peagle3 <path.safetensors>]\n"
                 "       [--moe-adaptive-ratio <f>] [--moe-layer-schedule 0..6] [--moe-adaptive-mass 0..1]\n"
@@ -2445,7 +2619,7 @@ int main(int argc, char** argv) {
     }
 
     if (!set_mtp && mtp_depth == 0) {
-        if (opts.v9_kl_arbitrage || opts.gdp_state_fp8) {
+        if (opts.v9_kl_arbitrage || opts.gdp_state_fp8 || opts.gdp_state_fp16) {
             mtp_depth = 4;
         } else if (opts.spec_tree_nodes >= 5 || opts.max_mtp_depth >= 2 || opts.mtp_morph || opts.mtp_while) {
             mtp_depth = 3;
@@ -2610,16 +2784,16 @@ int main(int argc, char** argv) {
             std::string serr;
             int bound = server.start(&serr);
             if (bound <= 0) { sched.stop(); throw std::runtime_error("HttpServer start failed: " + serr); }
-            std::printf("[spark.cu v9] Serving %s on http://%s:%d\n"
-                        "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, morph=%d(tau=%.2f), while=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=K31:%d) | PEagle3=%d(B=%d,ar=%d) | DFlash2=%d(B=%d,%s) | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
+            std::printf("[spark.cu v10] Serving %s on http://%s:%d\n"
+                        "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, morph=%d(tau=%.2f), while=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=K31:%d, bmtp_max=%d) | PEagle3=%d(B=%d,ar=%d) | DFlash2=%d(B=%d,%s) | DFlashV10=%d | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
                         "  Weights : gdp=%s(wo_fp8=%d,kl_arb=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.3f,ratio=%.3f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
-                        "  V9      : w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
+                        "  V9/V10  : w1_bp_c=%.2f(cs=%.2f,inp=%d) gdp_fp16=%d sh_w2_v10=%d w2_det=%d bushy5=%d dosa10=%d sp24=%d | w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
                         "  Features: vision=%d(fp8=%d) | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
                         "  Endpoints: /v1/chat/completions, /v1/messages, /v1/models, /health, /metrics\n",
                         model_id.c_str(), host.c_str(), bound,
-                        sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), int(opts.mtp_morph), opts.mtp_morph_tau, int(opts.mtp_while), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup),
+                        sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), int(opts.mtp_morph), opts.mtp_morph_tau, int(opts.mtp_while), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup), opts.batch_mtp_max_b,
                         int(eng.peagle3_loaded()), eng.peagle3_block_size(), int(eng.peagle3_is_ar()),
-                        int(eng.dflash_loaded()), eng.dflash_block_size(), weight_dtype_str(opts.quant_dflash),
+                        int(eng.dflash_loaded()), eng.dflash_block_size(), weight_dtype_str(opts.quant_dflash), int(eng.dflash_v10_loaded()),
                         opts.max_seq_len, eng.kv_pool_total_tokens(), opts.prefix_cache_slots,
                         weight_dtype_str(opts.quant_gdp), int(opts.keep_gdp_wo_fp8), int(opts.v9_kl_arbitrage), weight_dtype_str(opts.quant_dsa), weight_dtype_str(opts.quant_shared),
                         weight_dtype_str(opts.quant_dense), weight_dtype_str(opts.quant_latent),
@@ -2627,6 +2801,7 @@ int main(int argc, char** argv) {
                         weight_dtype_str(opts.quant_mtp), moe_quant_mode_str(opts.mtp_moe_quant), opts.mtp_moe_k, int(opts.mtp_fp8_kv),
                         moe_quant_mode_str(opts.quant_moe), opts.moe_k_min, opts.moe_k_schedule, opts.moe_mass_thresh, opts.moe_adaptive_ratio, int(opts.dual_stream_moe), int(opts.use_mxfp4_s2), int(opts.keep_mxfp4_prefill),
                         int(opts.draft_head), opts.draft_vocab_size,
+                        opts.w1_bitplane_c, opts.w1_bitplane_csign, int(opts.w1_bitplane_inplace), int(opts.gdp_state_fp16), int(opts.shared_w2_sparse_v10), int(opts.w2_mlp768_det), int(opts.bushy_tree5), int(opts.dosa_v10), int(opts.prefill_sp24),
                         opts.w1_spectral_c, opts.w1_spectral_tau, int(opts.w1_spectral_r1), opts.v9_kl_arb_wo_topk, int(opts.gdp_state_fp8), int(opts.fuse_onorm_gated), int(opts.w2_cluster4), int(opts.w2_mlp768),
                         int(opts.use_sparse_w2), opts.relu2_tau, int(opts.use_gdp_v8), int(opts.enable_pdl), int(opts.use_prefill_v8), int(opts.use_dsa_v8), int(opts.use_vmm_kv), int(opts.use_mtp_kv_refresh), int(opts.use_gpu_leviathan),
                         int(opts.use_fp8_prefill), int(opts.use_nvfp4_prefill), int(opts.use_w4a4_moe_prefill),
