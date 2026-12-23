@@ -42,12 +42,14 @@ public:
         plans_by_seed_[seed] = std::move(seq);
     }
 
+    static constexpr size_t kImageExtraTokens = 200;
+
     int32_t max_batch_size() const override { return max_batch_; }
 
     PrefillResult prefill_slot(int32_t slot_id,
                                const std::vector<int32_t>& prompt_ids,
                                const SamplingParams& sampling,
-                               const std::vector<ImageAttachment>& /*images*/) override {
+                               const std::vector<ImageAttachment>& images) override {
         std::lock_guard<std::mutex> lk(mu_);
         auto& s = slots_[static_cast<size_t>(slot_id)];
         s.in_use = true;
@@ -80,6 +82,10 @@ public:
         pr.cached_prefix_tokens = cached;
         pr.prefill_ms = 1.0;
         pr.first_token = s.tokens_to_emit.empty() ? 2 : s.tokens_to_emit[s.cursor++];
+        // Like the GPU backend: every image grows the prompt once its placeholder is expanded.
+        if (!images.empty()) {
+            pr.prompt_tokens = static_cast<int32_t>(prompt_ids.size() + images.size() * kImageExtraTokens);
+        }
         pr.ok = true;
         ++prefill_calls_;
         return pr;
@@ -100,6 +106,7 @@ public:
         std::vector<BatchStepOutput> outs;
         outs.reserve(active_slots.size());
         for (const auto& desc : active_slots) {
+            kv_pos_seen_.push_back(desc.kv_pos);
             if (desc.think_end_logit_bias > 0.0f) {
                 biases_seen_.push_back(desc.think_end_logit_bias);
             }
@@ -153,6 +160,10 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return biases_seen_;
     }
+    std::vector<int32_t> kv_pos_seen() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return kv_pos_seen_;
+    }
     int32_t force_close_seen() const {
         std::lock_guard<std::mutex> lk(mu_);
         return force_close_seen_;
@@ -173,6 +184,7 @@ private:
     int32_t step_calls_ = 0;
     std::vector<int32_t> batch_sizes_seen_;
     std::vector<float> biases_seen_;
+    std::vector<int32_t> kv_pos_seen_;
 };
 
 static std::string raw_http_call(int port, const std::string& raw_req) {
@@ -260,6 +272,31 @@ int main(int argc, char** argv) {
         std::printf("[PASS] 4 concurrent streaming requests (peak batch=4, exact token fidelity, prefix cache=%llu)\n",
                     static_cast<unsigned long long>(sst.total_cached_prefix_tokens));
     }
+
+    // 1b. Image prompts: decode starts at the expanded prompt length, text prompts at prompt_ids.size()
+    for (const size_t n_img : {size_t{0}, size_t{1}, size_t{2}}) {
+        MockBatchBackend backend(1, 0);
+        SchedulerConfig cfg;
+        cfg.max_batch = 1;
+        ContinuousBatchScheduler sched(backend, cfg);
+        sched.start();
+        backend.set_plan_for_seed(7, {2000, 2001, 2002, 2});
+        ScheduledRequest req;
+        req.request_id = "req-img";
+        req.prompt_ids = {1, 3, 10, 13, 1001, 4};
+        req.images.resize(n_img);
+        req.sampling.seed = 7;
+        req.sampling.max_tokens = 16;
+        GenerationStats st;
+        sched.submit_and_stream(std::move(req), [](int32_t) { return true; }, st);
+        sched.stop();
+        const int32_t want = static_cast<int32_t>(6 + n_img * MockBatchBackend::kImageExtraTokens);
+        const auto pos = backend.kv_pos_seen();
+        CHECK(pos.size() == 3);
+        for (size_t i = 0; i < pos.size(); ++i) CHECK(pos[i] == want + static_cast<int32_t>(i));
+        CHECK(st.prompt_tokens == want);
+    }
+    std::printf("[PASS] Decode position follows the expanded length of image prompts\n");
 
     // 2. Interleaved admission & completion: 8 queued requests (mix of short & long) on MAX_BATCH=4
     {
