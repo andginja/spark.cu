@@ -1426,7 +1426,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         record_metrics(stats);
 
         if (!stats.error.empty()) {
-            send_anthropic_error(fd, 500, "Internal Server Error", "server_error", stats.error);
+            send_anthropic_error(fd, 500, "Internal Server Error", "api_error", stats.error);
             return;
         }
 
@@ -1565,7 +1565,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     if (!stats.error.empty()) {
         if (client_ok) {
             std::string err_payload =
-                "{\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":" +
+                "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":" +
                 json_quote(stats.error) + "}}";
             send_anthropic_sse(fd, "error", err_payload);
         }
