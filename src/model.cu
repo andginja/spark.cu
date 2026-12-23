@@ -7038,11 +7038,11 @@ void NemoChonkEngine::run_dsa(
                     const int sp_pos = kv_pos + T_dense + t0;
                     const int max_pos_end = sp_pos + bt;
                     const int score_stride = std::min(opts_.max_seq_len, (max_pos_end + 15) & ~15);
-                    dim3 sgrid((max_pos_end + 63) / 64, (bt + 31) / 32);
+                    dim3 sgrid((max_pos_end + 63) / 64, (bt + 63) / 64);
                     // Floor must be a true -FLT_MAX: a higher floor overestimates negative
                     // blocks and defeats the shortlist pruning.
                     launch_dsa_fill_float(d_idx_blockmax_, bt * bm_stride, -3.402823466e+38f, stream_);
-                    dsa_indexer_score_tc_prefill_kernel<32><<<sgrid, 256, 0, stream_>>>(
+                    dsa_indexer_score_tc_prefill_kernel<64><<<sgrid, 512, 0, stream_>>>(
                         d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512,
                         d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
                         st.idx_k_fp8, st.idx_k_scale,
@@ -7169,9 +7169,9 @@ void NemoChonkEngine::run_dsa(
                 if (max_pos_end_all > cfg_.dsa.topk) {
                     if (bt >= 16) {
                         // TC indexer works on paged KV too: resolve pages while staging the K tile.
-                        dim3 sgrid((cur_end + 63) / 64, (bt + 31) / 32);
+                        dim3 sgrid((cur_end + 63) / 64, (bt + 63) / 64);
                         launch_dsa_fill_float(d_idx_blockmax_, bt * bm_stride, -3.402823466e+38f, stream_);
-                        dsa_indexer_score_tc_prefill_kernel<32><<<sgrid, 256, 0, stream_>>>(
+                        dsa_indexer_score_tc_prefill_kernel<64><<<sgrid, 512, 0, stream_>>>(
                             d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
                             d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
                             st.idx_k_fp8, st.idx_k_scale,
@@ -7298,9 +7298,9 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
                 const int sp_pos = kv_pos + T_dense + t0;
                 const int max_pos_end = sp_pos + bt;
                 const int score_stride = std::min(opts_.max_seq_len, (max_pos_end + 15) & ~15);
-                dim3 sgrid((max_pos_end + 63) / 64, (bt + 31) / 32);
+                dim3 sgrid((max_pos_end + 63) / 64, (bt + 63) / 64);
                 launch_dsa_fill_float(d_idx_blockmax_, bt * bm_stride, -3.402823466e+38f, s);
-                dsa_indexer_score_tc_prefill_kernel<32><<<sgrid, 256, 0, s>>>(
+                dsa_indexer_score_tc_prefill_kernel<64><<<sgrid, 512, 0, s>>>(
                     d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512,
                     d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
                     st.idx_k_fp8, st.idx_k_scale,
@@ -7337,9 +7337,9 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
         const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
         if (max_pos_end_all > cfg_.dsa.topk) {
             if (bt >= 16) {
-                dim3 sgrid((cur_end + 63) / 64, (bt + 31) / 32);
+                dim3 sgrid((cur_end + 63) / 64, (bt + 63) / 64);
                 launch_dsa_fill_float(d_idx_blockmax_, bt * bm_stride, -3.402823466e+38f, s);
-                dsa_indexer_score_tc_prefill_kernel<32><<<sgrid, 256, 0, s>>>(
+                dsa_indexer_score_tc_prefill_kernel<64><<<sgrid, 512, 0, s>>>(
                     d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
                     d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
                     st.idx_k_fp8, st.idx_k_scale,

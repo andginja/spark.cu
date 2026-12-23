@@ -73,29 +73,61 @@ void run_select_case(int seq_len, int pos_start, int n_rows, int kind, Rng& rng)
 
     float *d_scores = nullptr, *d_bounds = nullptr;
     int32_t *d_out_old = nullptr, *d_out_new = nullptr, *d_len_old = nullptr, *d_len_new = nullptr;
+    int32_t *d_out_fast = nullptr, *d_len_fast = nullptr;
     CHECK(cudaMalloc(&d_scores, h_scores.size() * 4) == cudaSuccess);
     CHECK(cudaMalloc(&d_bounds, h_bounds.size() * 4) == cudaSuccess);
     CHECK(cudaMalloc(&d_out_old, static_cast<size_t>(n_rows) * kTopk * 4) == cudaSuccess);
     CHECK(cudaMalloc(&d_out_new, static_cast<size_t>(n_rows) * kTopk * 4) == cudaSuccess);
     CHECK(cudaMalloc(&d_len_old, n_rows * 4) == cudaSuccess);
     CHECK(cudaMalloc(&d_len_new, n_rows * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&d_out_fast, static_cast<size_t>(n_rows) * kTopk * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&d_len_fast, n_rows * 4) == cudaSuccess);
     CHECK(cudaMemcpy(d_scores, h_scores.data(), h_scores.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
     CHECK(cudaMemcpy(d_bounds, h_bounds.data(), h_bounds.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
     CHECK(cudaMemset(d_out_old, 0xFF, static_cast<size_t>(n_rows) * kTopk * 4) == cudaSuccess);
     CHECK(cudaMemset(d_out_new, 0xFF, static_cast<size_t>(n_rows) * kTopk * 4) == cudaSuccess);
+    CHECK(cudaMemset(d_out_fast, 0xFF, static_cast<size_t>(n_rows) * kTopk * 4) == cudaSuccess);
 
     dsa_indexer_select_topk_kernel<<<n_rows, 256>>>(
         d_scores, d_out_old, d_len_old, pos_start, stride, kTopk, n_rows);
     dsa_indexer_select_topk_shortlist_kernel<<<n_rows, 256>>>(
         d_scores, d_bounds, n_blocks, d_out_new, d_len_new, pos_start, stride, kTopk, n_rows);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    dsa_indexer_select_topk_fast_kernel<<<n_rows, 256>>>(
+        d_scores, d_out_fast, d_len_fast, pos_start, stride, kTopk, n_rows);
+    { cudaError_t e = cudaDeviceSynchronize();
+      if (e != cudaSuccess) std::fprintf(stderr, "SYNC FAIL case seq=%d pos=%d rows=%d: %s\n", seq_len, pos_start, n_rows, cudaGetErrorString(e));
+      CHECK(e == cudaSuccess); }
 
-    std::vector<int32_t> out_old(static_cast<size_t>(n_rows) * kTopk), out_new = out_old;
-    std::vector<int32_t> len_old(n_rows), len_new(n_rows);
+    std::vector<int32_t> out_old(static_cast<size_t>(n_rows) * kTopk), out_new = out_old, out_fast = out_old;
+    std::vector<int32_t> len_old(n_rows), len_new(n_rows), len_fast(n_rows);
     CHECK(cudaMemcpy(out_old.data(), d_out_old, out_old.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(cudaMemcpy(out_new.data(), d_out_new, out_new.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(cudaMemcpy(len_old.data(), d_len_old, n_rows * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(cudaMemcpy(len_new.data(), d_len_new, n_rows * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(out_fast.data(), d_out_fast, out_fast.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(len_fast.data(), d_len_fast, n_rows * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    if (std::memcmp(out_old.data(), out_fast.data(), out_old.size() * 4) != 0) {
+        for (int t = 0; t < n_rows; ++t) {
+            const int32_t* a = &out_old[static_cast<size_t>(t) * kTopk];
+            const int32_t* b = &out_fast[static_cast<size_t>(t) * kTopk];
+            int set_diff = 0, order_diff = -1;
+            for (int i = 0; i < kTopk; ++i) {
+                if (a[i] != b[i] && order_diff < 0) order_diff = i;
+                bool found = false;
+                for (int j = 0; j < kTopk; ++j) if (a[i] == b[j]) { found = true; break; }
+                if (!found) ++set_diff;
+            }
+            std::fprintf(stderr, "FAST row %d: order_diff_at=%d set_only_in_old=%d len_old=%d len_fast=%d\n",
+                         t, order_diff, set_diff, len_old[t], len_fast[t]);
+            if (order_diff >= 0) {
+                int lo = order_diff > 2 ? order_diff - 2 : 0;
+                for (int i = lo; i < lo + 10; ++i)
+                    std::fprintf(stderr, "  i=%d old=%d fast=%d\n", i, a[i], b[i]);
+            }
+        }
+    }
+    CHECK(std::memcmp(out_old.data(), out_fast.data(), out_old.size() * 4) == 0);
+    CHECK(std::memcmp(len_old.data(), len_fast.data(), n_rows * 4) == 0);
     CHECK(std::memcmp(len_old.data(), len_new.data(), n_rows * 4) == 0);
     if (std::memcmp(out_old.data(), out_new.data(), out_old.size() * 4) != 0) {
         for (int t = 0; t < n_rows; ++t) {
@@ -121,7 +153,9 @@ void run_select_case(int seq_len, int pos_start, int n_rows, int kind, Rng& rng)
 
     cudaFree(d_scores); cudaFree(d_bounds);
     cudaFree(d_out_old); cudaFree(d_out_new); cudaFree(d_len_old); cudaFree(d_len_new);
+    cudaFree(d_out_fast); cudaFree(d_len_fast);
     std::printf("[PASS] select seq_len=%d pos_start=%d rows=%d kind=%d\n", seq_len, pos_start, n_rows, kind);
+    std::fflush(stdout);
 }
 
 void run_score_case(int bt, int pos_start, bool paged, Rng& rng) {
@@ -182,23 +216,36 @@ void run_score_case(int bt, int pos_start, bool paged, Rng& rng) {
 
     dim3 g16((cur_end + 63) / 64, (bt + 15) / 16);
     dim3 g32((cur_end + 63) / 64, (bt + 31) / 32);
+    dim3 g64((cur_end + 63) / 64, (bt + 63) / 64);
     dsa_indexer_score_tc_prefill_kernel<16><<<g16, 128>>>(
         d_q, d_w, d_k, d_ks, d_s16, pos_start, stride, bt, d_pt, d_bm16, bm_stride);
     dsa_indexer_score_tc_prefill_kernel<32><<<g32, 256>>>(
         d_q, d_w, d_k, d_ks, d_s32, pos_start, stride, bt, d_pt, d_bm32, bm_stride);
+    float *d_s64 = nullptr, *d_bm64 = nullptr;
+    alloc(reinterpret_cast<void**>(&d_s64), h_scores.size() * 4);
+    alloc(reinterpret_cast<void**>(&d_bm64), h_bm.size() * 4);
+    CHECK(cudaMemset(d_s64, 0x7b, h_scores.size() * 4) == cudaSuccess);
+    CHECK(cudaMemset(d_bm64, 0x80, h_bm.size() * 4) == cudaSuccess);
+    dsa_indexer_score_tc_prefill_kernel<64><<<g64, 512>>>(
+        d_q, d_w, d_k, d_ks, d_s64, pos_start, stride, bt, d_pt, d_bm64, bm_stride);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
 
-    std::vector<float> s16(h_scores.size()), s32(h_scores.size());
-    std::vector<float> b16(h_bm.size()), b32(h_bm.size());
+    std::vector<float> s16(h_scores.size()), s32(h_scores.size()), s64(h_scores.size());
+    std::vector<float> b16(h_bm.size()), b32(h_bm.size()), b64(h_bm.size());
     CHECK(cudaMemcpy(s16.data(), d_s16, s16.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(cudaMemcpy(s32.data(), d_s32, s32.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(cudaMemcpy(b16.data(), d_bm16, b16.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(cudaMemcpy(b32.data(), d_bm32, b32.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(s64.data(), d_s64, s64.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(b64.data(), d_bm64, b64.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(std::memcmp(s16.data(), s32.data(), s16.size() * 4) == 0);
     CHECK(std::memcmp(b16.data(), b32.data(), b16.size() * 4) == 0);
+    CHECK(std::memcmp(s16.data(), s64.data(), s16.size() * 4) == 0);
+    CHECK(std::memcmp(b16.data(), b64.data(), b16.size() * 4) == 0);
 
     cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_ks);
     cudaFree(d_s16); cudaFree(d_s32); cudaFree(d_bm16); cudaFree(d_bm32);
+    cudaFree(d_s64); cudaFree(d_bm64);
     if (paged) cudaFree(d_pt);
     std::printf("[PASS] score bt=%d pos_start=%d paged=%d\n", bt, pos_start, (int)paged);
 }

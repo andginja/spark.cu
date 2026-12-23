@@ -2789,7 +2789,7 @@ __global__ void __launch_bounds__(QTILE * 8) dsa_indexer_score_tc_prefill_kernel
     __shared__ float sW[QTILE][4];
     __shared__ float sKs[64];
 
-    for (int idx = tid; idx < QTILE * 4 * 8; idx += QTILE * 8) {
+    for (int idx = tid; idx < QTILE * 4 * 8; idx += blockDim.x) {
         int r = idx >> 3;
         int c = (idx & 7) << 4;
         int gt = t0 + (r >> 2);
@@ -2806,7 +2806,7 @@ __global__ void __launch_bounds__(QTILE * 8) dsa_indexer_score_tc_prefill_kernel
             ? gs
             : static_cast<int>((page_table[gs >> 6] << 6) | (gs & 63));
     };
-    for (int idx = tid; idx < 64 * 8; idx += QTILE * 8) {
+    for (int idx = tid; idx < 64 * 8; idx += blockDim.x) {
         int ls = idx >> 3;
         int c  = (idx & 7) << 4;
         int gs = s0 + ls;
@@ -2817,13 +2817,17 @@ __global__ void __launch_bounds__(QTILE * 8) dsa_indexer_score_tc_prefill_kernel
         *reinterpret_cast<uint4*>(&sK[ls][c]) = kv;
     }
 
-    if (tid < QTILE * 4) {
-        int lt = tid >> 2, h = tid & 3;
-        sW[lt][h] = (t0 + lt < T) ? w_tilde[(t0 + lt) * 4 + h] : 0.0f;
-    } else if (tid < QTILE * 4 + 64) {
-        int ls = tid - QTILE * 4;
-        int gs = s0 + ls;
-        sKs[ls] = (gs < max_s) ? k_cache_scale[phys_of(gs)] : 0.0f;
+    // Staging: QTILE*4 weight rows + 64 scale rows; at QTILE=64 that is 320 items over
+    // 256 threads (some threads stage two), so the split must be index-driven.
+    for (int i = tid; i < QTILE * 4 + 64; i += blockDim.x) {
+        if (i < QTILE * 4) {
+            int lt = i >> 2, h = i & 3;
+            sW[lt][h] = (t0 + lt < T) ? w_tilde[(t0 + lt) * 4 + h] : 0.0f;
+        } else {
+            int ls = i - QTILE * 4;
+            int gs = s0 + ls;
+            sKs[ls] = (gs < max_s) ? k_cache_scale[phys_of(gs)] : 0.0f;
+        }
     }
     __syncthreads();
 
