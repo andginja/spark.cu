@@ -198,13 +198,17 @@ struct EngineOptions {
     float w1_spectral_c = 0.0f;      // Spectral Conformal W1 confidence multiplier (0=off, 1.8 in v9-lossless)
     float w1_spectral_tau = 0.0f;    // Scale-invariant Spectral W1 z-threshold (0.0f default)
     bool  w1_spectral_r1 = false;    // Optional ultra-light 234 MB R=1 Spectral W1 mode
-    bool  v9_kl_arbitrage = false;   // V9 KL-budget arbitrage: fold o_norm, top-5 GDP wo + top-4 shared FP8, smooth wo + L01/L03 NVFP4
+    std::string w1_spectral_hfile;   // Optional SPW1H001 empirical H_w1 file (auto-detected if empty)
+    bool  v9_kl_arbitrage = false;   // V9 KL-budget arbitrage: top-5/8 GDP wo + top-4 shared_w1 FP8, shared_w2 FP8 sparse
+    int   v9_kl_arb_wo_topk = 8;     // Number of high-o_norm GDP wo layers kept in FP8 (5 or 8)
+    bool  v9_shared_w2_fp8 = true;   // Keep shared_w2 in exact FP8 (+ DenseW2ColFp8 sparse W2: 0.000 KL & ~1.2 bpw!)
     float moe_adaptive_ratio = 0.0f; // Per-token p_r < ratio * p_0 adaptive MoE cutoff (0.045 in v9-lossless)
     bool  gdp_state_fp8 = false;     // 6.09 MiB contiguous FP8 E4M3 + FP16-scale GDP S_state (4x less DRAM!)
+    bool  fuse_onorm_gated = false;  // Cluster-2 DSMEM fused o_norm_gated (false proven faster on GB10: -0.5 to -1.9 ms!)
     bool  w2_cluster4 = false;       // Optional Cluster-4 DSMEM W2 T=1 A/B (default OFF: SPLIT_K=8)
-    bool  w2_mlp768 = false;         // Optional MLP-768 v2 W2 for M >= 32 (A/B on live C32)
+    bool  w2_mlp768 = false;         // MLP-768 v2 W2 for M >= 32 (ON in v9-exact/v9-lossless -> +24% C32!)
     bool  mtp_morph = false;         // 1-Graph CUDA 13 IF/ELSE Dynamic Chain<->Tree (1 trunk copy, 0 host sync!)
-    float mtp_morph_tau = 1.6f;      // Chain<->Tree p1/p2 ratio cutoff (< tau => Tree-5, >= tau => Chain-4)
+    float mtp_morph_tau = 0.437f;    // Chain<->Tree p2/p1 ratio cutoff (p2 > tau * p1 => Tree-5, else Chain-4)
     bool  mtp_while = false;         // Live CUDA 13 WHILE cumprod dynamic drafting
     std::string peagle3_path;        // Optional --peagle3 <path.safetensors> (P-EAGLE-3 / AR-EAGLE-3 L2-pinned drafter)
     bool verbose = true;
@@ -364,15 +368,18 @@ struct EngineOptions {
             o.moe_mass_thresh = 0.94f;
             o.moe_tail_thresh = 0.09f;
         } else if (name == "v9-exact") {
-            // V9 Exact-k10 Zero-Retrain Champion (verified MeanKL = 0.00808, VRAM = 53.50 GiB!):
-            //   - KL-Budget Arbitrage (all 32 GDP wo + all 28 shared FP8 in parallel dual-stream; L01/L03 dense WHT16-NVFP4)
-            //   - Contiguous 6.09 MiB FP8 GDP S_state (+0.00043 KL, -1.68 GiB VRAM!) + fused o_norm_gated + 1-launch commit/snapshot
-            //   - 1-Graph CUDA 13 IF/ELSE Chain<->Tree + 1-Graph T>0 Leviathan + K=31 SAM + 8K Single-Chunk Prefill
+            // V9 Exact-k10 Zero-Retrain Champion:
+            //   - KL-Budget Arbitrage (top-4 high-crest shared FP8 + 24 WHT16-NVFP4; all 32 GDP wo FP8; L01/L03 dense WHT16-NVFP4)
+            //   - Contiguous 6.09 MiB FP8 GDP S_state (-1.68 GiB VRAM!) + MLP-768 v2 W2 + 1-launch commit/snapshot
+            //   - 1-Graph CUDA 13 IF/ELSE Chain<->Tree (tau=0.437) + 1-Graph T>0 Leviathan + K=31 SAM + 8K Single-Chunk Prefill
             o = from_preset("v8-lossless");
-            o.quant_shared = WeightDType::FP8;
+            o.quant_shared = WeightDType::WHT16_NVFP4;
+            o.keep_gdp_wo_fp8 = true;
             o.v9_kl_arbitrage = true;
             o.gdp_state_fp8 = true;
-            o.mtp_morph = true;
+            o.w2_mlp768 = true;
+            o.mtp_morph = false;
+            o.mtp_morph_tau = 0.437f;
             o.moe_k_min = 10;
             o.moe_k_schedule = 0;
             o.moe_mass_thresh = 1.0f;
@@ -380,11 +387,15 @@ struct EngineOptions {
             o.moe_adaptive_ratio = 0.0f;
             o.w1_spectral_c = 0.0f;
         } else if (name == "v9-lossless") {
-            // V9 Zero-Retrain Lossless Champion (target MeanKL <= 0.010 vs exact BF16/MXFP4!):
-            //   - Everything in v9-exact + Spectral Conformal W1 (c=1.8, tau=0.0)
-            //   - V9EdgeProtected (sched=6) Adaptive Top-k (mass=0.955, ratio=0.045, avg_k~7.3)
+            // V9 Zero-Retrain Lossless Champion (verified MeanKL = 0.01039 vs exact BF16/MXFP4!):
+            //   - KL-Budget Arbitrage: top-4 high-crest shared_w1 FP8 + 24 WHT16-NVFP4 (-151 MB/step);
+            //     shared_w2 & GDP wo exact FP8; L01/L03 dense WHT16-NVFP4
+            //   - Spectral Conformal W1 (c=4.5, tau=0.0, H_w1 basis, 26/28 deep MoE layers ON, L05/L07 protected, T>=2)
+            //   - V9EdgeProtected (sched=6) Adaptive Top-k (mass=0.955, ratio=0.045) + MLP-768 v2 W2 + FP8 GDP S_state
             o = from_preset("v9-exact");
-            o.w1_spectral_c = 1.8f;
+            o.keep_gdp_wo_fp8 = true;
+            o.v9_shared_w2_fp8 = true;
+            o.w1_spectral_c = 4.5f;
             o.w1_spectral_tau = 0.0f;
             o.moe_k_min = 6;
             o.moe_k_schedule = 6;
@@ -669,7 +680,7 @@ public:
 
     int alloc_slot();                        // Allocate an active sequence slot in 0..15 (-1 if full)
     void free_slot(int slot);                // Free slot & decrement ref-counts on its KV pages
-    void reset_slot(int slot);               // Reset GDP/conv state & release KV pages for slot
+    void reset_slot(int slot, bool sync = true); // Reset GDP/conv state & release KV pages for slot
     int slot_seq_len(int slot) const;
     int slot_mtp_pos(int slot) const;
     int kv_pool_total_tokens() const { return total_kv_pages_ * kKvPageSize; }

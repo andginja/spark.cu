@@ -2194,13 +2194,17 @@ int main(int argc, char** argv) {
     bool set_w1_spec_c = false; float val_w1_spec_c = 0.0f;
     bool set_w1_spec_tau = false; float val_w1_spec_tau = 0.0f;
     bool set_w1_spec_r1 = false; bool val_w1_spec_r1 = false;
+    bool set_w1_spec_hfile = false; std::string val_w1_spec_hfile;
     bool set_v9_kl_arb = false; bool val_v9_kl_arb = false;
+    bool set_v9_wo_topk = false; int val_v9_wo_topk = 8;
+    bool set_v9_sh_w2_fp8 = false; bool val_v9_sh_w2_fp8 = true;
     bool set_moe_ratio = false; float val_moe_ratio = 0.0f;
     bool set_gdp_fp8 = false; bool val_gdp_fp8 = false;
+    bool set_fuse_onorm = false; bool val_fuse_onorm = false;
     bool set_w2_cluster4 = false; bool val_w2_cluster4 = false;
     bool set_w2_mlp768 = false; bool val_w2_mlp768 = false;
     bool set_mtp_morph = false; bool val_mtp_morph = false;
-    bool set_mtp_morph_tau = false; float val_mtp_morph_tau = 0.35f;
+    bool set_mtp_morph_tau = false; float val_mtp_morph_tau = 0.437f;
     bool set_mtp_while = false; bool val_mtp_while = false;
     bool set_peagle3 = false; std::string val_peagle3;
 
@@ -2274,9 +2278,13 @@ int main(int argc, char** argv) {
             if (set_w1_spec_c) opts.w1_spectral_c = val_w1_spec_c;
             if (set_w1_spec_tau) opts.w1_spectral_tau = val_w1_spec_tau;
             if (set_w1_spec_r1) opts.w1_spectral_r1 = val_w1_spec_r1;
+            if (set_w1_spec_hfile) opts.w1_spectral_hfile = val_w1_spec_hfile;
             if (set_v9_kl_arb) opts.v9_kl_arbitrage = val_v9_kl_arb;
+            if (set_v9_wo_topk) opts.v9_kl_arb_wo_topk = val_v9_wo_topk;
+            if (set_v9_sh_w2_fp8) opts.v9_shared_w2_fp8 = val_v9_sh_w2_fp8;
             if (set_moe_ratio) opts.moe_adaptive_ratio = val_moe_ratio;
             if (set_gdp_fp8) opts.gdp_state_fp8 = val_gdp_fp8;
+            if (set_fuse_onorm) opts.fuse_onorm_gated = val_fuse_onorm;
             if (set_w2_cluster4) opts.w2_cluster4 = val_w2_cluster4;
             if (set_w2_mlp768) opts.w2_mlp768 = val_w2_mlp768;
             if (set_mtp_morph) opts.mtp_morph = val_mtp_morph;
@@ -2287,12 +2295,18 @@ int main(int argc, char** argv) {
         else if (a == "--w1-spectral-c" && i + 1 < argc) { opts.w1_spectral_c = std::stof(argv[++i]); set_w1_spec_c = true; val_w1_spec_c = opts.w1_spectral_c; }
         else if (a == "--w1-spectral-tau" && i + 1 < argc) { opts.w1_spectral_tau = std::stof(argv[++i]); set_w1_spec_tau = true; val_w1_spec_tau = opts.w1_spectral_tau; }
         else if (a == "--w1-spectral-r1") { opts.w1_spectral_r1 = true; set_w1_spec_r1 = true; val_w1_spec_r1 = true; }
+        else if (a == "--w1-spectral-hfile" && i + 1 < argc) { opts.w1_spectral_hfile = argv[++i]; set_w1_spec_hfile = true; val_w1_spec_hfile = opts.w1_spectral_hfile; }
         else if (a == "--v9-kl-arbitrage") { opts.v9_kl_arbitrage = true; set_v9_kl_arb = true; val_v9_kl_arb = true; }
         else if (a == "--no-v9-kl-arbitrage") { opts.v9_kl_arbitrage = false; set_v9_kl_arb = true; val_v9_kl_arb = false; }
+        else if (a == "--v9-wo-topk" && i + 1 < argc) { opts.v9_kl_arb_wo_topk = std::stoi(argv[++i]); set_v9_wo_topk = true; val_v9_wo_topk = opts.v9_kl_arb_wo_topk; }
+        else if (a == "--v9-shared-w2-fp8") { opts.v9_shared_w2_fp8 = true; set_v9_sh_w2_fp8 = true; val_v9_sh_w2_fp8 = true; }
+        else if (a == "--no-v9-shared-w2-fp8") { opts.v9_shared_w2_fp8 = false; set_v9_sh_w2_fp8 = true; val_v9_sh_w2_fp8 = false; }
         else if (a == "--moe-adaptive-ratio" && i + 1 < argc) { opts.moe_adaptive_ratio = std::stof(argv[++i]); set_moe_ratio = true; val_moe_ratio = opts.moe_adaptive_ratio; }
         else if (a == "--moe-adaptive-mass" && i + 1 < argc) { opts.moe_mass_thresh = std::stof(argv[++i]); set_moe_mass = true; val_moe_mass = opts.moe_mass_thresh; }
         else if (a == "--gdp-state-fp8") { opts.gdp_state_fp8 = true; set_gdp_fp8 = true; val_gdp_fp8 = true; }
         else if (a == "--gdp-state-fp32") { opts.gdp_state_fp8 = false; set_gdp_fp8 = true; val_gdp_fp8 = false; }
+        else if (a == "--fuse-onorm-gated") { opts.fuse_onorm_gated = true; set_fuse_onorm = true; val_fuse_onorm = true; }
+        else if (a == "--no-fuse-onorm-gated") { opts.fuse_onorm_gated = false; set_fuse_onorm = true; val_fuse_onorm = false; }
         else if (a == "--w2-cluster4") { opts.w2_cluster4 = true; set_w2_cluster4 = true; val_w2_cluster4 = true; }
         else if (a == "--no-w2-cluster4") { opts.w2_cluster4 = false; set_w2_cluster4 = true; val_w2_cluster4 = false; }
         else if (a == "--w2-mlp768") { opts.w2_mlp768 = true; set_w2_mlp768 = true; val_w2_mlp768 = true; }
@@ -2409,8 +2423,8 @@ int main(int argc, char** argv) {
             const bool is_help = (a == "--help" || a == "-h");
             std::fprintf(is_help ? stdout : stderr,
                 "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless] [--serve --port 8091]\n"
-                "       [--w1-spectral-c <f>] [--w1-spectral-tau <f>] [--w1-spectral-r1] [--v9-kl-arbitrage|--no-v9-kl-arbitrage]\n"
-                "       [--gdp-state-fp8|--gdp-state-fp32] [--w2-cluster4] [--w2-mlp768] [--mtp-morph|--no-mtp-morph] [--mtp-morph-tau <f>] [--mtp-while] [--peagle3 <path.safetensors>]\n"
+                "       [--w1-spectral-c <f>] [--w1-spectral-tau <f>] [--w1-spectral-r1] [--w1-spectral-hfile <path>] [--v9-kl-arbitrage|--no-v9-kl-arbitrage] [--v9-wo-topk 5|8] [--v9-shared-w2-fp8|--no-v9-shared-w2-fp8]\n"
+                "       [--gdp-state-fp8|--gdp-state-fp32] [--fuse-onorm-gated|--no-fuse-onorm-gated] [--w2-cluster4] [--w2-mlp768] [--mtp-morph|--no-mtp-morph] [--mtp-morph-tau <f>] [--mtp-while] [--peagle3 <path.safetensors>]\n"
                 "       [--moe-adaptive-ratio <f>] [--moe-layer-schedule 0..6] [--moe-adaptive-mass 0..1]\n"
                 "       [--max-batch 1..64] [--kv-tokens N] [--draft-vocab N] [--no-vision] [--vision-fp8|--no-vision-fp8] [--no-think-guard]\n"
                 "       [--sparse-w2|--no-sparse-w2] [--relu2-tau <f>] [--gdp-v8|--no-gdp-v8] [--pdl|--no-pdl]\n"
@@ -2430,8 +2444,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!set_mtp && mtp_depth == 0 && (opts.spec_tree_nodes >= 5 || opts.max_mtp_depth >= 2 || opts.mtp_morph || opts.mtp_while)) {
-        mtp_depth = 3;
+    if (!set_mtp && mtp_depth == 0) {
+        if (opts.v9_kl_arbitrage || opts.gdp_state_fp8) {
+            mtp_depth = 4;
+        } else if (opts.spec_tree_nodes >= 5 || opts.max_mtp_depth >= 2 || opts.mtp_morph || opts.mtp_while) {
+            mtp_depth = 3;
+        }
     }
 
     if (model_dir.empty()) {
@@ -2595,7 +2613,7 @@ int main(int argc, char** argv) {
             std::printf("[spark.cu v9] Serving %s on http://%s:%d\n"
                         "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, morph=%d(tau=%.2f), while=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=K31:%d) | PEagle3=%d(B=%d,ar=%d) | DFlash2=%d(B=%d,%s) | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
                         "  Weights : gdp=%s(wo_fp8=%d,kl_arb=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.3f,ratio=%.3f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
-                        "  V9      : w1_spec_c=%.2f(tau=%.2f,r1=%d) gdp_fp8s=%d w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
+                        "  V9      : w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
                         "  Features: vision=%d(fp8=%d) | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
                         "  Endpoints: /v1/chat/completions, /v1/messages, /v1/models, /health, /metrics\n",
                         model_id.c_str(), host.c_str(), bound,
@@ -2609,7 +2627,7 @@ int main(int argc, char** argv) {
                         weight_dtype_str(opts.quant_mtp), moe_quant_mode_str(opts.mtp_moe_quant), opts.mtp_moe_k, int(opts.mtp_fp8_kv),
                         moe_quant_mode_str(opts.quant_moe), opts.moe_k_min, opts.moe_k_schedule, opts.moe_mass_thresh, opts.moe_adaptive_ratio, int(opts.dual_stream_moe), int(opts.use_mxfp4_s2), int(opts.keep_mxfp4_prefill),
                         int(opts.draft_head), opts.draft_vocab_size,
-                        opts.w1_spectral_c, opts.w1_spectral_tau, int(opts.w1_spectral_r1), int(opts.gdp_state_fp8), int(opts.w2_cluster4), int(opts.w2_mlp768),
+                        opts.w1_spectral_c, opts.w1_spectral_tau, int(opts.w1_spectral_r1), opts.v9_kl_arb_wo_topk, int(opts.gdp_state_fp8), int(opts.fuse_onorm_gated), int(opts.w2_cluster4), int(opts.w2_mlp768),
                         int(opts.use_sparse_w2), opts.relu2_tau, int(opts.use_gdp_v8), int(opts.enable_pdl), int(opts.use_prefill_v8), int(opts.use_dsa_v8), int(opts.use_vmm_kv), int(opts.use_mtp_kv_refresh), int(opts.use_gpu_leviathan),
                         int(opts.use_fp8_prefill), int(opts.use_nvfp4_prefill), int(opts.use_w4a4_moe_prefill),
                         int(vision_enc.is_loaded()), int(vision_enc.is_fp8()), int(enable_think_guard));
