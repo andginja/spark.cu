@@ -1751,6 +1751,7 @@ private:
     uint8_t* d_idx_q_fp8_ = nullptr;           // [T, 512]
     float* d_idx_w_tilde_ = nullptr;           // [T, 4]
     float* d_idx_scores_ = nullptr;            // [T, max_seq_len]
+    float* d_idx_blockmax_ = nullptr;          // [T, (max_seq_len+4095)/4096] per-block score maxima (top-k shortlist)
     int32_t* d_idx_topk_ = nullptr;            // [T, 2048]
     int32_t* d_idx_topk_len_ = nullptr;        // [T]
     // MoE scratch

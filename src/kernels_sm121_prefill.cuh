@@ -2746,7 +2746,20 @@ inline void launch_gdp_chunk_wy_prefill_v2(
 //    4c. dsa_sparse_mqa_tc16_prefill_kernel:
 //        16-head-shared BF16 TC MQA for sparse rows 2048..T-1 (exact signature preserved!)
 // ============================================================================
-__global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
+__device__ __forceinline__ void atomic_maxf(float* addr, float val) {
+    int* iaddr = reinterpret_cast<int*>(addr);
+    int old = *iaddr, assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(iaddr, assumed, __float_as_int(fmaxf(__int_as_float(assumed), val)));
+    } while (old != assumed);
+}
+
+// QTILE = query tokens per CTA (16 or 32). 32 stages each 64-key K tile once for twice the
+// queries (halves the K-cache staging traffic); the per-warp math is identical, so <32>
+// is bit-for-bit equal to <16> on the same (token, key) scores.
+template <int QTILE>
+__global__ void __launch_bounds__(QTILE * 8) dsa_indexer_score_tc_prefill_kernel(
     const uint8_t* __restrict__ q_fp8,         // [T, 4, 128]
     const float*   __restrict__ w_tilde,       // [T, 4]
     const uint8_t* __restrict__ k_cache_fp8,   // [max_seq, 128]
@@ -2755,11 +2768,13 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
     int pos_start,
     int score_stride,
     int T,
-    const int32_t* __restrict__ page_table = nullptr) {
+    const int32_t* __restrict__ page_table = nullptr,
+    float* __restrict__ block_max = nullptr,   // [T, bm_stride] per-4096-key maxima (optional)
+    int bm_stride = 0) {
 
     const int s0 = blockIdx.x * 64;
-    const int t0 = blockIdx.y * 16;
-    const int last_t = min(T - 1, t0 + 15);
+    const int t0 = blockIdx.y * QTILE;
+    const int last_t = min(T - 1, t0 + QTILE - 1);
     if (t0 >= T || s0 > pos_start + last_t) return;
 
     const int tid = threadIdx.x; // 0..127 (4 warps)
@@ -2768,13 +2783,13 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
     const int g = lane >> 2; // 0..7
     const int t = lane & 3;  // 0..3
 
-    // Direct FP8 E4M3 in SMEM with +16B pad -> 18.4 KiB total, ZERO bank conflicts, ZERO unpack!
-    __shared__ alignas(16) uint8_t sQ[64][144];
+    // Direct FP8 E4M3 in SMEM with +16B pad -> ZERO bank conflicts, ZERO unpack!
+    __shared__ alignas(16) uint8_t sQ[QTILE * 4][144];
     __shared__ alignas(16) uint8_t sK[64][144];
-    __shared__ float sW[16][4];
+    __shared__ float sW[QTILE][4];
     __shared__ float sKs[64];
 
-    for (int idx = tid; idx < 64 * 8; idx += 128) {
+    for (int idx = tid; idx < QTILE * 4 * 8; idx += QTILE * 8) {
         int r = idx >> 3;
         int c = (idx & 7) << 4;
         int gt = t0 + (r >> 2);
@@ -2791,7 +2806,7 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
             ? gs
             : static_cast<int>((page_table[gs >> 6] << 6) | (gs & 63));
     };
-    for (int idx = tid; idx < 64 * 8; idx += 128) {
+    for (int idx = tid; idx < 64 * 8; idx += QTILE * 8) {
         int ls = idx >> 3;
         int c  = (idx & 7) << 4;
         int gs = s0 + ls;
@@ -2802,11 +2817,11 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
         *reinterpret_cast<uint4*>(&sK[ls][c]) = kv;
     }
 
-    if (tid < 64) {
+    if (tid < QTILE * 4) {
         int lt = tid >> 2, h = tid & 3;
         sW[lt][h] = (t0 + lt < T) ? w_tilde[(t0 + lt) * 4 + h] : 0.0f;
-    } else {
-        int ls = tid - 64;
+    } else if (tid < QTILE * 4 + 64) {
+        int ls = tid - QTILE * 4;
         int gs = s0 + ls;
         sKs[ls] = (gs < max_s) ? k_cache_scale[phys_of(gs)] : 0.0f;
     }
@@ -2820,6 +2835,8 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
     const float w1 = sW[lt1][h];
     const int gt0 = t0 + lt0;
     const int gt1 = t0 + lt1;
+    constexpr float kScoreFloor = -3.402823466e+38f; // -FLT_MAX: identity for fmaxf on finite scores
+    float bm0 = kScoreFloor, bm1 = kScoreFloor; // per-lane maxima for the block bounds
 
     for (int n0 = 0; n0 < 64; n0 += 8) {
         if (s0 + n0 > pos_start + min(T - 1, t0 + warp_id * 4 + 3)) break;
@@ -2853,13 +2870,43 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
             const bool in0 = (gs0 < score_stride);
             const bool in1 = (gs1 < score_stride);
             if (gt0 < T) {
-                if (in0 && gs0 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs0] = v0 * sKs[c0];
-                if (in1 && gs1 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs1] = v1 * sKs[c1];
+                if (in0 && gs0 <= pos_start + gt0) {
+                    const float sv = v0 * sKs[c0];
+                    scores_out[static_cast<size_t>(gt0) * score_stride + gs0] = sv;
+                    bm0 = fmaxf(bm0, sv);
+                }
+                if (in1 && gs1 <= pos_start + gt0) {
+                    const float sv = v1 * sKs[c1];
+                    scores_out[static_cast<size_t>(gt0) * score_stride + gs1] = sv;
+                    bm0 = fmaxf(bm0, sv);
+                }
             }
             if (gt1 < T) {
-                if (in0 && gs0 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs0] = v2 * sKs[c0];
-                if (in1 && gs1 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs1] = v3 * sKs[c1];
+                if (in0 && gs0 <= pos_start + gt1) {
+                    const float sv = v2 * sKs[c0];
+                    scores_out[static_cast<size_t>(gt1) * score_stride + gs0] = sv;
+                    bm1 = fmaxf(bm1, sv);
+                }
+                if (in1 && gs1 <= pos_start + gt1) {
+                    const float sv = v3 * sKs[c1];
+                    scores_out[static_cast<size_t>(gt1) * score_stride + gs1] = sv;
+                    bm1 = fmaxf(bm1, sv);
+                }
             }
+        }
+    }
+
+    // Publish per-(row, 4096-key-block) maxima for the shortlist top-k selector. The bound
+    // must never underestimate the block's true maximum; -inf for untouched pairs is fine
+    // (their keys are beyond the row's causal extent and never selected).
+    if (block_max != nullptr) {
+        bm0 = fmaxf(bm0, __shfl_xor_sync(0xFFFFFFFFu, bm0, 1));
+        bm0 = fmaxf(bm0, __shfl_xor_sync(0xFFFFFFFFu, bm0, 2));
+        bm1 = fmaxf(bm1, __shfl_xor_sync(0xFFFFFFFFu, bm1, 1));
+        bm1 = fmaxf(bm1, __shfl_xor_sync(0xFFFFFFFFu, bm1, 2));
+        if (h == 0 && t == 0) {
+            if (gt0 < T) atomic_maxf(&block_max[static_cast<size_t>(gt0) * bm_stride + (s0 >> 12)], bm0);
+            if (gt1 < T) atomic_maxf(&block_max[static_cast<size_t>(gt1) * bm_stride + (s0 >> 12)], bm1);
         }
     }
 }

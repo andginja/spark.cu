@@ -1,0 +1,226 @@
+// tests/test_topk_equiv.cu — equivalence of the two-level shortlist top-k selector and the
+// widened (32-token) TC indexer tile against their reference implementations.
+//
+//   1. dsa_indexer_select_topk_shortlist_kernel vs dsa_indexer_select_topk_kernel:
+//      bitwise-identical topk_out / topk_len on every row, including tie-heavy rows
+//      (the shortlist replicates the radix selector's tie rule and output layout).
+//   2. dsa_indexer_score_tc_prefill_kernel<32> vs <16>:
+//      bitwise-identical scores and block-max side channel (same per-warp math, wider tile).
+#include "kernels_sm121_prefill.cuh"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+using namespace chonk::kernels;
+
+#define CHECK(cond)                                                                     \
+    do {                                                                                \
+        if (!(cond)) {                                                                  \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);        \
+            std::exit(1);                                                               \
+        }                                                                               \
+    } while (0)
+
+namespace {
+
+constexpr int kTopk = 2048;
+constexpr int kBlockKeys = 4096;
+
+struct Rng {
+    std::mt19937 gen;
+    explicit Rng(uint32_t seed) : gen(seed) {}
+    float uni(float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(gen); }
+    int uni_int(int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(gen); }
+};
+
+void fill_row_distribution(std::vector<float>& row, int seq_len, int kind, Rng& rng) {
+    for (int s = 0; s < seq_len; ++s) {
+        float v;
+        switch (kind) {
+        case 0: v = rng.uni(-2.0f, 2.0f); break;                    // uniform
+        case 1: v = (rng.uni(0.0f, 1.0f) < 0.7f) ? 0.0f : rng.uni(0.0f, 8.0f); break; // relu-like
+        case 2: v = 1.0f; break;                                    // all equal
+        case 3: v = (s % 3 == 0) ? 0.5f : 0.0f; break;              // heavy ties at threshold
+        default: v = (rng.uni(0.0f, 1.0f) < 0.5f) ? -rng.uni(0.0f, 1.0f) : rng.uni(0.0f, 1.0f); break;
+        }
+        row[static_cast<size_t>(s)] = v;
+    }
+}
+
+void run_select_case(int seq_len, int pos_start, int n_rows, int kind, Rng& rng) {
+    const int stride = seq_len; // stride == seq_len keeps rows packed
+    const int n_blocks = (seq_len + kBlockKeys - 1) / kBlockKeys;
+
+    std::vector<float> h_scores(static_cast<size_t>(n_rows) * stride);
+    std::vector<float> h_bounds(static_cast<size_t>(n_rows) * n_blocks);
+    for (int t = 0; t < n_rows; ++t) {
+        std::vector<float> row(stride);
+        fill_row_distribution(row, seq_len, kind, rng);
+        // Stale garbage beyond the row's causal length must never be read.
+        for (int s = 0; s < stride; ++s) {
+            h_scores[static_cast<size_t>(t) * stride + s] = (s < pos_start + t + 1) ? row[s] : 123.456f;
+        }
+        for (int b = 0; b < n_blocks; ++b) {
+            float m = -3.402823466e+38f;
+            const int hi = std::min((b + 1) * kBlockKeys, pos_start + t + 1);
+            for (int s = b * kBlockKeys; s < hi; ++s) m = std::fmaxf(m, row[s]);
+            h_bounds[static_cast<size_t>(t) * n_blocks + b] = m;
+        }
+    }
+
+    float *d_scores = nullptr, *d_bounds = nullptr;
+    int32_t *d_out_old = nullptr, *d_out_new = nullptr, *d_len_old = nullptr, *d_len_new = nullptr;
+    CHECK(cudaMalloc(&d_scores, h_scores.size() * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&d_bounds, h_bounds.size() * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&d_out_old, static_cast<size_t>(n_rows) * kTopk * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&d_out_new, static_cast<size_t>(n_rows) * kTopk * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&d_len_old, n_rows * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&d_len_new, n_rows * 4) == cudaSuccess);
+    CHECK(cudaMemcpy(d_scores, h_scores.data(), h_scores.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_bounds, h_bounds.data(), h_bounds.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemset(d_out_old, 0xFF, static_cast<size_t>(n_rows) * kTopk * 4) == cudaSuccess);
+    CHECK(cudaMemset(d_out_new, 0xFF, static_cast<size_t>(n_rows) * kTopk * 4) == cudaSuccess);
+
+    dsa_indexer_select_topk_kernel<<<n_rows, 256>>>(
+        d_scores, d_out_old, d_len_old, pos_start, stride, kTopk, n_rows);
+    dsa_indexer_select_topk_shortlist_kernel<<<n_rows, 256>>>(
+        d_scores, d_bounds, n_blocks, d_out_new, d_len_new, pos_start, stride, kTopk, n_rows);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<int32_t> out_old(static_cast<size_t>(n_rows) * kTopk), out_new = out_old;
+    std::vector<int32_t> len_old(n_rows), len_new(n_rows);
+    CHECK(cudaMemcpy(out_old.data(), d_out_old, out_old.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(out_new.data(), d_out_new, out_new.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(len_old.data(), d_len_old, n_rows * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(len_new.data(), d_len_new, n_rows * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(std::memcmp(len_old.data(), len_new.data(), n_rows * 4) == 0);
+    if (std::memcmp(out_old.data(), out_new.data(), out_old.size() * 4) != 0) {
+        for (int t = 0; t < n_rows; ++t) {
+            const int32_t* a = &out_old[static_cast<size_t>(t) * kTopk];
+            const int32_t* b = &out_new[static_cast<size_t>(t) * kTopk];
+            int set_diff = 0, order_diff = -1;
+            for (int i = 0; i < kTopk; ++i) {
+                if (a[i] != b[i] && order_diff < 0) order_diff = i;
+                bool found = false;
+                for (int j = 0; j < kTopk; ++j) if (a[i] == b[j]) { found = true; break; }
+                if (!found) ++set_diff;
+            }
+            std::fprintf(stderr, "row %d: order_diff_at=%d set_only_in_old=%d\n", t, order_diff, set_diff);
+            std::fprintf(stderr, "  old[%d..]: %d %d %d %d %d\n", std::max(0, order_diff),
+                         a[std::max(0, order_diff)], a[std::max(0, order_diff) + 1], a[std::max(0, order_diff) + 2],
+                         a[std::max(0, order_diff) + 3], a[std::max(0, order_diff) + 4]);
+            std::fprintf(stderr, "  new[%d..]: %d %d %d %d %d\n", std::max(0, order_diff),
+                         b[std::max(0, order_diff)], b[std::max(0, order_diff) + 1], b[std::max(0, order_diff) + 2],
+                         b[std::max(0, order_diff) + 3], b[std::max(0, order_diff) + 4]);
+        }
+    }
+    CHECK(std::memcmp(out_old.data(), out_new.data(), out_old.size() * 4) == 0);
+
+    cudaFree(d_scores); cudaFree(d_bounds);
+    cudaFree(d_out_old); cudaFree(d_out_new); cudaFree(d_len_old); cudaFree(d_len_new);
+    std::printf("[PASS] select seq_len=%d pos_start=%d rows=%d kind=%d\n", seq_len, pos_start, n_rows, kind);
+}
+
+void run_score_case(int bt, int pos_start, bool paged, Rng& rng) {
+    const int cur_end = pos_start + bt;
+    const int stride = (cur_end + 15) & ~15;
+    const int bm_stride = (cur_end + kBlockKeys - 1) / kBlockKeys;
+
+    std::vector<uint8_t> h_q(static_cast<size_t>(bt) * 512);
+    std::vector<float> h_w(static_cast<size_t>(bt) * 4);
+    std::vector<uint8_t> h_k(static_cast<size_t>(cur_end) * 128);
+    std::vector<float> h_ks(cur_end);
+    std::vector<float> h_scores(static_cast<size_t>(bt) * stride, 123.456f);
+    std::vector<float> h_bm(static_cast<size_t>(bt) * bm_stride, -8.8e-38f);
+    for (auto& b : h_q) b = static_cast<uint8_t>(rng.uni_int(0, 254));
+    for (auto& b : h_k) b = static_cast<uint8_t>(rng.uni_int(0, 254));
+    for (auto& f : h_w) f = rng.uni(-1.0f, 1.0f);
+    for (auto& f : h_ks) f = rng.uni(0.01f, 1.0f);
+    std::vector<int32_t> h_pt;
+    if (paged) {
+        // Distinct physical pages per logical page (non-identity).
+        h_pt.assign((cur_end + 63) / 64, 0);
+        std::vector<int> phys(h_pt.size());
+        for (size_t i = 0; i < phys.size(); ++i) phys[i] = static_cast<int>(i * 2 + 1);
+        for (size_t i = 0; i < h_pt.size(); ++i) h_pt[i] = phys[i];
+        h_k.resize(static_cast<size_t>(h_pt.back() + 1) * 64 * 128);
+        for (auto& b : h_k) b = static_cast<uint8_t>(rng.uni_int(0, 254));
+        h_ks.resize(static_cast<size_t>(h_pt.back() + 1) * 64);
+        for (auto& f : h_ks) f = rng.uni(0.01f, 1.0f);
+    }
+
+    uint8_t *d_q = nullptr, *d_k = nullptr;
+    float *d_w = nullptr, *d_ks = nullptr, *d_s16 = nullptr, *d_s32 = nullptr, *d_bm16 = nullptr, *d_bm32 = nullptr;
+    int32_t* d_pt = nullptr;
+    auto alloc = [](void** p, size_t n) { CHECK(cudaMalloc(p, n) == cudaSuccess); };
+    alloc(reinterpret_cast<void**>(&d_q), h_q.size());
+    alloc(reinterpret_cast<void**>(&d_w), h_w.size() * 4);
+    alloc(reinterpret_cast<void**>(&d_k), h_k.size());
+    alloc(reinterpret_cast<void**>(&d_ks), h_ks.size() * 4);
+    alloc(reinterpret_cast<void**>(&d_s16), h_scores.size() * 4);
+    alloc(reinterpret_cast<void**>(&d_s32), h_scores.size() * 4);
+    alloc(reinterpret_cast<void**>(&d_bm16), h_bm.size() * 4);
+    alloc(reinterpret_cast<void**>(&d_bm32), h_bm.size() * 4);
+    if (paged) alloc(reinterpret_cast<void**>(&d_pt), h_pt.size() * 4);
+    CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_ks, h_ks.data(), h_ks.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+    if (paged) CHECK(cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+
+    auto run = [&](int dummy) {
+        (void)dummy;
+    };
+    (void)run;
+    CHECK(cudaMemset(d_s16, 0x7b, h_scores.size() * 4) == cudaSuccess);
+    CHECK(cudaMemset(d_s32, 0x7b, h_scores.size() * 4) == cudaSuccess);
+    CHECK(cudaMemset(d_bm16, 0x80, h_bm.size() * 4) == cudaSuccess);
+    CHECK(cudaMemset(d_bm32, 0x80, h_bm.size() * 4) == cudaSuccess);
+
+    dim3 g16((cur_end + 63) / 64, (bt + 15) / 16);
+    dim3 g32((cur_end + 63) / 64, (bt + 31) / 32);
+    dsa_indexer_score_tc_prefill_kernel<16><<<g16, 128>>>(
+        d_q, d_w, d_k, d_ks, d_s16, pos_start, stride, bt, d_pt, d_bm16, bm_stride);
+    dsa_indexer_score_tc_prefill_kernel<32><<<g32, 256>>>(
+        d_q, d_w, d_k, d_ks, d_s32, pos_start, stride, bt, d_pt, d_bm32, bm_stride);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<float> s16(h_scores.size()), s32(h_scores.size());
+    std::vector<float> b16(h_bm.size()), b32(h_bm.size());
+    CHECK(cudaMemcpy(s16.data(), d_s16, s16.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(s32.data(), d_s32, s32.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(b16.data(), d_bm16, b16.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(b32.data(), d_bm32, b32.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(std::memcmp(s16.data(), s32.data(), s16.size() * 4) == 0);
+    CHECK(std::memcmp(b16.data(), b32.data(), b16.size() * 4) == 0);
+
+    cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_ks);
+    cudaFree(d_s16); cudaFree(d_s32); cudaFree(d_bm16); cudaFree(d_bm32);
+    if (paged) cudaFree(d_pt);
+    std::printf("[PASS] score bt=%d pos_start=%d paged=%d\n", bt, pos_start, (int)paged);
+}
+
+} // namespace
+
+int main() {
+    Rng rng(20261223u);
+    for (int kind = 0; kind < 5; ++kind) {
+        run_select_case(100, 0, 2, kind, rng);              // seq_len <= topk short-circuit
+        run_select_case(8192, 8188, 4, kind, rng);          // radix SMEM path boundary
+        run_select_case(8193, 8190, 3, kind, rng);          // first shortlist-eligible rows
+        run_select_case(20000, 19996, 4, kind, rng);
+        run_select_case(100000, 99996, 4, kind, rng);
+        run_select_case(262144, 262140, 4, kind, rng);
+        run_select_case(20000, 7000, 2, kind, rng);         // mid-prompt tile rows
+    }
+    for (int bt : {16, 25, 256}) {
+        run_score_case(bt, 0, false, rng);
+        run_score_case(bt, 1000, true, rng);
+        run_score_case(bt, 50000, true, rng);
+    }
+    std::printf("ALL TOPK/SCORE EQUIVALENCE TESTS PASSED!\n");
+    return 0;
+}
