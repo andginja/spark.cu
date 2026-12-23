@@ -6,6 +6,7 @@
 #include "scheduler.hpp"
 #include "suffix_automaton.hpp"
 #include "vision.hpp"
+#include "prefix_plan.hpp"
 #include "cpu_affinity.hpp"
 
 #include <cuda_runtime.h>
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -1289,7 +1291,6 @@ public:
                         }
                     }
                     ss.active = true;
-                    ss.had_images = false;
 
                     out[b].first_token = first_tok;
                     out[b].cached_prefix_tokens = 0;
@@ -1321,74 +1322,28 @@ public:
             ss.rng.seed(sampling.seed ? static_cast<uint64_t>(sampling.seed)
                                       : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (slot_id * 0x517cc1b727220a95ULL)));
 
-            std::vector<int32_t> eff_ids = prompt_ids;
-            std::vector<chonk::EncodedImage> encoded_imgs;
-            std::vector<int32_t> img_positions;
-            __nv_bfloat16* d_img_concat = nullptr;
-            int total_img_tokens = 0;
-            const int D = eng_.config().dim;
-
-            if (!images.empty()) {
+            // `key_ids` is what the prefix cache compares: `eff_ids` with [IMG] tokens replaced by content ids.
+            // Without images it stays empty and `eff_ids` itself is the key.
+            std::vector<int32_t> eff_ids;
+            std::vector<int32_t> key_ids;
+            std::vector<PromptImage> prompt_imgs;
+            if (images.empty()) {
+                eff_ids = prompt_ids;
+            } else {
                 if (!vision_ || !vision_->is_loaded()) {
                     res.ok = false; res.error = "Vision encoder not loaded (remove --no-vision)"; return res;
                 }
-                encoded_imgs.reserve(images.size());
-                for (const auto& img : images) {
-                    chonk::EncodedImage enc;
-                    std::string verr;
-                    bool ok = false;
-                    if (!img.data_base64.empty()) {
-                        std::string fake_uri = "data:" + (img.media_type.empty() ? std::string("image/png") : img.media_type) + ";base64," + img.data_base64;
-                        ok = vision_->encode_data_uri(fake_uri, enc, eng_.stream(), &verr);
-                    } else if (!img.url.empty()) {
-                        ok = vision_->encode_data_uri(img.url, enc, eng_.stream(), &verr);
-                    }
-                    if (!ok) {
-                        res.ok = false; res.error = "Vision encode failed: " + verr; return res;
-                    }
-                    total_img_tokens += enc.n_tokens;
-                    encoded_imgs.push_back(std::move(enc));
-                }
-
-                // Expand each [IMG]..[IMG_END] span in eff_ids using exact EncodedImage::placeholder_tokens!
-                const int32_t img_tok = tok_.special().img;
-                const int32_t img_end = tok_.special().img_end;
-                std::vector<int32_t> expanded;
-                expanded.reserve(eff_ids.size() + static_cast<size_t>(total_img_tokens) + 64);
-                size_t img_idx = 0;
-                for (size_t i = 0; i < eff_ids.size(); ++i) {
-                    if (eff_ids[i] == img_tok && img_idx < encoded_imgs.size()) {
-                        // Skip any existing placeholder tokens up through img_end
-                        while (i + 1 < eff_ids.size() && (eff_ids[i + 1] == img_tok || eff_ids[i + 1] == tok_.special().img_break || eff_ids[i + 1] == img_end)) {
-                            ++i;
-                            if (eff_ids[i] == img_end) break;
-                        }
-                        for (int32_t pt : encoded_imgs[img_idx].placeholder_tokens) {
-                            if (pt == img_tok) img_positions.push_back(static_cast<int32_t>(expanded.size()));
-                            expanded.push_back(pt);
-                        }
-                        ++img_idx;
-                    } else {
-                        expanded.push_back(eff_ids[i]);
-                    }
-                }
-                eff_ids = std::move(expanded);
-                if (total_img_tokens > 0) {
-                    cudaMalloc(&d_img_concat, static_cast<size_t>(total_img_tokens) * D * sizeof(__nv_bfloat16));
-                    size_t off_tok = 0;
-                    for (const auto& enc : encoded_imgs) {
-                        cudaMemcpyAsync(
-                            d_img_concat + off_tok * D, enc.d_embeds,
-                            static_cast<size_t>(enc.n_tokens) * D * sizeof(__nv_bfloat16),
-                            cudaMemcpyDeviceToDevice, eng_.stream());
-                        off_tok += static_cast<size_t>(enc.n_tokens);
-                    }
+                if (!expand_images(prompt_ids, images, eff_ids, key_ids, prompt_imgs, res.error)) {
+                    res.ok = false; return res;
                 }
             }
+            const auto cache_key = [&](int len) {
+                const auto& k = key_ids.empty() ? eff_ids : key_ids;
+                return std::vector<int32_t>(k.begin(), k.begin() + len);
+            };
 
             const int T_full = static_cast<int>(eff_ids.size());
             if (T_full <= 0 || T_full >= eng_.options().max_seq_len) {
-                if (d_img_concat) cudaFree(d_img_concat);
                 res.ok = false; res.error = "Prompt length out of bounds"; return res;
             }
 
@@ -1399,16 +1354,35 @@ public:
 
             int initial_cached_prefix = 0;
             bool mtp_cache_valid = false;
-            if (images.empty() && eng_.options().enable_prefix_cache) {
-                initial_cached_prefix = eng_.try_restore_prefix_snapshot_for_slot(slot_id, eff_ids, &mtp_cache_valid);
+            if (eng_.options().enable_prefix_cache) {
+                initial_cached_prefix = eng_.try_restore_prefix_snapshot_for_slot(
+                    slot_id, key_ids.empty() ? eff_ids : key_ids, &mtp_cache_valid);
             }
             if (initial_cached_prefix == 0) {
                 eng_.reset_slot(slot_id);
             }
             int kv_start = initial_cached_prefix;
+            // Prefill [kv_start, end) with the embeddings of exactly the [IMG] tokens in that range.
+            const auto prefill_to = [&](int end, bool compute_logits, bool skip_tail) {
+                DeviceEmbeds embeds;
+                std::vector<int32_t> img_positions;
+                if (!collect_image_embeds(prompt_imgs, images, kv_start, end, embeds, img_positions, res.error)) return false;
+                eng_.prefill_slot(
+                    slot_id,
+                    eff_ids.data() + kv_start,
+                    end - kv_start,
+                    embeds.ptr,
+                    img_positions.empty() ? nullptr : img_positions.data(),
+                    static_cast<int>(img_positions.size()),
+                    compute_logits,
+                    kv_start,
+                    skip_tail,
+                    /*save_final_snap=*/false);
+                return true;
+            };
             // On cold Turn 1, detect static system-prompt / tools / model-settings header boundary and snapshot it
             // BEFORE prefilling the unique user suffix so concurrent subagents sharing the same header hit zero-copy!
-            if (initial_cached_prefix == 0 && images.empty() && eng_.options().enable_prefix_cache && T_full >= 512) {
+            if (initial_cached_prefix == 0 && eng_.options().enable_prefix_cache && T_full >= 512) {
                 const auto& sp_ids = tok_.special();
                 int p_sys = -1;
                 for (int i = T_full - 33; i >= 255; --i) {
@@ -1422,25 +1396,16 @@ public:
                 }
                 if (p_sys >= 255) {
                     const int len_sys = p_sys + 1;
-                    eng_.prefill_slot(
-                        slot_id,
-                        eff_ids.data(),
-                        len_sys,
-                        nullptr,
-                        nullptr,
-                        0,
-                        /*compute_logits=*/false,
-                        /*kv_pos_start=*/0,
-                        /*skip_tail_l43_hint=*/false,
-                        /*save_final_snap=*/false);
+                    if (!prefill_to(len_sys, /*compute_logits=*/false, /*skip_tail=*/false)) {
+                        res.ok = false; return res;
+                    }
                     bool sys_mtp_ok = false;
                     if (use_mtp && len_sys > 1) {
                         eng_.forward_mtp_slot(slot_id, eff_ids.data() + 1, eng_.d_final_hidden(), len_sys - 1, 0, false);
                         sys_mtp_ok = true;
                     }
-                    std::vector<int32_t> sys_toks(eff_ids.begin(), eff_ids.begin() + len_sys);
                     eng_.save_prefix_snapshot_from_slot(
-                        slot_id, sys_toks, eng_.slot_last_hidden(slot_id),
+                        slot_id, cache_key(len_sys), eng_.slot_last_hidden(slot_id),
                         sys_mtp_ok, eng_.slot_last_taps(slot_id));
                     kv_start = len_sys;
                     mtp_cache_valid = sys_mtp_ok;
@@ -1460,19 +1425,10 @@ public:
                         slot_id, eff_ids.data() + kv_start, eng_.slot_last_hidden(slot_id),
                         1, kv_start - 1, false, eng_.slot_last_taps(slot_id));
                 }
-                eng_.prefill_slot(
-                    slot_id,
-                    eff_ids.data() + kv_start,
-                    T_rem,
-                    d_img_concat,
-                    img_positions.empty() ? nullptr : img_positions.data(),
-                    total_img_tokens,
-                    true,
-                    kv_start,
-                    skip_tail_l43,
-                    /*save_final_snap=*/false);
+                if (!prefill_to(T_full, /*compute_logits=*/true, skip_tail_l43)) {
+                    res.ok = false; return res;
+                }
             }
-            if (d_img_concat) cudaFree(d_img_concat);
 
             // Sample first token from prefill logits
             int32_t first_tok = 0;
@@ -1556,12 +1512,13 @@ public:
                 ss.sync_toks[0] = first_tok;
             }
 
+            ss.prompt_key = std::move(key_ids);
             // Always snapshot the full end-of-prompt state (Turn 1 AND Turn 2+ suffix prefills!) right before decode
             // so [THINK]-stripping multi-turn agent loops hit Turn N-1's full prompt snapshot on EVERY subsequent turn!
-            if (images.empty() && eng_.options().enable_prefix_cache && T_full >= 64) {
+            if (eng_.options().enable_prefix_cache && T_full >= 64) {
                 if (T_rem >= 32) {
                     if (eng_.save_prefix_snapshot_from_slot(
-                            slot_id, ss.processed_tokens, eng_.slot_last_hidden(slot_id),
+                            slot_id, ss.cache_key(), eng_.slot_last_hidden(slot_id),
                             use_mtp && mtp_synced_exact, eng_.slot_last_taps(slot_id))) {
                         ss.last_snapped_len = T_full;
                     }
@@ -1571,7 +1528,6 @@ public:
             }
 
             ss.active = true;
-            ss.had_images = !images.empty();
 
             auto t1 = std::chrono::steady_clock::now();
             res.first_token = first_tok;
@@ -2688,11 +2644,11 @@ public:
         const int proc_len = static_cast<int>(ss.processed_tokens.size());
         // Wave 5E (Specialist 5): Skip short end-of-gen snapshots under high concurrency (load_hint >= 4 && proc_len < 512)
         const bool skip_short_burst_snap = (load_hint_ >= 4 && proc_len < 512);
-        if (ss.active && !ss.had_images && eng_.options().enable_prefix_cache && !skip_short_burst_snap &&
+        if (ss.active && eng_.options().enable_prefix_cache && !skip_short_burst_snap &&
             proc_len >= 64 && proc_len == eng_.slot_seq_len(slot_id) && proc_len != ss.last_snapped_len) {
             if (eng_.save_prefix_snapshot_from_slot(
                     slot_id,
-                    ss.processed_tokens,
+                    ss.cache_key(),
                     eng_.slot_verify_hidden_row(slot_id, ss.last_hidden_row),
                     false,
                     eng_.slot_verify_taps_row(slot_id, ss.last_hidden_row))) {
@@ -2701,15 +2657,130 @@ public:
         }
         ss.active = false;
         ss.processed_tokens.clear();
+        ss.prompt_key.clear();
         ss.sam.reset();
         eng_.free_slot(slot_id);
     }
 
 private:
+    struct PromptImage {
+        chonk::ImageDigest digest;
+        std::vector<int32_t> positions; // indices of its [IMG] tokens in the expanded prompt
+        chonk::EncodedImage enc;        // empty while the encoder has not run
+    };
+
+    struct DeviceEmbeds {
+        __nv_bfloat16* ptr = nullptr;
+        DeviceEmbeds() = default;
+        DeviceEmbeds(const DeviceEmbeds&) = delete;
+        DeviceEmbeds& operator=(const DeviceEmbeds&) = delete;
+        ~DeviceEmbeds() { if (ptr) cudaFree(ptr); }
+    };
+
+    bool encode_image(const chonk::ImageAttachment& img, chonk::EncodedImage& enc, std::string& err) {
+        std::string verr;
+        bool ok = false;
+        if (!img.data_base64.empty()) {
+            const std::string uri = "data:" + (img.media_type.empty() ? std::string("image/png") : img.media_type) +
+                                    ";base64," + img.data_base64;
+            ok = vision_->encode_data_uri(uri, enc, eng_.stream(), &verr);
+        } else if (!img.url.empty()) {
+            ok = vision_->encode_data_uri(img.url, enc, eng_.stream(), &verr);
+        }
+        if (!ok) err = "Vision encode failed: " + verr;
+        return ok;
+    }
+
+    // Images seen before are expanded from their remembered layout, so a cached image is never encoded again.
+    bool expand_images(const std::vector<int32_t>& prompt_ids, const std::vector<chonk::ImageAttachment>& images,
+                       std::vector<int32_t>& eff_ids, std::vector<int32_t>& key_ids,
+                       std::vector<PromptImage>& out, std::string& err) {
+        if (image_layouts_.size() > 1024) image_layouts_.clear();
+        std::vector<const std::vector<int32_t>*> layouts;
+        for (const auto& img : images) {
+            PromptImage pi;
+            pi.digest = chonk::digest_image(img.data_base64.empty() ? img.url : img.data_base64);
+            auto it = image_layouts_.find(pi.digest);
+            if (it == image_layouts_.end()) {
+                if (!encode_image(img, pi.enc, err)) return false;
+                it = image_layouts_.emplace(pi.digest, pi.enc.placeholder_tokens).first;
+            }
+            layouts.push_back(&it->second);
+            out.push_back(std::move(pi));
+        }
+
+        const int32_t img_tok = tok_.special().img;
+        const int32_t img_break = tok_.special().img_break;
+        const int32_t img_end = tok_.special().img_end;
+        size_t img_idx = 0;
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            if (prompt_ids[i] != img_tok || img_idx >= out.size()) {
+                eff_ids.push_back(prompt_ids[i]);
+                key_ids.push_back(prompt_ids[i]);
+                continue;
+            }
+            // Skip any existing placeholder tokens up through img_end
+            while (i + 1 < prompt_ids.size() && (prompt_ids[i + 1] == img_tok || prompt_ids[i + 1] == img_break ||
+                                                 prompt_ids[i + 1] == img_end)) {
+                ++i;
+                if (prompt_ids[i] == img_end) break;
+            }
+            auto& pi = out[img_idx];
+            for (int32_t pt : *layouts[img_idx]) {
+                if (pt == img_tok) {
+                    key_ids.push_back(chonk::image_key_token(pi.digest, static_cast<uint32_t>(pi.positions.size())));
+                    pi.positions.push_back(static_cast<int32_t>(eff_ids.size()));
+                } else {
+                    key_ids.push_back(pt);
+                }
+                eff_ids.push_back(pt);
+            }
+            ++img_idx;
+        }
+        return true;
+    }
+
+    // Gather embeddings of all [IMG] tokens in [begin, end); `positions` are relative to `begin`.
+    bool collect_image_embeds(std::vector<PromptImage>& imgs, const std::vector<chonk::ImageAttachment>& images,
+                              int begin, int end, DeviceEmbeds& out, std::vector<int32_t>& positions,
+                              std::string& err) {
+        struct Range { size_t img; size_t first; size_t count; };
+        std::vector<Range> ranges;
+        for (size_t i = 0; i < imgs.size(); ++i) {
+            const auto& p = imgs[i].positions;
+            const size_t lo = std::lower_bound(p.begin(), p.end(), begin) - p.begin();
+            const size_t hi = std::lower_bound(p.begin(), p.end(), end) - p.begin();
+            if (lo == hi) continue;
+            if (imgs[i].enc.d_embeds == nullptr && !encode_image(images[i], imgs[i].enc, err)) return false;
+            if (static_cast<size_t>(imgs[i].enc.n_tokens) != p.size()) {
+                err = "Vision encode failed: image layout mismatch";
+                return false;
+            }
+            ranges.push_back({i, lo, hi - lo});
+            for (size_t k = lo; k < hi; ++k) positions.push_back(p[k] - begin);
+        }
+        if (positions.empty()) return true;
+
+        const size_t row = static_cast<size_t>(eng_.config().dim) * sizeof(__nv_bfloat16);
+        if (cudaMalloc(&out.ptr, positions.size() * row) != cudaSuccess) {
+            err = "Out of GPU memory for image embeddings";
+            return false;
+        }
+        size_t off = 0;
+        for (const auto& r : ranges) {
+            cudaMemcpyAsync(reinterpret_cast<char*>(out.ptr) + off * row,
+                            reinterpret_cast<const char*>(imgs[r.img].enc.d_embeds) + r.first * row,
+                            r.count * row, cudaMemcpyDeviceToDevice, eng_.stream());
+            off += r.count;
+        }
+        return true;
+    }
+
+    std::map<chonk::ImageDigest, std::vector<int32_t>> image_layouts_;
+
     struct SlotRunState {
         bool active = false;
         bool use_mtp = false;
-        bool had_images = false;
         bool allow_shortlist = true;
         int mtp_pos = 0;
         int peagle3_ctx_len = 0;
@@ -2718,13 +2789,13 @@ private:
         int last_snapped_len = 0;
         int32_t sync_toks[chonk::NemoChonkEngine::kMaxVerifySlots] = {};
         std::vector<int32_t> processed_tokens;
+        std::vector<int32_t> prompt_key; // cache key of a prompt with images (empty: the tokens are the key)
         chonk::HybridSuffixDrafter sam{chonk::SuffixAutomaton::kDefaultMaxTokens};
         std::mt19937_64 rng;
 
         void reset_fields() {
             active = false;
             use_mtp = false;
-            had_images = false;
             allow_shortlist = true;
             mtp_pos = 0;
             peagle3_ctx_len = 0;
@@ -2733,7 +2804,14 @@ private:
             last_snapped_len = 0;
             std::memset(sync_toks, 0, sizeof(sync_toks));
             processed_tokens.clear();
+            prompt_key.clear();
             sam.reset();
+        }
+
+        std::vector<int32_t> cache_key() const {
+            std::vector<int32_t> key = processed_tokens;
+            std::copy(prompt_key.begin(), prompt_key.end(), key.begin());
+            return key;
         }
     };
 

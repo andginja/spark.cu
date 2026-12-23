@@ -31,6 +31,11 @@ int main() {
         }
     }
 
+    const auto a = digest_image("data-a"), b = digest_image("data-b");
+    CHECK(image_key_token(a, 0) < 0 && image_key_token(b, 5) < 0);
+    CHECK(image_key_token(a, 0) == image_key_token(digest_image("data-a"), 0));
+    CHECK(image_key_token(a, 0) != image_key_token(b, 0));
+    CHECK(image_key_token(a, 0) != image_key_token(a, 1));
     std::printf("[PASS] prefix plan\n");
     return 0;
 }
