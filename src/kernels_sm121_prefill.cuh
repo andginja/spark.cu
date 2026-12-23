@@ -2848,13 +2848,17 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_tc_prefill_kernel(
             const int c1 = c0 + 1;
             const int gs0 = s0 + c0;
             const int gs1 = s0 + c1;
+            // gs < score_stride matches the scalar kernel's in_stride guard: causal writes are
+            // in-bounds today (gs <= cur_end - 1 < score_stride), but never trust that invariant.
+            const bool in0 = (gs0 < score_stride);
+            const bool in1 = (gs1 < score_stride);
             if (gt0 < T) {
-                if (gs0 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs0] = v0 * sKs[c0];
-                if (gs1 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs1] = v1 * sKs[c1];
+                if (in0 && gs0 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs0] = v0 * sKs[c0];
+                if (in1 && gs1 <= pos_start + gt0) scores_out[static_cast<size_t>(gt0) * score_stride + gs1] = v1 * sKs[c1];
             }
             if (gt1 < T) {
-                if (gs0 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs0] = v2 * sKs[c0];
-                if (gs1 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs1] = v3 * sKs[c1];
+                if (in0 && gs0 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs0] = v2 * sKs[c0];
+                if (in1 && gs1 <= pos_start + gt1) scores_out[static_cast<size_t>(gt1) * score_stride + gs1] = v3 * sKs[c1];
             }
         }
     }

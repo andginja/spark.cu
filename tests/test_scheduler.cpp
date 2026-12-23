@@ -534,8 +534,6 @@ int main(int argc, char** argv) {
         std::printf("[PASS] End-to-end HttpServer + ContinuousBatchScheduler (4 concurrent HTTP/SSE clients -> peak B=4!)\n");
     }
 
-    std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");
-    
     // 9. A KV/GPU exception inside step_batch must fail the request, not abort the process (#3).
     {
         MockBatchBackend backend(2, 0);
@@ -550,6 +548,7 @@ int main(int argc, char** argv) {
         ScheduledRequest req;
         req.request_id = "kv-abort";
         req.prompt_ids = {1, 2, 3};
+        req.sampling.seed = 900;
         req.sampling.max_tokens = 100;
         GenerationStats st;
         sched.submit_and_stream(std::move(req), [](int32_t) { return true; }, st);
@@ -562,6 +561,7 @@ int main(int argc, char** argv) {
         ScheduledRequest req2;
         req2.request_id = "after-kv-error";
         req2.prompt_ids = {1, 2, 3};
+        req2.sampling.seed = 901;
         req2.sampling.max_tokens = 10;
         GenerationStats st2;
         sched.submit_and_stream(std::move(req2), [](int32_t) { return true; }, st2);
@@ -571,5 +571,6 @@ int main(int argc, char** argv) {
         std::printf("[PASS] step_batch exception fails the request and keeps the scheduler alive (#3)\n");
     }
 
-return 0;
+    std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");
+    return 0;
 }

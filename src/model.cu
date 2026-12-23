@@ -4024,24 +4024,24 @@ int NemoChonkEngine::pick_prefix_slot_for_insert(const std::vector<int32_t>& tok
     return lru_slot;
 }
 
-void NemoChonkEngine::save_prefix_snapshot_into(
+bool NemoChonkEngine::save_prefix_snapshot_into(
     int pslot, int seq_slot, const std::vector<int32_t>& tokens,
     const __nv_bfloat16* d_last_hidden, bool mtp_valid,
     const __nv_bfloat16* d_last_taps) {
 
     const int limit = std::max(0, std::min(opts_.prefix_cache_slots, kMaxPrefixSlots));
-    if (!opts_.enable_prefix_cache || limit <= 0 || pslot < 0 || pslot >= limit) return;
-    if (seq_slot < 0 || seq_slot >= kMaxBatchSlots || tokens.empty()) return;
-    if (static_cast<int>(tokens.size()) > opts_.max_seq_len) return;
+    if (!opts_.enable_prefix_cache || limit <= 0 || pslot < 0 || pslot >= limit) return false;
+    if (seq_slot < 0 || seq_slot >= kMaxBatchSlots || tokens.empty()) return false;
+    if (static_cast<int>(tokens.size()) > opts_.max_seq_len) return false;
 
     const int need_pages = (static_cast<int>(tokens.size()) + kKvPageSize - 1) / kKvPageSize;
-    if (static_cast<int>(slot_pages_[seq_slot].size()) < need_pages) return;
+    if (static_cast<int>(slot_pages_[seq_slot].size()) < need_pages) return false;
 
     // A single long prompt must never pin most of the pool: cap snapshots at 64K tokens and at
     // 1/8 of the pool. Long prompts are re-prefilled instead of starving every other conversation.
     static constexpr int kSnapshotTokenBudget = 65536;
-    if (static_cast<int>(tokens.size()) > kSnapshotTokenBudget) return;
-    if (total_kv_pages_ > 0 && need_pages > total_kv_pages_ / 8) return;
+    if (static_cast<int>(tokens.size()) > kSnapshotTokenBudget) return false;
+    if (total_kv_pages_ > 0 && need_pages > total_kv_pages_ / 8) return false;
 
     ensure_prefix_slot_allocated(pslot);
     auto& ps = prefix_snap_[pslot];
@@ -4116,15 +4116,16 @@ void NemoChonkEngine::save_prefix_snapshot_into(
     if (was_empty && !ps.tokens.empty()) {
         prefix_cache_count_.fetch_add(1, std::memory_order_relaxed);
     }
+    return true;
 }
 
-void NemoChonkEngine::save_prefix_snapshot_from_slot(
+bool NemoChonkEngine::save_prefix_snapshot_from_slot(
     int slot, const std::vector<int32_t>& tokens,
     const __nv_bfloat16* d_last_hidden, bool mtp_valid,
     const __nv_bfloat16* d_last_taps) {
-    if (!opts_.enable_prefix_cache || opts_.prefix_cache_slots <= 0 || tokens.empty()) return;
+    if (!opts_.enable_prefix_cache || opts_.prefix_cache_slots <= 0 || tokens.empty()) return false;
     int pslot = pick_prefix_slot_for_insert(tokens);
-    save_prefix_snapshot_into(pslot, slot, tokens, d_last_hidden, mtp_valid, d_last_taps);
+    return save_prefix_snapshot_into(pslot, slot, tokens, d_last_hidden, mtp_valid, d_last_taps);
 }
 
 int NemoChonkEngine::try_restore_prefix_snapshot_for_slot(
@@ -7143,8 +7144,10 @@ void NemoChonkEngine::prefill_slot(
     const bool auto_snap = (opts_.enable_prefix_cache && opts_.prefix_cache_slots > 0 && kv_pos_start == 0 && !has_vision);
     // At most a few evenly spaced resume points per long prefill (plus the final one below).
     // Snapshotting every chunk pinned the whole prompt in KV and evicted every other conversation.
+    // auto_snap requires kv_pos_start == 0, so relative offsets and absolute positions coincide.
     std::vector<int> snap_cuts;
-    if (auto_snap) snap_cuts = plan_snapshot_cuts(kv_pos_start, kv_pos_start + T, 0, eff_chunk);
+    size_t snap_cut_i = 0;
+    if (auto_snap) snap_cuts = plan_snapshot_cuts(0, T, 0, eff_chunk);
 
     const bool do_dflash_prefill = (dflash_w_.loaded && slot < 4 && kv_pos_start + T <= dflash_max_ctx_ &&
                                     (kv_pos_start == 0 || (dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == kv_pos_start)));
@@ -7160,6 +7163,11 @@ void NemoChonkEngine::prefill_slot(
     while (off < T) {
         int chunk = std::min(eff_chunk, T - off);
         if (do_dflash_prefill && chunk > dflash_tap_cap_) chunk = dflash_tap_cap_;
+        // Land exactly on the planned snapshot cuts: a cut that no natural chunk boundary
+        // reaches would otherwise be silently dropped. There are at most a handful of cuts,
+        // so the extra partial chunk per cut costs nothing.
+        while (snap_cut_i < snap_cuts.size() && snap_cuts[snap_cut_i] <= off) ++snap_cut_i;
+        if (snap_cut_i < snap_cuts.size()) chunk = std::min(chunk, snap_cuts[snap_cut_i] - off);
         CHONK_CUDA_CHECK(cudaMemcpyAsync(
             d_token_ids_, tokens + off,
             static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));

@@ -1195,7 +1195,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         if (client_ok) {
             std::string err_payload =
                 "{\"error\":{\"message\":" + json_quote(stats.error) +
-                ",\"type\":\"server_error\",\"code\":\"kv_pool_exhausted\"}}";
+                ",\"type\":\"server_error\",\"code\":\"internal_error\"}}";
             send_sse_data(fd, err_payload);
             send_sse_data(fd, "[DONE]");
         }
