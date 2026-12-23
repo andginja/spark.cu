@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -686,9 +687,13 @@ public:
     int slot_seq_len(int slot) const;
     int slot_mtp_pos(int slot) const;
     int kv_pool_total_tokens() const { return total_kv_pages_ * kKvPageSize; }
-    int kv_pool_used_tokens() const { return used_kv_pages_ * kKvPageSize; }
+    int kv_pool_used_tokens() const { return used_kv_pages_.load(std::memory_order_relaxed) * kKvPageSize; }
     int prefix_cache_count() const;
     const __nv_bfloat16* slot_last_hidden(int slot) const; // [3072] BF16 last hidden for slot
+    const __nv_bfloat16* slot_last_taps(int slot) const;   // [3*3072] BF16 last 3-tap hidden for slot (or nullptr)
+    const __nv_bfloat16* slot_verify_hidden_row(int slot, int row) const;
+    const __nv_bfloat16* slot_verify_taps_row(int slot, int row) const;
+    int find_prefix_cache_match_len(const std::vector<int32_t>& prompt_ids) const;
 
     // Multi-slot prefill with optional Vision [IMG] embedding injection & automatic 4096/8192-boundary prefix snapshotting!
     //   img_embeds_opt:    device BF16 pointer [n_img_tokens, 3072] (or nullptr for text-only)
@@ -702,7 +707,8 @@ public:
         int n_img_tokens = 0,
         bool compute_logits = true,
         int kv_pos_start = 0,
-        bool skip_tail_l43_hint = false);
+        bool skip_tail_l43_hint = false,
+        bool save_final_snap = true);
 
     // V9 Packed Multi-Prompt Shared-Trunk Prefill (packs B short text prompts up to T_sum <= 2048 into 1 MoE pass!)
     // Writes last hidden for each slot into slot verify pool [slot, 0], populates KV/GDP, and runs batched LM head!
@@ -1198,7 +1204,9 @@ private:
 
     // Paged FP8/BF16 KV Pool & Ref-Counted Copy-on-Write Page Allocator (supports up to 1M ctx / >5M KV!)
     int total_kv_pages_ = 0;
-    int used_kv_pages_ = 0;
+    std::atomic<int> used_kv_pages_{0};
+    std::atomic<int> prefix_cache_count_{0};
+    int protected_prefix_slot_ = -1;
     int max_pages_per_seq_ = 0;
     int max_allocated_page_id_ = -1;
     std::vector<int32_t> free_kv_pages_;
@@ -1214,6 +1222,7 @@ private:
     void retain_kv_page(int32_t pid);
     void release_kv_page(int32_t pid);
     void ensure_slot_pages(int slot, int write_start, int write_end);
+    void ensure_slot_pages_dual(int slot, int kv_start, int kv_end, int mtp_start, int mtp_end);
     void copy_kv_page_device(int32_t dst_pid, int32_t src_pid, int n_tokens);
     void sync_slot_page_table_to_gpu(int slot);
     bool is_slot_identity_paged(int slot, int n_tokens) const;

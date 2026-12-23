@@ -1267,7 +1267,9 @@ void NemoChonkEngine::free_all() {
     free_kv_pages_.clear();
     kv_page_refcnt_.clear();
     total_kv_pages_ = 0;
-    used_kv_pages_ = 0;
+    used_kv_pages_.store(0, std::memory_order_relaxed);
+    prefix_cache_count_.store(0, std::memory_order_relaxed);
+    protected_prefix_slot_ = -1;
     max_pages_per_seq_ = 0;
     max_allocated_page_id_ = -1;
 
@@ -3139,7 +3141,9 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     free_kv_pages_.resize(total_kv_pages_);
     for (int i = 0; i < total_kv_pages_; ++i) free_kv_pages_[i] = total_kv_pages_ - 1 - i;
     kv_page_refcnt_.assign(total_kv_pages_, 0);
-    used_kv_pages_ = 0;
+    used_kv_pages_.store(0, std::memory_order_relaxed);
+    prefix_cache_count_.store(0, std::memory_order_relaxed);
+    protected_prefix_slot_ = -1;
 
     // 32-Slot Radix/GDP Prefix Cache is lazy-allocated on demand in ensure_prefix_slot_allocated()!
     for (int s = 0; s < kMaxPrefixSlots; ++s) prefix_snap_[s] = PrefixSnapshot{};
@@ -3398,36 +3402,46 @@ void NemoChonkEngine::ensure_kv_pool_vmm_committed(int pid) {
 }
 
 int32_t NemoChonkEngine::alloc_kv_page() {
-    if (free_kv_pages_.empty()) {
-        // Evict oldest prefix cache snapshot to reclaim pages before failing!
+    while (free_kv_pages_.empty()) {
+        // Evict oldest prefix cache snapshot that actually holds at least one unshared (refcnt == 1) page!
         int oldest = -1;
         uint64_t best_tick = UINT64_MAX;
         for (int s = 0; s < kMaxPrefixSlots; ++s) {
-            if (!prefix_snap_[s].page_ids.empty() && prefix_snap_[s].last_used_tick < best_tick) {
+            if (s == protected_prefix_slot_ || prefix_snap_[s].page_ids.empty()) continue;
+            bool has_reclaimable = false;
+            for (int32_t pid : prefix_snap_[s].page_ids) {
+                if (pid >= 0 && pid < total_kv_pages_ && kv_page_refcnt_[pid] == 1) {
+                    has_reclaimable = true;
+                    break;
+                }
+            }
+            if (has_reclaimable && prefix_snap_[s].last_used_tick < best_tick) {
                 best_tick = prefix_snap_[s].last_used_tick;
                 oldest = s;
             }
         }
-        if (oldest >= 0) {
-            release_prefix_slot_pages(oldest);
-            prefix_snap_[oldest].tokens.clear();
-            prefix_snap_[oldest].mtp_valid = false;
-        }
-        if (free_kv_pages_.empty()) {
+        if (oldest < 0) {
             throw std::runtime_error("Paged KV pool exhausted (increase --kv-tokens or reduce concurrency)");
+        }
+        const bool was_non_empty = !prefix_snap_[oldest].tokens.empty();
+        release_prefix_slot_pages(oldest);
+        prefix_snap_[oldest].tokens.clear();
+        prefix_snap_[oldest].mtp_valid = false;
+        if (was_non_empty) {
+            prefix_cache_count_.fetch_sub(1, std::memory_order_relaxed);
         }
     }
     int32_t pid = free_kv_pages_.back();
     free_kv_pages_.pop_back();
     ensure_kv_pool_vmm_committed(pid);
     kv_page_refcnt_[pid] = 1;
-    ++used_kv_pages_;
+    used_kv_pages_.fetch_add(1, std::memory_order_relaxed);
     return pid;
 }
 
 void NemoChonkEngine::retain_kv_page(int32_t pid) {
     if (pid < 0 || pid >= total_kv_pages_) return;
-    if (kv_page_refcnt_[pid] == 0) ++used_kv_pages_;
+    if (kv_page_refcnt_[pid] == 0) used_kv_pages_.fetch_add(1, std::memory_order_relaxed);
     ++kv_page_refcnt_[pid];
 }
 
@@ -3437,7 +3451,7 @@ void NemoChonkEngine::release_kv_page(int32_t pid) {
     --kv_page_refcnt_[pid];
     if (kv_page_refcnt_[pid] == 0) {
         free_kv_pages_.push_back(pid);
-        --used_kv_pages_;
+        used_kv_pages_.fetch_sub(1, std::memory_order_relaxed);
     }
 }
 
@@ -3537,6 +3551,13 @@ void NemoChonkEngine::ensure_slot_pages(int slot, int write_start, int write_end
     if (changed) sync_slot_page_table_to_gpu(slot);
 }
 
+void NemoChonkEngine::ensure_slot_pages_dual(int slot, int kv_start, int kv_end, int mtp_start, int mtp_end) {
+    ensure_slot_pages(slot, kv_start, kv_end);
+    if (mtp_end > mtp_start) {
+        ensure_slot_pages(slot, mtp_start, mtp_end);
+    }
+}
+
 int NemoChonkEngine::alloc_slot() {
     for (int s = 0; s < kMaxBatchSlots; ++s) {
         if (!slot_in_use_[s]) {
@@ -3558,7 +3579,7 @@ void NemoChonkEngine::reset_slot(int slot, bool sync) {
     if (slot < 0 || slot >= kMaxBatchSlots) return;
     for (int32_t pid : slot_pages_[slot]) release_kv_page(pid);
     slot_pages_[slot].clear();
-    if (used_kv_pages_ == 0 && total_kv_pages_ > 0) {
+    if (used_kv_pages_.load(std::memory_order_relaxed) == 0 && total_kv_pages_ > 0) {
         // Re-order free stack so fresh cold prefills get exact identity pages 0, 1, 2...
         free_kv_pages_.resize(total_kv_pages_);
         for (int i = 0; i < total_kv_pages_; ++i) free_kv_pages_[i] = total_kv_pages_ - 1 - i;
@@ -3597,16 +3618,45 @@ int NemoChonkEngine::slot_mtp_pos(int slot) const {
 }
 
 int NemoChonkEngine::prefix_cache_count() const {
-    int c = 0;
-    for (int s = 0; s < kMaxPrefixSlots; ++s) {
-        if (!prefix_snap_[s].tokens.empty()) ++c;
-    }
-    return c;
+    return prefix_cache_count_.load(std::memory_order_relaxed);
 }
 
 const __nv_bfloat16* NemoChonkEngine::slot_last_hidden(int slot) const {
-    if (slot < 0 || slot >= kMaxBatchSlots || d_slot_verify_hidden_ == nullptr) return nullptr;
-    return d_slot_verify_hidden_ + static_cast<size_t>(slot) * kMaxVerifySlots * cfg_.dim;
+    return slot_verify_hidden_row(slot, 0);
+}
+
+const __nv_bfloat16* NemoChonkEngine::slot_last_taps(int slot) const {
+    return slot_verify_taps_row(slot, 0);
+}
+
+const __nv_bfloat16* NemoChonkEngine::slot_verify_hidden_row(int slot, int row) const {
+    if (slot < 0 || slot >= kMaxBatchSlots || row < 0 || row >= kMaxVerifySlots || d_slot_verify_hidden_ == nullptr) {
+        return nullptr;
+    }
+    return d_slot_verify_hidden_ + (static_cast<size_t>(slot) * kMaxVerifySlots + static_cast<size_t>(row)) * cfg_.dim;
+}
+
+const __nv_bfloat16* NemoChonkEngine::slot_verify_taps_row(int slot, int row) const {
+    if (!mtp_w_.has_3tap || slot < 0 || slot >= kMaxBatchSlots || row < 0 || row >= kMaxVerifySlots || d_slot_verify_taps_ == nullptr) {
+        return nullptr;
+    }
+    return d_slot_verify_taps_ + (static_cast<size_t>(slot) * kMaxVerifySlots + static_cast<size_t>(row)) * 3 * cfg_.dim;
+}
+
+int NemoChonkEngine::find_prefix_cache_match_len(const std::vector<int32_t>& prompt_ids) const {
+    if (!opts_.enable_prefix_cache || prompt_ids.empty()) return 0;
+    const int limit = std::max(0, std::min(opts_.prefix_cache_slots, kMaxPrefixSlots));
+    size_t best_P = 0;
+    for (int s = 0; s < limit; ++s) {
+        const auto& ps = prefix_snap_[s];
+        const size_t P = ps.tokens.size();
+        if (P == 0 || !ps.allocated || ps.page_ids.empty() || prompt_ids.size() < P) continue;
+        if (P == prompt_ids.size() && ps.last_hidden == nullptr) continue;
+        if (P > best_P && std::equal(ps.tokens.begin(), ps.tokens.end(), prompt_ids.begin())) {
+            best_P = P;
+        }
+    }
+    return static_cast<int>(best_P);
 }
 
 void NemoChonkEngine::rollback_gdp_slot(int slot_id, int accepted_idx) {
@@ -3666,6 +3716,11 @@ void NemoChonkEngine::rollback_gdp_slot(int slot_id, int accepted_idx) {
 
 void NemoChonkEngine::commit_gdp_slot(int slot_id, int accepted_idx, int M_ver) {
     if (slot_id < 0 || slot_id >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
+    const int trim = (M_ver > 0 && accepted_idx >= 0 && accepted_idx < M_ver) ? (M_ver - 1 - accepted_idx) : 0;
+    if (trim > 0 && slot_seq_len_[slot_id] >= trim) {
+        slot_seq_len_[slot_id] -= trim;
+        if (slot_id == 0) seq_len_ = slot_seq_len_[0];
+    }
     if (!opts_.use_gdp_v8) {
         if (accepted_idx != M_ver - 1) rollback_gdp_slot(slot_id, accepted_idx);
         return;
@@ -3699,6 +3754,16 @@ void NemoChonkEngine::commit_gdp_batch(int B, const int* slots, const int* accep
     if (B == 1 || !opts_.use_gdp_v8 || cfg_.num_gdp_layers <= 0 || B > kMaxMtpBatchSlots) {
         for (int b = 0; b < B; ++b) commit_gdp_slot(slots[b], accepted_idx[b], M_ver[b]);
         return;
+    }
+    for (int b = 0; b < B; ++b) {
+        const int s = slots[b];
+        if (s >= 0 && s < kMaxBatchSlots && M_ver[b] > 0 && accepted_idx[b] >= 0 && accepted_idx[b] < M_ver[b]) {
+            const int trim = M_ver[b] - 1 - accepted_idx[b];
+            if (trim > 0 && slot_seq_len_[s] >= trim) {
+                slot_seq_len_[s] -= trim;
+                if (s == 0) seq_len_ = slot_seq_len_[0];
+            }
+        }
     }
     const int L = cfg_.num_gdp_layers;
     const int BL = B * L;
@@ -3798,6 +3863,13 @@ void NemoChonkEngine::commit_gdp_batch(int B, const int* slots, const int* accep
 
 void NemoChonkEngine::commit_gdp_tree_slot(int slot_id, int n_steps, uint32_t packed_path, int win_node, int tree_n) {
     if (slot_id < 0 || slot_id >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
+    if (tree_n > 0 && n_steps > 0 && n_steps <= tree_n) {
+        const int trim = tree_n - n_steps;
+        if (trim > 0 && slot_seq_len_[slot_id] >= trim) {
+            slot_seq_len_[slot_id] -= trim;
+            if (slot_id == 0) seq_len_ = slot_seq_len_[0];
+        }
+    }
     if (!opts_.use_gdp_v8) {
         if (win_node != tree_n - 1) rollback_gdp_slot(slot_id, win_node);
         return;
@@ -4030,9 +4102,13 @@ void NemoChonkEngine::save_prefix_snapshot_into(
             static_cast<size_t>(3) * cfg_.dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
     }
     CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    const bool was_empty = ps.tokens.empty();
     ps.tokens = tokens;
     ps.mtp_valid = mtp_valid && (d_last_hidden != nullptr) && (!mtp_w_.has_3tap || d_last_taps != nullptr);
     ps.last_used_tick = ++prefix_lru_tick_;
+    if (was_empty && !ps.tokens.empty()) {
+        prefix_cache_count_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void NemoChonkEngine::save_prefix_snapshot_from_slot(
@@ -4068,6 +4144,7 @@ int NemoChonkEngine::try_restore_prefix_snapshot_for_slot(
     auto& ps = prefix_snap_[best_pslot];
     ps.last_used_tick = ++prefix_lru_tick_;
     last_restored_slot_ = best_pslot;
+    protected_prefix_slot_ = best_pslot;
 
     // Release any previous pages on this slot and share snapshot's ref-counted KV pages (0-copy!)
     for (int32_t pid : slot_pages_[slot]) release_kv_page(pid);
@@ -4077,6 +4154,7 @@ int NemoChonkEngine::try_restore_prefix_snapshot_for_slot(
         retain_kv_page(pid);
         slot_pages_[slot].push_back(pid);
     }
+    protected_prefix_slot_ = -1;
     sync_slot_page_table_to_gpu(slot);
 
     auto& gdp_dst = gdp_slots_[slot];
@@ -4150,6 +4228,8 @@ void NemoChonkEngine::clear_prefix_snapshot() {
         prefix_snap_[s].mtp_valid = false;
         prefix_snap_[s].last_used_tick = 0;
     }
+    prefix_cache_count_.store(0, std::memory_order_relaxed);
+    protected_prefix_slot_ = -1;
 }
 
 void NemoChonkEngine::mark_prefix_snapshot_mtp_valid(int slot) {
@@ -7014,7 +7094,8 @@ void NemoChonkEngine::prefill_slot(
     int n_img_tokens,
     bool compute_logits,
     int kv_pos_start,
-    bool skip_tail_l43_hint) {
+    bool skip_tail_l43_hint,
+    bool save_final_snap) {
 
     if (slot < 0 || slot >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
     if (T <= 0) return;
@@ -7081,7 +7162,7 @@ void NemoChonkEngine::prefill_slot(
         }
         off += chunk;
 
-        if (auto_snap && ((off < T && T > eff_chunk && off % eff_chunk == 0) || (off == T && T >= 512))) {
+        if (auto_snap && ((off < T && T > eff_chunk && off % eff_chunk == 0) || (save_final_snap && off == T && T >= 512))) {
             std::vector<int32_t> mid_toks(tokens, tokens + off);
             save_prefix_snapshot_from_slot(
                 slot, mid_toks, d_final_hidden_ + static_cast<size_t>(off - 1) * cfg_.dim, false,
@@ -7118,10 +7199,22 @@ void NemoChonkEngine::run_trunk_packed_prefill_on_stream(
         d_tok_embeddings_, d_token_ids_, d_streams_, cfg_.dim, cfg_.wide_residual.num_residuals, T_sum);
 
     int dense_slot = 0;
+    int block40_idx = -1;
+    const bool cap_e3 = (mtp_w_.has_3tap && d_eagle3_taps_ != nullptr);
     const float max_forget = cfg_.wide_residual.max_forget;
     const int wr_tpb = (cfg_.dim == 3072) ? 384 : 256;
     bool next_preread = false;
     bool final_preread = false;
+    auto maybe_tap_e3_packed = [&](int b40) {
+        if (!cap_e3) return;
+        if (b40 == kEagle3Taps[0] + 1) {
+            eagle3_pack_tap_unit_rmsnorm_bf16_kernel<<<T_sum, 256, 0, stream_>>>(
+                d_normed_, d_eagle3_taps_, T_sum, cfg_.dim, 0, cfg_.norm_eps);
+        } else if (b40 == kEagle3Taps[1] + 1) {
+            eagle3_pack_tap_unit_rmsnorm_bf16_kernel<<<T_sum, 256, 0, stream_>>>(
+                d_normed_, d_eagle3_taps_, T_sum, cfg_.dim, 1, cfg_.norm_eps);
+        }
+    };
 
     auto emit_block_write_and_next_read = [&](const __nv_bfloat16* update, const __nv_bfloat16* extra_update,
                                               const WideResConnWeights& wconn, size_t bi) {
@@ -7284,12 +7377,14 @@ void NemoChonkEngine::run_trunk_packed_prefill_on_stream(
         const auto& b = cfg_.blocks[bi];
         switch (b.kind) {
             case BlockKind::GDP: {
+                ++block40_idx;
                 const auto& gw = gdp_w_[b.gdp_slot];
                 if (!next_preread) {
                     wide_residual_read_rmsnorm_kernel<<<T_sum, wr_tpb, 0, stream_>>>(
                         d_streams_, gw.conn.read_logit, gw.attention_norm, d_normed_, cfg_.dim, cfg_.norm_eps, T_sum);
                 }
                 next_preread = false;
+                maybe_tap_e3_packed(block40_idx);
                 run_packed_gdp(b.gdp_slot);
                 emit_block_write_and_next_read(d_mix_out_, nullptr, gw.conn, bi);
                 break;
@@ -7307,6 +7402,7 @@ void NemoChonkEngine::run_trunk_packed_prefill_on_stream(
                 break;
             }
             case BlockKind::SHORTCUT_MOE_DSA: {
+                ++block40_idx;
                 const auto& dw = dsa_w_[b.dsa_slot];
                 const auto& mw = moe_w_[b.moe_slot];
                 if (!next_preread) {
@@ -7317,6 +7413,7 @@ void NemoChonkEngine::run_trunk_packed_prefill_on_stream(
                         cfg_.dim, cfg_.norm_eps, T_sum);
                 }
                 next_preread = false;
+                maybe_tap_e3_packed(block40_idx);
                 run_packed_dsa(b.dsa_slot);
                 launch_wide_residual_write_and_read_bf16(
                     d_streams_, d_mix_out_, nullptr, dw.conn.write_logit, dw.conn.retention_logit, max_forget,
@@ -7326,6 +7423,7 @@ void NemoChonkEngine::run_trunk_packed_prefill_on_stream(
                 break;
             }
             case BlockKind::SHORTCUT_MOE_GDP: {
+                ++block40_idx;
                 const auto& gw = gdp_w_[b.gdp_slot];
                 const auto& mw = moe_w_[b.moe_slot];
                 if (!next_preread) {
@@ -7336,6 +7434,7 @@ void NemoChonkEngine::run_trunk_packed_prefill_on_stream(
                         cfg_.dim, cfg_.norm_eps, T_sum);
                 }
                 next_preread = false;
+                maybe_tap_e3_packed(block40_idx);
                 run_packed_gdp(b.gdp_slot);
                 launch_wide_residual_write_and_read_bf16(
                     d_streams_, d_mix_out_, nullptr, gw.conn.write_logit, gw.conn.retention_logit, max_forget,
@@ -7351,6 +7450,11 @@ void NemoChonkEngine::run_trunk_packed_prefill_on_stream(
     if (!final_preread) {
         wide_residual_read_rmsnorm_kernel<<<T_sum, wr_tpb, 0, stream_>>>(
             d_streams_, d_readout_logit_, d_final_norm_, d_final_hidden_, cfg_.dim, cfg_.norm_eps, T_sum);
+    }
+    if (cap_e3) {
+        const int vec_d = cfg_.dim >> 3;
+        dflash_pack_tap_bf16_kernel<<<dim3((vec_d + 255) / 256, T_sum), 256, 0, stream_>>>(
+            d_final_hidden_, d_eagle3_taps_, T_sum, cfg_.dim, 3, 2);
     }
     (void)D;
 }
@@ -7403,6 +7507,12 @@ void NemoChonkEngine::prefill_batch_slots(
         CHONK_CUDA_CHECK(cudaMemcpyAsync(
             d_slot_verify_hidden_ + static_cast<size_t>(slots[b]) * kMaxVerifySlots * D,
             src_h, D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        if (mtp_w_.has_3tap && d_slot_verify_taps_ != nullptr && d_eagle3_taps_ != nullptr) {
+            const __nv_bfloat16* src_taps = d_eagle3_taps_ + static_cast<size_t>(off + lens[b] - 1) * 3 * D;
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                d_slot_verify_taps_ + static_cast<size_t>(slots[b]) * kMaxVerifySlots * 3 * D,
+                src_taps, 3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        }
         slot_seq_len_[slots[b]] = lens[b];
         if (slots[b] == 0) seq_len_ = lens[b];
         off += lens[b];
@@ -8144,7 +8254,7 @@ void NemoChonkEngine::step_mtp_round_from_d0(
     if (kv_pos + M_ver > opts_.max_seq_len || mtp_pos + mtp_depth - 1 > opts_.max_seq_len) {
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
-    ensure_slot_pages(0, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + mtp_depth - 1));
+    ensure_slot_pages_dual(0, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + mtp_depth - 1);
     ensure_scratch(M_ver);
     ensure_hidden_capacity(M_ver);
     const int V = cfg_.vocab_size;
@@ -8248,7 +8358,7 @@ void NemoChonkEngine::step_mtp_round_fused(
     if (kv_pos + M_ver > opts_.max_seq_len || mtp_pos + T_sync + mtp_depth - 1 > opts_.max_seq_len) {
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
-    ensure_slot_pages(0, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + T_sync + mtp_depth - 1));
+    ensure_slot_pages_dual(0, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + T_sync + mtp_depth - 1);
     ensure_scratch(std::max(M_ver, T_sync));
     ensure_hidden_capacity(std::max(M_ver, T_sync));
     const int V = cfg_.vocab_size;
@@ -8358,7 +8468,7 @@ void NemoChonkEngine::step_mtp_round_from_d0_sample(
     if (kv_pos + M_ver > opts_.max_seq_len || mtp_pos + mtp_depth - 1 > opts_.max_seq_len) {
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
-    ensure_slot_pages(0, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + mtp_depth - 1));
+    ensure_slot_pages_dual(0, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + mtp_depth - 1);
     ensure_scratch(M_ver);
     ensure_hidden_capacity(M_ver);
     const int V = cfg_.vocab_size;
@@ -8483,7 +8593,7 @@ void NemoChonkEngine::step_mtp_round_fused_sample(
     if (kv_pos + M_ver > opts_.max_seq_len || mtp_pos + T_sync + mtp_depth - 1 > opts_.max_seq_len) {
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
-    ensure_slot_pages(0, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + T_sync + mtp_depth - 1));
+    ensure_slot_pages_dual(0, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + T_sync + mtp_depth - 1);
     ensure_scratch(std::max(M_ver, T_sync));
     ensure_hidden_capacity(std::max(M_ver, T_sync));
     const int V = cfg_.vocab_size;
@@ -9037,7 +9147,7 @@ void NemoChonkEngine::step_mtp_batch(
         if (kv_end > opts_.max_seq_len || mtp_end > opts_.max_seq_len) {
             throw std::runtime_error("Sequence length exceeds max_seq_len");
         }
-        ensure_slot_pages(s, std::min(in[b].kv_pos, in[b].mtp_pos), std::max(kv_end, mtp_end));
+        ensure_slot_pages_dual(s, in[b].kv_pos, kv_end, in[b].mtp_pos, mtp_end);
 
         h_slots[b] = s;
         h_kv_pos[b] = in[b].kv_pos;
@@ -9748,7 +9858,7 @@ void NemoChonkEngine::step_mtp_fused_c1(
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
 
-    ensure_slot_pages(slot, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + T_sync + mtp_depth - 1));
+    ensure_slot_pages_dual(slot, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + T_sync + mtp_depth - 1);
     ensure_scratch(std::max(M_ver, T_sync));
     ensure_hidden_capacity(std::max(M_ver, T_sync));
 
@@ -9864,7 +9974,7 @@ void NemoChonkEngine::step_mtp_fused_c1_sample(
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
 
-    ensure_slot_pages(slot, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + T_sync + mtp_depth - 1));
+    ensure_slot_pages_dual(slot, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + T_sync + mtp_depth - 1);
     ensure_scratch(std::max(M_ver, T_sync));
     ensure_hidden_capacity(std::max(M_ver, T_sync));
 
@@ -9996,7 +10106,7 @@ int NemoChonkEngine::step_mtp_fused_c1_sample_gpu(
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
 
-    ensure_slot_pages(slot, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + T_sync + mtp_depth - 1));
+    ensure_slot_pages_dual(slot, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + T_sync + mtp_depth - 1);
     ensure_scratch(std::max(M_ver, T_sync));
     ensure_hidden_capacity(std::max(M_ver, T_sync));
 
@@ -10148,7 +10258,7 @@ int NemoChonkEngine::step_mtp_tree5_c1_sample_gpu(
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
 
-    ensure_slot_pages(slot, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + T_sync + 2));
+    ensure_slot_pages_dual(slot, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + T_sync + 2);
     ensure_scratch(std::max(M_ver, T_sync));
     ensure_hidden_capacity(std::max(M_ver, T_sync));
 
@@ -10313,7 +10423,7 @@ void NemoChonkEngine::step_mtp_morph_c1(
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
 
-    ensure_slot_pages(slot, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + T_sync + 3));
+    ensure_slot_pages_dual(slot, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + T_sync + 3);
     ensure_scratch(std::max(M_ver, T_sync));
     ensure_hidden_capacity(std::max(M_ver, T_sync));
 
@@ -10563,8 +10673,7 @@ void NemoChonkEngine::step_mtp_while_c1(
     const int max_mtp_k = opts_.max_seq_len - (mtp_pos + n_sync) + 1;
     max_k_draft = std::max(1, std::min(max_k_draft, std::min(max_kv_k, max_mtp_k)));
 
-    ensure_slot_pages(slot, std::min(kv_pos, mtp_pos),
-                      std::max(kv_pos + max_k_draft + 1, mtp_pos + n_sync + max_k_draft));
+    ensure_slot_pages_dual(slot, kv_pos, kv_pos + max_k_draft + 1, mtp_pos, mtp_pos + n_sync + max_k_draft);
     ensure_scratch(std::max(n_sync, max_k_draft + 1));
     ensure_hidden_capacity(std::max(n_sync, max_k_draft + 1));
 
@@ -10798,7 +10907,7 @@ void NemoChonkEngine::step_mtp_tree5_c1(
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
 
-    ensure_slot_pages(slot, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + T_sync + 2));
+    ensure_slot_pages_dual(slot, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + T_sync + 2);
     ensure_scratch(std::max(M_ver, T_sync));
     ensure_hidden_capacity(std::max(M_ver, T_sync));
 
@@ -10911,7 +11020,7 @@ void NemoChonkEngine::step_mtp_tree6_c1(
         throw std::runtime_error("Sequence length exceeds max_seq_len");
     }
 
-    ensure_slot_pages(slot, std::min(kv_pos, mtp_pos), std::max(kv_pos + M_ver, mtp_pos + T_sync + 3));
+    ensure_slot_pages_dual(slot, kv_pos, kv_pos + M_ver, mtp_pos, mtp_pos + T_sync + 3);
     ensure_scratch(std::max(M_ver, T_sync));
     ensure_hidden_capacity(std::max(M_ver, T_sync));
 
@@ -11076,8 +11185,7 @@ void NemoChonkEngine::step_mtp_dynamic_c1(
     const int max_mtp_k = opts_.max_seq_len - (mtp_pos + n_sync) + 1;
     max_k_draft = std::max(1, std::min(max_k_draft, std::min(max_kv_k, max_mtp_k)));
 
-    ensure_slot_pages(slot, std::min(kv_pos, mtp_pos),
-                      std::max(kv_pos + max_k_draft + 1, mtp_pos + n_sync + max_k_draft));
+    ensure_slot_pages_dual(slot, kv_pos, kv_pos + max_k_draft + 1, mtp_pos, mtp_pos + n_sync + max_k_draft);
     ensure_scratch(std::max(n_sync, max_k_draft + 1));
     ensure_hidden_capacity(std::max(n_sync, max_k_draft + 1));
 
