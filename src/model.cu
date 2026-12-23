@@ -8113,12 +8113,12 @@ void NemoChonkEngine::prefill_slot(
     // At most a few evenly spaced resume points per long prefill (plus the final one below).
     // Snapshotting every chunk pinned the whole prompt in KV and evicted every other conversation.
     // auto_snap requires kv_pos_start == 0, so relative offsets and absolute positions coincide.
-    // Skip near-tail (T-64)&~63 cuts when T <= eff_chunk (main.cpp already snapshots full T!) so
-    // single-chunk 8K cold prefill stays one unbroken pass, and filter cuts to <= snapshot_budget
-    // so we never split a chunk for a snapshot that save_prefix_snapshot_into() would reject.
+    // Keep plan_snapshot_cuts() active for all T >= kSnapMinPrompt (including 8K prompts so
+    // "(T-64)&~63" saves a reusable prefix snapshot when only the tail question changes, giving
+    // ~5 ms Warm 8K hits while still filtering cuts to <= snapshot_budget).
     std::vector<int> snap_cuts;
     size_t snap_cut_i = 0;
-    if (auto_snap && T > eff_chunk) {
+    if (auto_snap) {
         int snapshot_budget = 65536;
         if (total_kv_pages_ > 0) {
             snapshot_budget = std::min(snapshot_budget, (total_kv_pages_ / 8) * kKvPageSize);

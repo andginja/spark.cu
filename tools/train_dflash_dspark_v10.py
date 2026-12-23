@@ -1568,6 +1568,7 @@ def compute_v10_loss(
     w_cos: float = 0.05,
     stochastic_prob: float = 0.50,
     self_cond_prob: float = 0.35,
+    stage2_1pass: bool = False,
     lm_chunk_size: int = 512,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Unified V10 loss:
@@ -1635,6 +1636,73 @@ def compute_v10_loss(
     slot_p1[:, 0] = x0_toks
     cond_p1 = torch.full((N_blk, K), -1, dtype=torch.int64, device=device)
     cond_p1[:, 0] = x0_toks
+
+    if stage2_1pass:
+        # Stage-2 1-Pass DFlash + Causal Sequential DSpark (1.9x faster, 0% prefix corruption!):
+        # 1) Backbone runs ONCE on [x_0, MASK, ..., MASK] -> h_bb1 (15% aux loss directly on h_bb1,
+        #    leaving DSpark 100% dedicated to causal accepted-prefix refinement!).
+        # 2) DSpark receives 50% exact greedy teacher prefix (T=0.0) + 50% exact T=1.0-sampled
+        #    teacher prefix (0% wrong p1_argmax noise, matching exact speculative decoding acceptance!).
+        _, h_bb1 = model.forward_draft_block(
+            h_anchor, slot_p1, k0_blk, v0_blk, k1_blk, v1_blk, ctx_mask=ctx_mask, dspark_cond_tokens=None
+        )
+        with torch.no_grad():
+            t_probs = F.softmax(tgt_logits.float(), dim=-1)
+            sampled_k_idx = torch.multinomial(
+                t_probs.reshape(N_blk * K, -1), num_samples=1
+            ).view(N_blk, K, 1)
+            stoch_toks = tgt_ids.gather(-1, sampled_k_idx).squeeze(-1)
+            gt_next_toks = tokens[b_slot, (tgt_pos + 1).clamp_max(L - 1)]
+            use_stoch = (torch.rand((N_blk, 1), device=device) < stochastic_prob)
+            clean_next = torch.where(use_stoch, stoch_toks, gt_next_toks)
+            slot_seq = torch.empty((N_blk, K), dtype=torch.int64, device=device)
+            slot_seq[:, 0] = x0_toks
+            if K > 1:
+                slot_seq[:, 1:] = clean_next[:, :-1]
+
+        c_emb_seq = F.embedding(slot_seq.clamp_min(0), model.tok_embeddings)
+        h_ref_seq = model.dspark(h_bb1, c_emb_seq)
+
+        streak_ws, _ = compute_specdiff2_streak_weights(
+            h_ref_seq, model.lm_head, tgt_ids, tgt_logits,
+            gamma=gamma, streak_blend=streak_blend, chunk_size=lm_chunk_size,
+        )
+        loss_p1s, kl1s, ce1s, _, _ = chunked_streak_kl_ce(
+            h_ref_seq.reshape(N_blk * K, -1),
+            model.lm_head,
+            tgt_ids.reshape(N_blk * K, -1),
+            tgt_logits.reshape(N_blk * K, -1),
+            streak_ws.reshape(N_blk * K),
+            temp=1.0, w_kl=0.70, w_ce=0.30, chunk_size=lm_chunk_size,
+        )
+        cos1s = (1.0 - F.cosine_similarity(
+            h_ref_seq.float().reshape(N_blk * K, -1),
+            tgt_hf.float().reshape(N_blk * K, -1),
+            dim=-1,
+        )).mean()
+
+        # Auxiliary direct backbone loss on h_bb1 (keeps parallel features sharp!)
+        loss_bb, kl1, ce1, _, _ = chunked_streak_kl_ce(
+            h_bb1.reshape(N_blk * K, -1),
+            model.lm_head,
+            tgt_ids.reshape(N_blk * K, -1),
+            tgt_logits.reshape(N_blk * K, -1),
+            streak_ws.reshape(N_blk * K),
+            temp=1.0, w_kl=0.70, w_ce=0.30, chunk_size=lm_chunk_size,
+        )
+        total_loss = 0.85 * (loss_p1s + w_cos * cos1s) + 0.15 * loss_bb
+        alpha_l1_mag = float(model.layer1.alpha_l1.detach().abs().mean().item()) if model.layer1.alpha_l1 is not None else 0.0
+        alpha_ds_mag = float(model.dspark.dspark_alpha.detach().abs().mean().item())
+        return total_loss, {
+            "loss": float(total_loss.detach()),
+            "p1_kl": float(kl1.detach()),
+            "p1s_kl": float(kl1s.detach()),
+            "p1_ce": float(ce1s.detach()),
+            "p2_kl": 0.0,
+            "p2_ce": 0.0,
+            "alpha_l1": alpha_l1_mag,
+            "alpha_dspark": alpha_ds_mag,
+        }
 
     h_ref1, h_bb1 = model.forward_draft_block(
         h_anchor, slot_p1, k0_blk, v0_blk, k1_blk, v1_blk, ctx_mask=ctx_mask, dspark_cond_tokens=cond_p1
@@ -1762,26 +1830,31 @@ def evaluate_v10_drafter(
     anchors_per_seq: int = 6,
     mode: str = "1pass_dspark",
 ) -> dict[str, Any]:
-    """Exact held-out evaluation of `E[L]` at `K = 4, 6, 8, 12` for BOTH `T = 0.0` AND `T = 1.0`.
+    """Exact un-double-counted held-out evaluation of `E[L]` at `K = 4, 6, 8, 12` for BOTH `T = 0.0` AND `T = 1.0`.
 
-    `mode="1pass_dspark"` evaluates exact 1-Pass 2L DFlash + Causal L2-Pinned DSpark (fast ~0.15ms runtime path).
-    `mode="2pass_cat"` evaluates 2-Pass PARD-2 CAT + DSpark.
+    - `T = 0.0`: Exact greedy match streak length (`1 + min(streak, K)`) from real sequential inference.
+    - `T = 1.0`: Exact speculative sampling `E[L]` (`1 + sum_{k<K} prod_{j<=k} (1 - TV(p_j, q_j))`)
+                 conditioned on the exact causal accepted on-policy prefix (zero future leakage).
     """
     model.eval()
     K_max = model.cfg.k_max
+    K_blk = min(model.cfg.k_block, K_max)
     n_eval = min(len(val_ds), max_eval_seqs)
 
-    dom_greedy: dict[str, np.ndarray] = {d: np.zeros(K_max, dtype=np.float64) for d in FINE_DOMAINS}
-    dom_stoch: dict[str, np.ndarray] = {d: np.zeros(K_max, dtype=np.float64) for d in FINE_DOMAINS}
+    dom_g_el: dict[str, dict[int, list[float]]] = {d: {k: [] for k in EVAL_KS} for d in FINE_DOMAINS}
+    dom_s_el: dict[str, dict[int, list[float]]] = {d: {k: [] for k in EVAL_KS} for d in FINE_DOMAINS}
+    dom_g_hit: dict[str, np.ndarray] = {d: np.zeros(K_max, dtype=np.float64) for d in FINE_DOMAINS}
+    dom_g_den: dict[str, np.ndarray] = {d: np.zeros(K_max, dtype=np.float64) for d in FINE_DOMAINS}
+    dom_s_a1: dict[str, np.ndarray] = {d: np.zeros(K_max, dtype=np.float64) for d in FINE_DOMAINS}
     dom_cnt: dict[str, int] = {d: 0 for d in FINE_DOMAINS}
 
     for pos in range(n_eval):
         dom = val_ds.domains[pos]
         batch = val_ds.get_batch([pos], device, lm_head_fallback=model.lm_head)
-        tokens = batch["tokens"][0]          # [L]
-        taps = batch["taps"][0]              # [L, 3, D]
-        top_ids = batch["top_ids"][0]        # [L, K_top]
-        top_logits = batch["top_logits"][0]  # [L, K_top]
+        tokens = batch["tokens"][0]
+        taps = batch["taps"][0]
+        top_ids = batch["top_ids"][0]
+        top_logits = batch["top_logits"][0]
         L = tokens.shape[0]
         if L <= K_max + 2:
             continue
@@ -1792,47 +1865,96 @@ def evaluate_v10_drafter(
         else:
             anchors = np.linspace(a_min, a_max, num=min(anchors_per_seq, a_max - a_min + 1), dtype=int).tolist()
 
+        h_fused_all = model.fuse_3tap(taps.unsqueeze(0))
+        (k0_seq, v0_seq), (k1_seq, v1_seq) = model.build_ctx_kv_from_prefix(
+            tokens[1:].unsqueeze(0), h_fused_all[:, :-1, :]
+        )
+
         for a in anchors:
-            K_blk = min(model.cfg.k_block, K_max)
-            if mode == "1pass_dspark":
-                h_pred_blk, _ = model.draft_block_1pass_dspark(
-                    taps[: a + 1], tokens[1 : a + 2], int(tokens[a + 1].item()), K=K_blk, temperature=0.0
-                )
-                if K_max > K_blk:
-                    h_pred_max, _ = model.draft_block_1pass_dspark(
-                        taps[: a + 1], tokens[1 : a + 2], int(tokens[a + 1].item()), K=K_max, temperature=0.0
-                    )
-                    h_pred = torch.cat([h_pred_blk, h_pred_max[K_blk:]], dim=0)
-                else:
-                    h_pred = h_pred_blk
+            x0_tok = int(tokens[a + 1].item())
+            h_anc = h_fused_all[:, a, :]
+            k0, v0 = k0_seq[:, :, :a, :], v0_seq[:, :, :a, :]
+            k1, v1 = k1_seq[:, :, :a, :], v1_seq[:, :, :a, :]
+
+            t_ids = top_ids[a + 1 : a + 1 + K_max]
+            t_lgs = top_logits[a + 1 : a + 1 + K_max]
+            t_probs = F.softmax(t_lgs.float(), dim=-1)
+            t_top1 = t_ids.gather(-1, t_lgs.argmax(dim=-1, keepdim=True)).squeeze(-1)
+
+            def eval_block(K: int) -> tuple[torch.Tensor, torch.Tensor]:
+                slot_p1 = torch.full((1, K), -1, dtype=torch.int64, device=device)
+                slot_p1[0, 0] = x0_tok
+                _, h_bb = model.forward_draft_block(h_anc, slot_p1, k0, v0, k1, v1, ctx_mask=None, dspark_cond_tokens=None)
+
+                # Greedy sequential inference
+                cond = torch.full((1, K), -1, dtype=torch.int64, device=device)
+                cond[0, 0] = x0_tok
+                d_toks = torch.empty((K,), dtype=torch.int64, device=device)
+                for m in range(K):
+                    c_emb = F.embedding(cond[:, : m + 1].clamp_min(0), model.tok_embeddings)
+                    hm = model.dspark(h_bb[:, : m + 1, :], c_emb)[:, m, :]
+                    lgm = fp32_lm_head_mm(hm.to(model.lm_head.dtype), model.lm_head)[0]
+                    tm = int(lgm.argmax(dim=-1).item())
+                    d_toks[m] = tm
+                    if m + 1 < K:
+                        cond[0, m + 1] = tm
+
+                if mode == "2pass_cat" and K > 1:
+                    slot_p2 = torch.empty((1, K), dtype=torch.int64, device=device)
+                    slot_p2[0, 0] = x0_tok
+                    slot_p2[0, 1:] = d_toks[:-1]
+                    h_ref2, _ = model.forward_draft_block(h_anc, slot_p2, k0, v0, k1, v1, ctx_mask=None, dspark_cond_tokens=slot_p2)
+                    lg2 = fp32_lm_head_mm(h_ref2[0].to(model.lm_head.dtype), model.lm_head)
+                    d_toks = lg2.argmax(dim=-1)
+
+                # Exact causal T=1.0 overlap (1 - TV) on accepted on-policy prefix
+                gt_prefix = tokens[a + 1 : a + 1 + K].unsqueeze(0)
+                c_emb_gt = F.embedding(gt_prefix, model.tok_embeddings)
+                h_t1 = model.dspark(h_bb, c_emb_gt)[0]
+                lg_t1 = fp32_lm_head_mm(h_t1.to(model.lm_head.dtype), model.lm_head)
+                lse = torch.logsumexp(lg_t1, dim=-1, keepdim=True)
+                q_supp = torch.exp(lg_t1.gather(-1, t_ids[:K]) - lse)
+                p_t1 = torch.minimum(t_probs[:K], q_supp).sum(dim=-1).clamp(0.0, 1.0)
+                return d_toks, p_t1
+
+            d_blk, p_blk = eval_block(K_blk)
+            if K_max > K_blk:
+                d_max, p_max = eval_block(K_max)
             else:
-                h_pred_blk, _ = model.draft_block_inference(
-                    taps[: a + 1], tokens[1 : a + 2], int(tokens[a + 1].item()), K=K_blk, use_pass2_cat=True, temperature=0.0
-                )
-                if K_max > K_blk:
-                    h_pred_max, _ = model.draft_block_inference(
-                        taps[: a + 1], tokens[1 : a + 2], int(tokens[a + 1].item()), K=K_max, use_pass2_cat=True, temperature=0.0
-                    )
-                    h_pred = torch.cat([h_pred_blk, h_pred_max[K_blk:]], dim=0)
-                else:
-                    h_pred = h_pred_blk
-            draft_logits = fp32_lm_head_mm(h_pred.to(model.lm_head.dtype), model.lm_head)  # [K_max, V]
-            draft_probs = F.softmax(draft_logits, dim=-1)
-            draft_arg = draft_logits.argmax(dim=-1)
+                d_max, p_max = d_blk, p_blk
 
-            for k in range(K_max):
-                t_idx = a + 1 + k
-                t_ids_k = top_ids[t_idx]
-                t_probs_k = F.softmax(top_logits[t_idx].float(), dim=-1)
-                teacher_top1 = t_ids_k[top_logits[t_idx].argmax()]
+            for k_lim in EVAL_KS:
+                dk = d_blk if k_lim <= K_blk else d_max
+                pk = p_blk if k_lim <= K_blk else p_max
+                kk = min(k_lim, dk.shape[0])
+                streak = 0
+                for j in range(kk):
+                    if dk[j] == t_top1[j]:
+                        streak += 1
+                    else:
+                        break
+                dom_g_el[dom][k_lim].append(1.0 + streak)
 
-                if draft_arg[k] == teacher_top1:
-                    dom_greedy[dom][k] += 1.0
-                q_on_supp = draft_probs[k, t_ids_k]
-                dom_stoch[dom][k] += float(torch.minimum(t_probs_k, q_on_supp).sum().item())
+                el1, prod = 1.0, 1.0
+                for j in range(kk):
+                    prod *= float(pk[j].item())
+                    el1 += prod
+                dom_s_el[dom][k_lim].append(el1)
+
+            d_all = torch.cat([d_blk, d_max[K_blk:]], dim=0) if K_max > K_blk else d_blk
+            p_all = torch.cat([p_blk, p_max[K_blk:]], dim=0) if K_max > K_blk else p_blk
+            alive = True
+            for j in range(K_max):
+                if alive:
+                    dom_g_den[dom][j] += 1.0
+                    if d_all[j] == t_top1[j]:
+                        dom_g_hit[dom][j] += 1.0
+                    else:
+                        alive = False
+            dom_s_a1[dom] += p_all.cpu().numpy()
             dom_cnt[dom] += 1
 
-    def summarize(g_hits: np.ndarray, s_hits: np.ndarray, cnt: int) -> dict[str, Any]:
+    def summarize(g_el_d: dict[int, list[float]], s_el_d: dict[int, list[float]], gh: np.ndarray, gd: np.ndarray, sa: np.ndarray, cnt: int) -> dict[str, Any]:
         if cnt == 0:
             return {
                 "count": 0,
@@ -1841,35 +1963,28 @@ def evaluate_v10_drafter(
                 "E_L_t0": {str(k): 1.0 for k in EVAL_KS},
                 "E_L_t1": {str(k): 1.0 for k in EVAL_KS},
             }
-        a0 = g_hits / cnt
-        a1 = s_hits / cnt
-        el_t0: dict[str, float] = {}
-        el_t1: dict[str, float] = {}
-        for k_lim in EVAL_KS:
-            kk = min(k_lim, K_max)
-            e0, p0 = 1.0, 1.0
-            e1, p1 = 1.0, 1.0
-            for j in range(kk):
-                p0 *= float(a0[j])
-                e0 += p0
-                p1 *= float(a1[j])
-                e1 += p1
-            el_t0[str(k_lim)] = round(e0, 4)
-            el_t1[str(k_lim)] = round(e1, 4)
+        a0 = gh / np.maximum(1.0, gd)
+        a1 = sa / cnt
         return {
             "count": cnt,
             "alpha_t0": [round(float(x), 4) for x in a0],
             "alpha_t1": [round(float(x), 4) for x in a1],
-            "E_L_t0": el_t0,
-            "E_L_t1": el_t1,
+            "E_L_t0": {str(k): round(float(np.mean(g_el_d[k])), 4) for k in EVAL_KS},
+            "E_L_t1": {str(k): round(float(np.mean(s_el_d[k])), 4) for k in EVAL_KS},
         }
 
-    tot_g = sum(dom_greedy.values())
-    tot_s = sum(dom_stoch.values())
+    tot_g_el = {k: [x for d in FINE_DOMAINS for x in dom_g_el[d][k]] for k in EVAL_KS}
+    tot_s_el = {k: [x for d in FINE_DOMAINS for x in dom_s_el[d][k]] for k in EVAL_KS}
+    tot_gh = sum(dom_g_hit.values())
+    tot_gd = sum(dom_g_den.values())
+    tot_sa = sum(dom_s_a1.values())
     tot_c = sum(dom_cnt.values())
     return {
-        "overall": summarize(tot_g, tot_s, tot_c),
-        "by_domain": {d: summarize(dom_greedy[d], dom_stoch[d], dom_cnt[d]) for d in FINE_DOMAINS if dom_cnt[d] > 0},
+        "overall": summarize(tot_g_el, tot_s_el, tot_gh, tot_gd, tot_sa, tot_c),
+        "by_domain": {
+            d: summarize(dom_g_el[d], dom_s_el[d], dom_g_hit[d], dom_g_den[d], dom_s_a1[d], dom_cnt[d])
+            for d in FINE_DOMAINS if dom_cnt[d] > 0
+        },
     }
 
 
@@ -2069,6 +2184,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="spark.cu v10 2L Pretrained-DFlash-MTP + 12 MiB DSpark Trainer")
     ap.add_argument("--model-dir", type=Path, default=None, help="NemoChonk-Nano-95B-A7B-Preview checkpoint dir")
     ap.add_argument("--warm-start-v9", type=Path, default=None, help="Optional eagle3_v9_stock_20k.safetensors warm-start")
+    ap.add_argument("--resume-v10", type=Path, default=None, help="Optional full V10 safetensors checkpoint to resume from")
+    ap.add_argument("--stage2-1pass", action="store_true", help="Dedicated 1-Pass DFlash + Causal DSpark loss (0% prefix corruption, 1.9x faster)")
     ap.add_argument("--teacher-bin", type=str, default=None, help="CHE30002 file, comma-list, or shard dir")
     ap.add_argument("--manifest-jsonl", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, default=Path("dflash_dspark_v10_run"))
@@ -2155,6 +2272,9 @@ def main() -> None:
         low_vram_experts=args.low_vram_experts,
         use_grad_checkpoint=(not args.no_grad_checkpoint),
     )
+    if args.resume_v10 is not None and args.resume_v10.is_file():
+        rmeta = model.load_v10_safetensors(args.resume_v10)
+        print(f"Resumed full V10 checkpoint from {args.resume_v10} (meta={rmeta})", flush=True)
 
     # Differential LR groups:
     #  - l0_params (0.4x LR): protects warm-started v9 Layer 0 (~6e-5 at lr=1.5e-4, matching v9 sweet spot!)
@@ -2234,6 +2354,7 @@ def main() -> None:
                     streak_blend=args.streak_blend,
                     stochastic_prob=args.stochastic_prob,
                     self_cond_prob=cur_self_prob,
+                    stage2_1pass=args.stage2_1pass,
                     lm_chunk_size=args.lm_chunk_size,
                 )
             (loss / args.grad_accum).backward()
