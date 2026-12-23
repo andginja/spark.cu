@@ -73,6 +73,7 @@ void RequestHandle::stream(const TokenEmitFn& emit_token, GenerationStats& stats
     // the scheduler thread reaps the slot on its next tick and frees GPU state!
     std::lock_guard<std::mutex> lk(state_->mu);
     stats_out = state_->stats;
+    if (stats_out.error.empty() && !state_->error.empty()) stats_out.error = state_->error;
 }
 
 GenerationStats RequestHandle::wait() {
@@ -80,7 +81,9 @@ GenerationStats RequestHandle::wait() {
     state_->cv.wait(lk, [&]() {
         return state_->finished.load(std::memory_order_acquire);
     });
-    return state_->stats;
+    GenerationStats stats = state_->stats;
+    if (stats.error.empty() && !state_->error.empty()) stats.error = state_->error;
+    return stats;
 }
 
 // ---------------------------------------------------------------------------
@@ -130,7 +133,11 @@ void ContinuousBatchScheduler::stop() {
         st->client_alive.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(st->mu);
-            st->stats.finish_reason = "stop";
+            // The request never ran: surface an error instead of a clean "stop" with zero
+            // tokens (issue #4: never a 200 with completion_tokens 0 and no error).
+            st->error = "scheduler stopped before generation started";
+            st->stats.error = st->error;
+            st->stats.finish_reason = "error";
             st->finished.store(true, std::memory_order_release);
         }
         st->cv.notify_all();
@@ -158,7 +165,8 @@ std::shared_ptr<RequestHandle> ContinuousBatchScheduler::submit(ScheduledRequest
         {
             std::lock_guard<std::mutex> lk(st->mu);
             st->error = "scheduler not running";
-            st->stats.finish_reason = "stop";
+            st->stats.error = st->error;
+            st->stats.finish_reason = "error";
             st->finished.store(true, std::memory_order_release);
         }
         st->cv.notify_all();
@@ -206,6 +214,7 @@ SchedulerStats ContinuousBatchScheduler::stats() const {
     s.total_admitted = total_admitted_.load(std::memory_order_relaxed);
     s.total_completed = total_completed_.load(std::memory_order_relaxed);
     s.total_cancelled = total_cancelled_.load(std::memory_order_relaxed);
+    s.total_failed = total_failed_.load(std::memory_order_relaxed);
     s.total_batch_steps = total_batch_steps_.load(std::memory_order_relaxed);
     s.max_concurrent_batch_observed = max_concurrent_batch_.load(std::memory_order_relaxed);
     s.total_prompt_tokens = total_prompt_tokens_.load(std::memory_order_relaxed);
@@ -306,7 +315,7 @@ void ContinuousBatchScheduler::emit_token_to_state(ActiveSlot& slot, int32_t tok
     }
 }
 
-void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, const char* reason, bool cancelled) {
+void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, const char* reason, bool cancelled, bool failed) {
     if (slot.finished) return;
     slot.finished = true;
 
@@ -328,12 +337,19 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, const char* reason,
     st->cv.notify_all();
 
     if (slot.slot_id >= 0) {
-        backend_.free_slot(slot.slot_id);
+        // Cleanup must never throw: an escaping exception would std::terminate the scheduler
+        // thread and the whole server with it. Swallow and leak the backend slot instead.
+        try {
+            backend_.free_slot(slot.slot_id);
+        } catch (...) {
+        }
         slot_in_use_[static_cast<size_t>(slot.slot_id)] = false;
         slot.slot_id = -1;
     }
 
-    if (cancelled) {
+    if (failed) {
+        total_failed_.fetch_add(1, std::memory_order_relaxed);
+    } else if (cancelled) {
         total_cancelled_.fetch_add(1, std::memory_order_relaxed);
     } else {
         total_completed_.fetch_add(1, std::memory_order_relaxed);
@@ -348,29 +364,47 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, const char* reason,
     }
 }
 
+void ContinuousBatchScheduler::fail_slot(ActiveSlot& slot, const std::string& err) {
+    if (slot.finished) return;
+    {
+        std::lock_guard<std::mutex> lk(slot.state->mu);
+        slot.state->error = err;
+        slot.state->stats.error = err;
+    }
+    finish_slot(slot, "error", false, true);
+}
+
 void ContinuousBatchScheduler::cancel_prefilling_slot(
     PrefillingSlot& ps, const char* reason, bool cancelled, const std::string& err) {
     if (ps.done) return;
     ps.done = true;
 
     if (ps.slot_id >= 0) {
-        backend_.free_slot(ps.slot_id);
+        try {
+            backend_.free_slot(ps.slot_id);
+        } catch (...) {
+        }
         slot_in_use_[static_cast<size_t>(ps.slot_id)] = false;
         ps.slot_id = -1;
     }
     auto& st = ps.state;
     {
         std::lock_guard<std::mutex> lk(st->mu);
-        if (!err.empty()) st->error = err;
+        if (!err.empty()) {
+            st->error = err;
+            st->stats.error = err;
+        }
         st->stats.prompt_tokens = ps.prompt_tokens;
         st->stats.cached_prefix_tokens = std::max<int32_t>(0, ps.cached_prefix_tokens);
         st->stats.prefill_ms = ps.accum_prefill_ms;
-        st->stats.finish_reason = reason;
+        st->stats.finish_reason = err.empty() ? reason : "error";
         st->finished.store(true, std::memory_order_release);
     }
     st->cv.notify_all();
 
-    if (cancelled) {
+    if (!err.empty()) {
+        total_failed_.fetch_add(1, std::memory_order_relaxed);
+    } else if (cancelled) {
         total_cancelled_.fetch_add(1, std::memory_order_relaxed);
     } else {
         total_completed_.fetch_add(1, std::memory_order_relaxed);
@@ -636,10 +670,19 @@ void ContinuousBatchScheduler::scheduler_loop() {
         const bool is_final = (ps.chunk_offset + this_len >= ps.prompt_tokens);
 
         const int64_t tc0 = now_steady_us();
-        PrefillResult pr = backend_.prefill_slot_chunk(
-            ps.slot_id, ps.state->req.prompt_ids,
-            ps.chunk_offset, this_len, is_final,
-            ps.state->req.sampling, ps.state->req.images);
+        PrefillResult pr;
+        try {
+            pr = backend_.prefill_slot_chunk(
+                ps.slot_id, ps.state->req.prompt_ids,
+                ps.chunk_offset, this_len, is_final,
+                ps.state->req.sampling, ps.state->req.images);
+        } catch (const std::exception& e) {
+            pr.ok = false;
+            pr.error = e.what()[0] ? e.what() : "prefill failed (backend exception)";
+        } catch (...) {
+            pr.ok = false;
+            pr.error = "prefill failed (unknown backend exception)";
+        }
         const int64_t tc1 = now_steady_us();
         const double ms = (pr.prefill_ms > 0.0)
                               ? pr.prefill_ms
@@ -651,7 +694,10 @@ void ContinuousBatchScheduler::scheduler_loop() {
         total_prefill_chunks_.fetch_add(1, std::memory_order_relaxed);
 
         if (!pr.ok) {
-            cancel_prefilling_slot(ps, "stop", false, pr.error);
+            // An ok=false result must carry a visible error: a silent failure would surface
+            // to the client as a 200 with zero tokens and no explanation.
+            cancel_prefilling_slot(ps, "error", false,
+                                   pr.error.empty() ? std::string("prefill failed (no details)") : pr.error);
             return this_len;
         }
 
@@ -790,7 +836,22 @@ void ContinuousBatchScheduler::scheduler_loop() {
                         backend_.set_scheduler_load_hint(
                             static_cast<int32_t>(active.size() + items.size() + waiting_count_.load(std::memory_order_relaxed)));
                         const int64_t tb0 = now_steady_us();
-                        std::vector<PrefillResult> prs = backend_.prefill_batch(items);
+                        std::vector<PrefillResult> prs;
+                        try {
+                            prs = backend_.prefill_batch(items);
+                        } catch (const std::exception& e) {
+                            prs.assign(items.size(), PrefillResult{});
+                            for (auto& r : prs) {
+                                r.ok = false;
+                                r.error = e.what()[0] ? e.what() : "prefill failed (backend exception)";
+                            }
+                        } catch (...) {
+                            prs.assign(items.size(), PrefillResult{});
+                            for (auto& r : prs) {
+                                r.ok = false;
+                                r.error = "prefill failed (unknown backend exception)";
+                            }
+                        }
                         const int64_t tb1 = now_steady_us();
                         const double wall_ms = static_cast<double>(std::max<int64_t>(0, tb1 - tb0)) / 1000.0;
                         total_prefill_chunks_.fetch_add(1, std::memory_order_relaxed);
@@ -799,22 +860,32 @@ void ContinuousBatchScheduler::scheduler_loop() {
                         for (size_t i = 0; i < items.size(); ++i) {
                             auto& st = batch_states[i];
                             const int32_t sid = sids[i];
-                            const int32_t p_len = static_cast<int32_t>(st->req.prompt_ids.size());
                             const PrefillResult pr = (i < prs.size()) ? prs[i] : PrefillResult{};
+                            const int32_t p_len = (pr.prompt_tokens > 0)
+                                                      ? pr.prompt_tokens
+                                                      : static_cast<int32_t>(st->req.prompt_ids.size());
                             const double pms = (pr.prefill_ms > 0.0) ? pr.prefill_ms : wall_ms;
                             if (!pr.ok) {
-                                backend_.free_slot(sid);
+                                try {
+                                    backend_.free_slot(sid);
+                                } catch (...) {
+                                }
                                 slot_in_use_[static_cast<size_t>(sid)] = false;
+                                // ok=false without an error message must still fail visibly
+                                // (never a 200 with zero tokens and no error).
+                                const std::string perr =
+                                    pr.error.empty() ? std::string("prefill failed (no details)") : pr.error;
                                 {
                                     std::lock_guard<std::mutex> lk(st->mu);
-                                    st->error = pr.error;
+                                    st->error = perr;
+                                    st->stats.error = perr;
                                     st->stats.prompt_tokens = p_len;
                                     st->stats.prefill_ms = pms;
-                                    st->stats.finish_reason = "stop";
+                                    st->stats.finish_reason = "error";
                                     st->finished.store(true, std::memory_order_release);
                                 }
                                 st->cv.notify_all();
-                                total_completed_.fetch_add(1, std::memory_order_relaxed);
+                                total_failed_.fetch_add(1, std::memory_order_relaxed);
                             } else {
                                 promote_prefilled_to_active(
                                     sid, std::move(st), p_len, pr.cached_prefix_tokens, pms, pr.first_token,
@@ -896,14 +967,14 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 }
 
                 total_admitted_.fetch_add(1, std::memory_order_relaxed);
-                const int32_t p_len = static_cast<int32_t>(next_st->req.prompt_ids.size());
 
                 // Chunk long prompts (> prefill_chunk_tokens) whenever backend supports chunking!
-                if (backend_chunked && p_len > chunk_sz && next_st->req.images.empty()) {
+                const int32_t prompt_len = static_cast<int32_t>(next_st->req.prompt_ids.size());
+                if (backend_chunked && prompt_len > chunk_sz && next_st->req.images.empty()) {
                     PrefillingSlot ps;
                     ps.slot_id = sid;
                     ps.state = std::move(next_st);
-                    ps.prompt_tokens = p_len;
+                    ps.prompt_tokens = prompt_len;
                     ps.chunk_offset = 0;
                     ps.started_us = now_us;
                     prefilling.push_back(std::move(ps));
@@ -923,27 +994,47 @@ void ContinuousBatchScheduler::scheduler_loop() {
 
                 // Short prompt (<= prefill_chunk_tokens) or non-chunked backend: run single prefill
                 const int64_t t_pre0 = now_steady_us();
-                PrefillResult pr = backend_.prefill_slot(
-                    sid, next_st->req.prompt_ids, next_st->req.sampling, next_st->req.images);
+                PrefillResult pr;
+                try {
+                    pr = backend_.prefill_slot(
+                        sid, next_st->req.prompt_ids, next_st->req.sampling, next_st->req.images);
+                } catch (const std::exception& e) {
+                    pr.ok = false;
+                    pr.error = e.what()[0] ? e.what() : "prefill failed (backend exception)";
+                } catch (...) {
+                    pr.ok = false;
+                    pr.error = "prefill failed (unknown backend exception)";
+                }
                 const int64_t t_pre1 = now_steady_us();
                 const double prefill_ms = (pr.prefill_ms > 0.0)
                                               ? pr.prefill_ms
                                               : static_cast<double>(std::max<int64_t>(0, t_pre1 - t_pre0)) / 1000.0;
+                // Image placeholders are expanded inside the backend: decode must start after the real length.
+                const int32_t p_len = (pr.prompt_tokens > 0)
+                                          ? pr.prompt_tokens
+                                          : static_cast<int32_t>(next_st->req.prompt_ids.size());
                 total_prefill_chunks_.fetch_add(1, std::memory_order_relaxed);
 
                 if (!pr.ok) {
-                    backend_.free_slot(sid);
+                    try {
+                        backend_.free_slot(sid);
+                    } catch (...) {
+                    }
                     slot_in_use_[static_cast<size_t>(sid)] = false;
+                    // ok=false without an error message must still fail visibly.
+                    const std::string perr =
+                        pr.error.empty() ? std::string("prefill failed (no details)") : pr.error;
                     {
                         std::lock_guard<std::mutex> lk(next_st->mu);
-                        next_st->error = pr.error;
+                        next_st->error = perr;
+                        next_st->stats.error = perr;
                         next_st->stats.prompt_tokens = p_len;
                         next_st->stats.prefill_ms = prefill_ms;
-                        next_st->stats.finish_reason = "stop";
+                        next_st->stats.finish_reason = "error";
                         next_st->finished.store(true, std::memory_order_release);
                     }
                     next_st->cv.notify_all();
-                    total_completed_.fetch_add(1, std::memory_order_relaxed);
+                    total_failed_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
 
@@ -977,7 +1068,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
         if (active.empty()) {
             if (!running_.load(std::memory_order_acquire)) {
                 for (auto& ps : prefilling) {
-                    cancel_prefilling_slot(ps, "stop", true);
+                    cancel_prefilling_slot(ps, "error", true, "server shutting down during prefill");
                 }
                 prefilling.clear();
                 prefilling_slots_count_.store(0, std::memory_order_relaxed);
@@ -996,12 +1087,14 @@ void ContinuousBatchScheduler::scheduler_loop() {
         // If shutdown was requested while slots are active/prefilling, cancel cleanly and exit
         if (!running_.load(std::memory_order_acquire)) {
             for (auto& ps : prefilling) {
-                cancel_prefilling_slot(ps, "stop", true);
+                cancel_prefilling_slot(ps, "error", true, "server shutting down during prefill");
             }
             prefilling.clear();
             prefilling_slots_count_.store(0, std::memory_order_relaxed);
             for (auto& slot : active) {
-                finish_slot(slot, "stop", true);
+                // Abnormal termination: surface an error instead of a clean "stop" with
+                // possibly zero tokens (issue #4: never a 200 with completion_tokens 0).
+                fail_slot(slot, "server shutting down");
             }
             active.clear();
             active_slots_count_.store(0, std::memory_order_relaxed);
@@ -1036,7 +1129,29 @@ void ContinuousBatchScheduler::scheduler_loop() {
         }
 
         // 5. Execute ONE batched decode step across all B active slots!
-        std::vector<BatchStepOutput> outputs = backend_.step_batch(batch_descs);
+        // The scheduler runs on a std::thread, so an uncaught GPU/KV exception would terminate the
+        // whole server. The batched step is atomic: on failure every slot of the failed batch is
+        // affected, so fail those requests (with a visible error) and keep serving.
+        std::vector<BatchStepOutput> outputs;
+        try {
+            outputs = backend_.step_batch(batch_descs);
+        } catch (const std::exception& e) {
+            const std::string emsg =
+                e.what()[0] ? std::string(e.what()) : std::string("backend exception during decode step");
+            for (auto& slot : active) {
+                fail_slot(slot, emsg);
+            }
+            active.clear();
+            active_slots_count_.store(0, std::memory_order_relaxed);
+            continue;
+        } catch (...) {
+            for (auto& slot : active) {
+                fail_slot(slot, "unknown backend error during decode");
+            }
+            active.clear();
+            active_slots_count_.store(0, std::memory_order_relaxed);
+            continue;
+        }
         total_batch_steps_.fetch_add(1, std::memory_order_relaxed);
 
         // 6. Process each slot's output, apply Think-Guard, stream tokens, free finished slots
@@ -1057,7 +1172,9 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 }
             }
             if (!out_ptr) {
-                finish_slot(slot, "stop", false);
+                // Backend contract violation: missing output for an active slot. Surface it as
+                // an error, not a silent "stop" with zero tokens.
+                fail_slot(slot, "backend returned no output for active slot");
                 continue;
             }
 

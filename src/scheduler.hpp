@@ -38,6 +38,7 @@ struct SlotDescriptor {
 struct PrefillResult {
     int32_t first_token = -1;              // first sampled token from prefill logits
     int32_t cached_prefix_tokens = 0;      // prefix-cache tokens reused
+    int32_t prompt_tokens = 0;             // tokens written to KV after [IMG] expansion (0 = prompt_ids.size())
     double prefill_ms = 0.0;               // backend-measured prefill time (scheduler falls back to wall time if <= 0)
     bool ok = true;
     std::string error;
@@ -169,6 +170,7 @@ struct SchedulerStats {
     uint64_t total_admitted = 0;
     uint64_t total_completed = 0;
     uint64_t total_cancelled = 0;
+    uint64_t total_failed = 0;
     uint64_t total_batch_steps = 0;
     uint64_t max_concurrent_batch_observed = 0;
     uint64_t total_prompt_tokens = 0;
@@ -285,7 +287,10 @@ private:
 
     void scheduler_loop();
     void wake_loop();
-    void finish_slot(ActiveSlot& slot, const char* reason, bool cancelled);
+    // failed=true marks a backend/server-side failure (counted apart from completed/cancelled).
+    void finish_slot(ActiveSlot& slot, const char* reason, bool cancelled, bool failed = false);
+    // Fail an active slot with a visible error: finish_reason="error" + GenerationStats::error.
+    void fail_slot(ActiveSlot& slot, const std::string& err);
     void cancel_prefilling_slot(PrefillingSlot& ps, const char* reason, bool cancelled, const std::string& err = {});
     void emit_token_to_state(ActiveSlot& slot, int32_t tok);
     int32_t alloc_free_slot();
@@ -316,6 +321,7 @@ private:
     std::atomic<uint64_t> total_admitted_{0};
     std::atomic<uint64_t> total_completed_{0};
     std::atomic<uint64_t> total_cancelled_{0};
+    std::atomic<uint64_t> total_failed_{0};
     std::atomic<uint64_t> total_batch_steps_{0};
     std::atomic<uint64_t> max_concurrent_batch_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};

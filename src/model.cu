@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "prefix_plan.hpp"
 #include "kernels_mxfp4.cuh"
 #include "kernels_int4.cuh"
 #include "kernels_fp8.cuh"
@@ -4601,18 +4602,24 @@ int NemoChonkEngine::pick_prefix_slot_for_insert(const std::vector<int32_t>& tok
     return lru_slot;
 }
 
-void NemoChonkEngine::save_prefix_snapshot_into(
+bool NemoChonkEngine::save_prefix_snapshot_into(
     int pslot, int seq_slot, const std::vector<int32_t>& tokens,
     const __nv_bfloat16* d_last_hidden, bool mtp_valid,
     const __nv_bfloat16* d_last_taps) {
 
     const int limit = std::max(0, std::min(opts_.prefix_cache_slots, kMaxPrefixSlots));
-    if (!opts_.enable_prefix_cache || limit <= 0 || pslot < 0 || pslot >= limit) return;
-    if (seq_slot < 0 || seq_slot >= kMaxBatchSlots || tokens.empty()) return;
-    if (static_cast<int>(tokens.size()) > opts_.max_seq_len) return;
+    if (!opts_.enable_prefix_cache || limit <= 0 || pslot < 0 || pslot >= limit) return false;
+    if (seq_slot < 0 || seq_slot >= kMaxBatchSlots || tokens.empty()) return false;
+    if (static_cast<int>(tokens.size()) > opts_.max_seq_len) return false;
 
     const int need_pages = (static_cast<int>(tokens.size()) + kKvPageSize - 1) / kKvPageSize;
-    if (static_cast<int>(slot_pages_[seq_slot].size()) < need_pages) return;
+    if (static_cast<int>(slot_pages_[seq_slot].size()) < need_pages) return false;
+
+    // A single long prompt must never pin most of the pool: cap snapshots at 64K tokens and at
+    // 1/8 of the pool. Long prompts are re-prefilled instead of starving every other conversation.
+    static constexpr int kSnapshotTokenBudget = 65536;
+    if (static_cast<int>(tokens.size()) > kSnapshotTokenBudget) return false;
+    if (total_kv_pages_ > 0 && need_pages > total_kv_pages_ / 8) return false;
 
     ensure_prefix_slot_allocated(pslot);
     auto& ps = prefix_snap_[pslot];
@@ -4705,15 +4712,16 @@ void NemoChonkEngine::save_prefix_snapshot_into(
     if (was_empty && !ps.tokens.empty()) {
         prefix_cache_count_.fetch_add(1, std::memory_order_relaxed);
     }
+    return true;
 }
 
-void NemoChonkEngine::save_prefix_snapshot_from_slot(
+bool NemoChonkEngine::save_prefix_snapshot_from_slot(
     int slot, const std::vector<int32_t>& tokens,
     const __nv_bfloat16* d_last_hidden, bool mtp_valid,
     const __nv_bfloat16* d_last_taps) {
-    if (!opts_.enable_prefix_cache || opts_.prefix_cache_slots <= 0 || tokens.empty()) return;
+    if (!opts_.enable_prefix_cache || opts_.prefix_cache_slots <= 0 || tokens.empty()) return false;
     int pslot = pick_prefix_slot_for_insert(tokens);
-    save_prefix_snapshot_into(pslot, slot, tokens, d_last_hidden, mtp_valid, d_last_taps);
+    return save_prefix_snapshot_into(pslot, slot, tokens, d_last_hidden, mtp_valid, d_last_taps);
 }
 
 int NemoChonkEngine::try_restore_prefix_snapshot_for_slot(
@@ -5946,14 +5954,15 @@ void NemoChonkEngine::run_dsa(
                     const int cur_end = cur_pos + bt;
                     const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
                     if (max_pos_end_all > cfg_.dsa.topk) {
-                        if (bt >= 16 && identity_paged) {
-                            // Zero-copy identity-paged fast path -> SM121 TC Indexer!
+                        if (bt >= 16) {
+                            // TC indexer works on paged KV too: resolve pages while staging the K tile.
                             dim3 sgrid((cur_end + 63) / 64, (bt + 15) / 16);
                             dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128, 0, stream_>>>(
                                 d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
                                 d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
                                 st.idx_k_fp8, st.idx_k_scale,
-                                d_idx_scores_, cur_pos, score_stride, bt);
+                                d_idx_scores_, cur_pos, score_stride, bt,
+                                identity_paged ? nullptr : pt_gpu);
                         } else {
                             dim3 sgrid((cur_end + 127) / 128, bt);
                             dsa_indexer_score_kernel<<<sgrid, 128, 0, stream_>>>(
@@ -6097,12 +6106,21 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
         const int cur_end = cur_pos + bt;
         const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
         if (max_pos_end_all > cfg_.dsa.topk) {
-            dim3 sgrid((cur_end + 127) / 128, bt);
-            dsa_indexer_score_kernel<<<sgrid, 128, 0, s>>>(
-                d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
-                d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
-                st.idx_k_fp8, st.idx_k_scale,
-                d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
+            if (bt >= 16) {
+                dim3 sgrid((cur_end + 63) / 64, (bt + 15) / 16);
+                dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128, 0, s>>>(
+                    d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
+                    d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
+                    st.idx_k_fp8, st.idx_k_scale,
+                    d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
+            } else {
+                dim3 sgrid((cur_end + 127) / 128, bt);
+                dsa_indexer_score_kernel<<<sgrid, 128, 0, s>>>(
+                    d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
+                    d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
+                    st.idx_k_fp8, st.idx_k_scale,
+                    d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
+            }
         }
         launch_dsa_indexer_select_topk(
             d_idx_scores_,
@@ -8092,6 +8110,25 @@ void NemoChonkEngine::prefill_slot(
     //     and 0-wasted-token Turn-2 suffix reuse, plus natural eff_chunk (8192) boundaries for 16K/32K+ prompts!
     const int eff_chunk = effective_prefill_chunk();
     const bool auto_snap = (opts_.enable_prefix_cache && opts_.prefix_cache_slots > 0 && kv_pos_start == 0 && !has_vision);
+    // At most a few evenly spaced resume points per long prefill (plus the final one below).
+    // Snapshotting every chunk pinned the whole prompt in KV and evicted every other conversation.
+    // auto_snap requires kv_pos_start == 0, so relative offsets and absolute positions coincide.
+    // Skip near-tail (T-64)&~63 cuts when T <= eff_chunk (main.cpp already snapshots full T!) so
+    // single-chunk 8K cold prefill stays one unbroken pass, and filter cuts to <= snapshot_budget
+    // so we never split a chunk for a snapshot that save_prefix_snapshot_into() would reject.
+    std::vector<int> snap_cuts;
+    size_t snap_cut_i = 0;
+    if (auto_snap && T > eff_chunk) {
+        int snapshot_budget = 65536;
+        if (total_kv_pages_ > 0) {
+            snapshot_budget = std::min(snapshot_budget, (total_kv_pages_ / 8) * kKvPageSize);
+        }
+        snap_cuts = plan_snapshot_cuts(0, T, 0, eff_chunk);
+        snap_cuts.erase(
+            std::remove_if(snap_cuts.begin(), snap_cuts.end(),
+                           [snapshot_budget](int cut) { return cut > snapshot_budget; }),
+            snap_cuts.end());
+    }
 
     const bool do_dflash_prefill = (dflash_w_.loaded && slot < 4 && kv_pos_start + T <= dflash_max_ctx_ &&
                                     (kv_pos_start == 0 || (dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == kv_pos_start)));
@@ -8107,6 +8144,11 @@ void NemoChonkEngine::prefill_slot(
     while (off < T) {
         int chunk = std::min(eff_chunk, T - off);
         if (do_dflash_prefill && chunk > dflash_tap_cap_) chunk = dflash_tap_cap_;
+        // Land exactly on the planned snapshot cuts: a cut that no natural chunk boundary
+        // reaches would otherwise be silently dropped. There are at most a handful of cuts,
+        // so the extra partial chunk per cut costs nothing.
+        while (snap_cut_i < snap_cuts.size() && snap_cuts[snap_cut_i] <= off) ++snap_cut_i;
+        if (snap_cut_i < snap_cuts.size()) chunk = std::min(chunk, snap_cuts[snap_cut_i] - off);
         CHONK_CUDA_CHECK(cudaMemcpyAsync(
             d_token_ids_, tokens + off,
             static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -8130,7 +8172,8 @@ void NemoChonkEngine::prefill_slot(
         }
         off += chunk;
 
-        if (auto_snap && ((off < T && T > eff_chunk && off % eff_chunk == 0) || (save_final_snap && off == T && T >= 512))) {
+        if (auto_snap && (std::binary_search(snap_cuts.begin(), snap_cuts.end(), off) ||
+                          (save_final_snap && off == T && T >= 512))) {
             std::vector<int32_t> mid_toks(tokens, tokens + off);
             save_prefix_snapshot_from_slot(
                 slot, mid_toks, d_final_hidden_ + static_cast<size_t>(off - 1) * cfg_.dim, false,

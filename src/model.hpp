@@ -867,7 +867,8 @@ public:
     // Multi-slot 32-entry Radix/GDP + shared-KV-page prefix cache!
     int try_restore_prefix_snapshot_for_slot(int slot, const std::vector<int32_t>& prompt_ids, bool* out_mtp_valid = nullptr);
     void compute_logits_from_slot_last_hidden(int slot, int kv_pos_full);
-    void save_prefix_snapshot_from_slot(int slot, const std::vector<int32_t>& tokens,
+    // Returns true if the snapshot was saved (false = rejected: disabled, budget caps, missing pages).
+    bool save_prefix_snapshot_from_slot(int slot, const std::vector<int32_t>& tokens,
                                         const __nv_bfloat16* d_last_hidden, bool mtp_valid,
                                         const __nv_bfloat16* d_last_taps = nullptr);
 
@@ -1417,7 +1418,7 @@ private:
     void ensure_prefix_slot_allocated(int pslot);
     void release_prefix_slot_pages(int pslot);
     int pick_prefix_slot_for_insert(const std::vector<int32_t>& tokens);
-    void save_prefix_snapshot_into(int pslot, int seq_slot, const std::vector<int32_t>& tokens,
+    bool save_prefix_snapshot_into(int pslot, int seq_slot, const std::vector<int32_t>& tokens,
                                    const __nv_bfloat16* d_last_hidden, bool mtp_valid,
                                    const __nv_bfloat16* d_last_taps = nullptr);
 
