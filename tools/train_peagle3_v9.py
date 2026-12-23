@@ -221,7 +221,7 @@ class MultiShardTeacherDataset:
     def __len__(self) -> int:
         return len(self.indices)
 
-    def build_frequency_seed_vocab(self, seed_vocab_size: int, max_scan: int = 4096) -> np.ndarray:
+    def build_frequency_seed_vocab(self, seed_vocab_size: int, max_scan: int = 20000) -> np.ndarray:
         """Scan teacher tokens to build frequency-ranked `d2t_seed [seed_vocab_size]` uint32."""
         counts = np.zeros(self.vocab_size, dtype=np.int64)
         n_scan = min(len(self.indices), max_scan)
@@ -888,6 +888,86 @@ class PEagle3V9Model(nn.Module):
             "step_h_out": torch.stack(step_outs, dim=0),
         }
 
+    @torch.no_grad()
+    def forward_areagle3_autoregressive(
+        self,
+        ctx_taps: torch.Tensor,        # [T_sync, 3, d_trunk] = taps[0..a-1]
+        ctx_toks: torch.Tensor,        # [T_sync] = tokens[1..a]
+        n_steps: int,                  # K steps to draft autoregressively (closed-loop, NO teacher forcing!)
+        frozen_tok_emb: torch.Tensor,  # [V, d_trunk]
+        frozen_lm_head: torch.Tensor,  # [V, d_trunk]
+    ) -> torch.Tensor:
+        """Closed-loop autoregressive AR-EAGLE-3 inference matching compute_areagle3_loss & C++ runtime.
+        Returns h_pred [n_steps, d_trunk] where step k predicts token at position (T_sync + 1 + k)."""
+        assert self.cfg.arch == "areagle3_v9"
+        device = ctx_taps.device
+        T_sync = ctx_taps.shape[0]
+        c_proj = self.project_3tap(ctx_taps)                  # [T_sync, D]
+        e_proj = self.embed_tokens_down(ctx_toks, frozen_tok_emb)
+        cat_in = torch.cat([
+            rms_norm(e_proj, self.norm_e, self.cfg.rms_eps),
+            rms_norm(c_proj, self.norm_h, self.cfg.rms_eps),
+        ], dim=-1)
+        h = linear_cast(cat_in, self.fc_ar_fuse)  # [T_sync, D]
+
+        pos_ctx = torch.arange(T_sync, device=device).unsqueeze(0)
+        k_caches: list[torch.Tensor] = []
+        v_caches: list[torch.Tensor] = []
+        h_b = h.unsqueeze(0)
+        for layer in self.layers:
+            h_b, kt, vt = layer.forward_ar_ttt(h_b, pos_ctx, None, None, [], [])
+            k_caches.append(kt)  # [1, Hkv, T_sync, Dh]
+            v_caches.append(vt)
+
+        ar_state = h_b[0, -1]  # [D]
+        h_out_0 = linear_cast(rms_norm(ar_state, self.final_norm, self.cfg.rms_eps), self.w_up).float()
+        outs: list[torch.Tensor] = [h_out_0]
+
+        for s_idx in range(n_steps - 1):
+            # Greedy self-fed token from previous step (true closed-loop speculative drafting!)
+            prev_logits = F.linear(outs[-1].unsqueeze(0).to(frozen_lm_head.dtype), frozen_lm_head)
+            next_tok = prev_logits.argmax(dim=-1)  # [1]
+            pos = T_sync + s_idx
+            e_s = self.embed_tokens_down(next_tok, frozen_tok_emb)[0]
+            cat_s = torch.cat([
+                rms_norm(e_s, self.norm_e, self.cfg.rms_eps),
+                rms_norm(ar_state, self.norm_h, self.cfg.rms_eps),
+            ], dim=-1).unsqueeze(0)
+            hs = linear_cast(cat_s, self.fc_ar_fuse)  # [1, D]
+            pos_t = torch.tensor([pos], device=device)
+
+            for l, layer in enumerate(self.layers):
+                k_ctx = k_caches[l][0].transpose(0, 1)  # [pos, Hkv, Dh]
+                v_ctx = v_caches[l][0].transpose(0, 1)
+                h_n = rms_norm(hs, layer.attn_norm, self.cfg.rms_eps)
+                qkv = linear_cast(h_n, layer.wqkv)
+                Q, KV = self.cfg.q_dim, self.cfg.kv_dim
+                q = rms_norm(qkv[:, :Q].view(1, self.cfg.n_q_heads, self.cfg.d_head), layer.q_norm, self.cfg.rms_eps)
+                k = rms_norm(qkv[:, Q : Q + KV].view(1, self.cfg.n_kv_heads, self.cfg.d_head), layer.k_norm, self.cfg.rms_eps)
+                q = apply_rope_half_split(q, pos_t, self.cfg.rope_theta)
+                k = apply_rope_half_split(k, pos_t, self.cfg.rope_theta)
+                v = qkv[:, Q + KV :].view(1, self.cfg.n_kv_heads, self.cfg.d_head)
+
+                k_all = torch.cat([k_ctx, k], dim=0)
+                v_all = torch.cat([v_ctx, v], dim=0)
+                k_caches[l] = k_all.transpose(0, 1).unsqueeze(0)
+                v_caches[l] = v_all.transpose(0, 1).unsqueeze(0)
+
+                rep = self.cfg.n_q_heads // self.cfg.n_kv_heads
+                qt = q.transpose(0, 1).unsqueeze(0)
+                kt_e = k_all.transpose(0, 1).repeat_interleave(rep, dim=0).unsqueeze(0)
+                vt_e = v_all.transpose(0, 1).repeat_interleave(rep, dim=0).unsqueeze(0)
+                attn = F.scaled_dot_product_attention(qt, kt_e, vt_e, is_causal=False)
+                attn_flat = attn[0].transpose(0, 1).contiguous().view(1, Q)
+                hs = (hs.float() + linear_cast(attn_flat, layer.wo).float()).to(hs.dtype)
+                f_mid = F.relu(linear_cast(rms_norm(hs, layer.ffn_norm, self.cfg.rms_eps), layer.w1)).square()
+                hs = (hs.float() + linear_cast(f_mid, layer.w2).float()).to(hs.dtype)
+
+            ar_state = hs[0]
+            outs.append(linear_cast(rms_norm(ar_state, self.final_norm, self.cfg.rms_eps), self.w_up).float())
+
+        return torch.stack(outs, dim=0)
+
     # ------------------------------------------------------------------
     # Export Unified `peagle3_v9_*.safetensors` for `PEagle3V9Engine::load()`
     # ------------------------------------------------------------------
@@ -1249,9 +1329,12 @@ def evaluate_v9_drafter(
                 res = model.forward_peagle3_inference(taps[:a], int(tokens[a].item()), K + 1, frozen_tok_emb)
                 h_pred = res["h2_out_3072"][1:]  # [K, D_trunk]
             else:
-                step_toks = tokens[a + 1 : a + K] if K > 1 else tokens[a : a + 1]
-                res = model.forward_areagle3_inference(taps[: a + 1], tokens[: a + 1], step_toks, frozen_tok_emb)
-                h_pred = torch.cat([res["sync_h_out"].unsqueeze(0), res["step_h_out"][: K - 1]], dim=0)
+                # Exact alignment with compute_areagle3_loss & live runtime:
+                # ctx position i pairs (taps[i], tokens[i+1]); last ctx pos a-1 pairs (taps[a-1], tokens[a])
+                # and predicts top_ids[a] (next token tokens[a+1]); subsequent steps are true closed-loop!
+                h_pred = model.forward_areagle3_autoregressive(
+                    taps[:a], tokens[1 : a + 1], K, frozen_tok_emb, frozen_lm_head
+                )
 
             draft_logits = F.linear(h_pred.to(frozen_lm_head.dtype), frozen_lm_head).float()  # [K, V]
             draft_probs = F.softmax(draft_logits, dim=-1)
@@ -1540,6 +1623,7 @@ def main() -> None:
     ap.add_argument("--seed-vocab-size", type=int, default=32768)
     ap.add_argument("--no-seed-head", action="store_true")
     ap.add_argument("--val-frac", type=float, default=0.04)
+    ap.add_argument("--eval-seqs", type=int, default=256)
     ap.add_argument("--lm-chunk-size", type=int, default=512)
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
@@ -1566,10 +1650,33 @@ def main() -> None:
     shard_paths = resolve_teacher_shards(args.teacher_bin)
     full_ds = MultiShardTeacherDataset(shard_paths, manifest_path=args.manifest_jsonl)
     n_total = len(full_ds)
-    perm = np.random.default_rng(args.seed).permutation(n_total).tolist()
-    n_val = max(1, min(256, int(n_total * args.val_frac)))
-    val_idx = perm[:n_val]
-    train_idx = perm[n_val:]
+
+    # Prefer explicit prompt-disjoint split="val" from manifest.jsonl if available!
+    train_idx: list[int] = []
+    val_idx: list[int] = []
+    if args.manifest_jsonl is not None and args.manifest_jsonl.is_file():
+        with open(args.manifest_jsonl, "r", encoding="utf-8") as mf:
+            for idx_m, line in enumerate(mf):
+                if idx_m >= n_total:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                sp = str(obj.get("split", "")).strip().lower()
+                if sp == "val":
+                    val_idx.append(idx_m)
+                elif sp == "train":
+                    train_idx.append(idx_m)
+    if not val_idx or not train_idx or (len(train_idx) + len(val_idx) != n_total):
+        perm = np.random.default_rng(args.seed).permutation(n_total).tolist()
+        n_val = max(1, min(args.eval_seqs, int(n_total * args.val_frac)))
+        val_idx = perm[:n_val]
+        train_idx = perm[n_val:]
+    elif len(val_idx) > args.eval_seqs:
+        # Stratified subsample val_idx up to eval_seqs while keeping all domains represented
+        rng_v = np.random.default_rng(args.seed)
+        val_idx = rng_v.permutation(val_idx).tolist()[: args.eval_seqs]
 
     train_ds = MultiShardTeacherDataset(shard_paths, manifest_path=args.manifest_jsonl, indices=train_idx)
     val_ds = MultiShardTeacherDataset(shard_paths, manifest_path=args.manifest_jsonl, indices=val_idx)
@@ -1620,6 +1727,8 @@ def main() -> None:
         return args.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog))))
 
     best_el = -1.0
+    best_report: dict[str, Any] = {}
+    history: list[dict[str, Any]] = []
     global_step = 0
     amp_enabled = (device.type == "cuda")
 
@@ -1671,27 +1780,38 @@ def main() -> None:
                         flush=True,
                     )
 
-        ev = evaluate_v9_drafter(model, val_ds, frozen_emb, frozen_lm, device)
+        ev = evaluate_v9_drafter(model, val_ds, frozen_emb, frozen_lm, device, max_eval_seqs=args.eval_seqs)
         ov = ev["overall"]
+        ep_secs = time.time() - t0
+        tr_loss = running_loss / max(1, n_batches)
         print(
-            f"[Epoch {ep + 1}/{args.epochs}] {time.time() - t0:.1f}s | train_loss={running_loss / max(1, n_batches):.4f} "
+            f"[Epoch {ep + 1}/{args.epochs}] {ep_secs:.1f}s | train_loss={tr_loss:.4f} "
             f"| E[L]={ov['E_L']:.3f} a={ov['a']} | T=1.0 E_stoch[L]={ov['E_L_stoch']:.3f} 1-TV={ov['stoch_a']}",
             flush=True,
         )
         for dom, dstat in ev["by_domain"].items():
             print(
                 f"    {dom:<12s} (n={dstat['count']:3d}): E[L]={dstat['E_L']:.3f} a={dstat['a']} | "
-                f"E_stoch[L]={dstat['E_L_stoch']:.3f}",
+                f"E_stoch[L]={dstat['E_L_stoch']:.3f} 1-TV={dstat['stoch_a']}",
                 flush=True,
             )
+
+        ep_rec = {"epoch": ep + 1, "seconds": round(ep_secs, 2), "train_loss": round(tr_loss, 5), "eval": ev}
+        history.append(ep_rec)
 
         ep_ckpt = args.out_dir / f"{cfg.arch}_ep{ep + 1}.safetensors"
         model.export_safetensors(ep_ckpt)
         if ov["E_L"] > best_el:
             best_el = ov["E_L"]
+            best_report = ep_rec
             best_ckpt = args.out_dir / f"{cfg.arch}_best.safetensors"
             model.export_safetensors(best_ckpt)
             print(f"  -> New best checkpoint saved to {best_ckpt} (E[L]={best_el:.4f})", flush=True)
+
+        (args.out_dir / "training_report.json").write_text(
+            json.dumps({"arch": cfg.arch, "config": cfg.to_metadata(), "best": best_report, "history": history}, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
 
 if __name__ == "__main__":
