@@ -2617,6 +2617,9 @@ int main(int argc, char** argv) {
     bool set_prefill_sp24 = false; bool val_prefill_sp24 = false;
     bool set_dflash_v10 = false; std::string val_dflash_v10;
     bool set_batch_mtp_max_b = false; int val_batch_mtp_max_b = 8;
+    bool set_qtip_eora_w1 = false; std::string val_qtip_eora_w1;
+    bool set_qtip_eora_c = false; float val_qtip_eora_c = 0.45f;
+    bool set_v10_turbo_adaptive = false; bool val_v10_turbo_adaptive = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2653,7 +2656,8 @@ int main(int argc, char** argv) {
             int saved_bmtp = opts.batch_mtp_depth;
             const std::string preset_name = argv[++i];
             opts = chonk::EngineOptions::from_preset(preset_name);
-            if (preset_name == "v10-lossless" || preset_name == "v10-exact") {
+            if (preset_name == "v10-lossless" || preset_name == "v10-exact" ||
+                preset_name == "v10-lossless-turbo" || preset_name == "v10-turbo") {
                 // Wave 2C: v9 depth-3 Tree-5 (0->a0->a1->a2, 0->b0, max_emitted=4, draft_top_p=1.0)
                 // beats Bushy Tree-5 (max_emitted=3) on eagle3_v9_stock_20k at T=1.0 top_p=0.95;
                 // keep --bushy-tree5 opt-in for high-entropy T>=1.0 top_p=1.0!
@@ -2734,6 +2738,22 @@ int main(int argc, char** argv) {
             if (set_prefill_sp24) opts.prefill_sp24 = val_prefill_sp24;
             if (set_dflash_v10) opts.dflash_v10_path = val_dflash_v10;
             if (set_batch_mtp_max_b) opts.batch_mtp_max_b = val_batch_mtp_max_b;
+            if (set_qtip_eora_w1) opts.qtip_eora_w1_file = val_qtip_eora_w1;
+            if (set_qtip_eora_c) opts.qtip_eora_c = val_qtip_eora_c;
+            if (set_v10_turbo_adaptive && val_v10_turbo_adaptive) {
+                if (!set_moe_k_min) opts.moe_k_min = 6;
+                if (!set_moe_k_sched) opts.moe_k_schedule = 6;
+                if (!set_moe_mass) opts.moe_mass_thresh = 0.955f;
+                if (!set_moe_ratio) opts.moe_adaptive_ratio = 0.045f;
+                if (!set_moe_tail) opts.moe_tail_thresh = 0.09f;
+            }
+        }
+        else if (a == "--qtip-eora-w1" && i + 1 < argc) { opts.qtip_eora_w1_file = argv[++i]; set_qtip_eora_w1 = true; val_qtip_eora_w1 = opts.qtip_eora_w1_file; }
+        else if (a == "--qtip-eora-c" && i + 1 < argc) { opts.qtip_eora_c = std::stof(argv[++i]); set_qtip_eora_c = true; val_qtip_eora_c = opts.qtip_eora_c; }
+        else if (a == "--v10-turbo-adaptive") {
+            opts.moe_k_min = 6; opts.moe_k_schedule = 6; opts.moe_mass_thresh = 0.955f;
+            opts.moe_adaptive_ratio = 0.045f; opts.moe_tail_thresh = 0.09f;
+            set_v10_turbo_adaptive = true; val_v10_turbo_adaptive = true;
         }
         else if (a == "--w1-bitplane-c" && i + 1 < argc) { opts.w1_bitplane_c = std::stof(argv[++i]); set_w1_bp_c = true; val_w1_bp_c = opts.w1_bitplane_c; }
         else if (a == "--w1-bitplane-csign" && i + 1 < argc) { opts.w1_bitplane_csign = std::stof(argv[++i]); set_w1_bp_csign = true; val_w1_bp_csign = opts.w1_bitplane_csign; }
@@ -2883,7 +2903,8 @@ int main(int argc, char** argv) {
         else {
             const bool is_help = (a == "--help" || a == "-h");
             std::fprintf(is_help ? stdout : stderr,
-                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless|v9-lossless-turbo|v10-exact|v10-lossless] [--serve --port 8091]\n"
+                "Usage: %s --model <dir> [--preset exact|fp8|turbo|e32|ultra|hyper|v4|v6-lossless|v6-lossless-k10|v6-crown|v6-turbo|v7-lossless|v7-lossless-k10|v8-lossless|v8-lossless-k10|v8-lossless-turbo|v9-exact|v9-lossless|v9-lossless-turbo|v10-exact|v10-lossless|v10-lossless-turbo|v10-turbo] [--serve --port 8091]\n"
+                "       [--qtip-eora-w1 <path.bin>] [--qtip-eora-c <f>] [--v10-turbo-adaptive]\n"
                 "       [--w1-bitplane-c <f>] [--w1-bitplane-csign <f>] [--w1-bitplane-inplace] [--gdp-state-fp16] [--shared-w2-sparse-v10] [--w2-mlp768-det]\n"
                 "       [--bushy-tree5] [--bushy-draft-inv-temp <f>] [--dosa-v10] [--prefill-sp24] [--dflash-v10 <path.safetensors>] [--batch-mtp 1..16]\n"
                 "       [--w1-spectral-c <f>] [--w1-spectral-tau <f>] [--w1-spectral-r1] [--w1-spectral-hfile <path>] [--v9-kl-arbitrage|--no-v9-kl-arbitrage] [--v9-wo-topk 5|8] [--v9-shared-w2-fp8|--no-v9-shared-w2-fp8]\n"
@@ -3084,7 +3105,7 @@ int main(int argc, char** argv) {
             std::printf("[spark.cu v10] Serving %s on http://%s:%d\n"
                         "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, morph=%d(tau=%.2f), while=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=K31:%d, bmtp_max=%d) | PEagle3=%d(B=%d,ar=%d) | DFlash2=%d(B=%d,%s) | DFlashV10=%d | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
                         "  Weights : gdp=%s(wo_fp8=%d,kl_arb=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.3f,ratio=%.3f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
-                        "  V9/V10  : w1_bp_c=%.2f(cs=%.2f,inp=%d) gdp_fp16=%d sh_w2_v10=%d w2_det=%d bushy5=%d dosa10=%d sp24=%d | w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
+                        "  V9/V10  : qtip_w1=%d(c=%.2f) w1_bp_c=%.2f(cs=%.2f,inp=%d) gdp_fp16=%d sh_w2_v10=%d w2_det=%d bushy5=%d dosa10=%d sp24=%d | w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
                         "  Features: vision=%d(fp8=%d) | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
                         "  Endpoints: /v1/chat/completions, /v1/messages, /v1/models, /health, /metrics\n",
                         model_id.c_str(), host.c_str(), bound,
@@ -3098,6 +3119,7 @@ int main(int argc, char** argv) {
                         weight_dtype_str(opts.quant_mtp), moe_quant_mode_str(opts.mtp_moe_quant), opts.mtp_moe_k, int(opts.mtp_fp8_kv),
                         moe_quant_mode_str(opts.quant_moe), opts.moe_k_min, opts.moe_k_schedule, opts.moe_mass_thresh, opts.moe_adaptive_ratio, int(opts.dual_stream_moe), int(opts.use_mxfp4_s2), int(opts.keep_mxfp4_prefill),
                         int(opts.draft_head), opts.draft_vocab_size,
+                        int(!opts.qtip_eora_w1_file.empty()), opts.qtip_eora_c,
                         opts.w1_bitplane_c, opts.w1_bitplane_csign, int(opts.w1_bitplane_inplace), int(opts.gdp_state_fp16), int(opts.shared_w2_sparse_v10), int(opts.w2_mlp768_det), int(opts.bushy_tree5), int(opts.dosa_v10), int(opts.prefill_sp24),
                         opts.w1_spectral_c, opts.w1_spectral_tau, int(opts.w1_spectral_r1), opts.v9_kl_arb_wo_topk, int(opts.gdp_state_fp8), int(opts.fuse_onorm_gated), int(opts.w2_cluster4), int(opts.w2_mlp768),
                         int(opts.use_sparse_w2), opts.relu2_tau, int(opts.use_gdp_v8), int(opts.enable_pdl), int(opts.use_prefill_v8), int(opts.use_dsa_v8), int(opts.use_vmm_kv), int(opts.use_mtp_kv_refresh), int(opts.use_gpu_leviathan),

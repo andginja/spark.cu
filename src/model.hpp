@@ -14,6 +14,12 @@
 #include <string>
 #include <vector>
 
+namespace spark_v10 {
+namespace qtip_eora_w1 {
+struct U16HybRow;
+}
+}
+
 namespace chonk {
 
 namespace kernels {
@@ -245,6 +251,9 @@ struct EngineOptions {
     bool  prefill_sp24 = false;      // 848.9 TF/s 2:4 OMMA.SF.SP + Exact Overflow prefill W2 dispatcher
     std::string dflash_v10_path;     // Optional --dflash-v10 <path.safetensors> (2L Pretrained-DFlash-MTP + 9.85 MiB L2 DSpark!)
     int   batch_mtp_max_b = 8;       // Max concurrent batch B for K=1 Batched MTP (up to 16/32 via --batch-mtp 16!)
+    // V10-Turbo Pillar 2B: Zero-Spill 3INST QTIP-2b + Decoupled SVD-EoRA r=16 Hyb W1 Engine
+    std::string qtip_eora_w1_file;   // Optional --qtip-eora-w1 <path.bin> (QTIP10V1 binary, W1-only; W2 stays native MXFP4-S2!)
+    float qtip_eora_c = 0.45f;       // EoRA-First conformal early-exit mult (0.0=full, 1.0=exact Cauchy-Schwarz, 0.45=conformal)
     bool verbose = true;
 
     // Convenience preset factory: "exact" | "fp8" | "turbo" | "e32" | "ultra" | "hyper"
@@ -468,6 +477,20 @@ struct EngineOptions {
             o = from_preset("v10-exact");
             o.w1_bitplane_c = 0.45f;
             o.prefill_sp24 = false;
+        } else if (name == "v10-lossless-turbo") {
+            // V10 Adaptive-Routing Turbo Tier (v10-lossless + V9EdgeProtected sched=6, k_min=6, mass=0.955, ratio=0.045, KL ~ 0.011!):
+            o = from_preset("v10-lossless");
+            o.moe_k_min = 6;
+            o.moe_k_schedule = 6;
+            o.moe_mass_thresh = 0.955f;
+            o.moe_adaptive_ratio = 0.045f;
+            o.moe_tail_thresh = 0.09f;
+        } else if (name == "v10-turbo") {
+            // V10-Turbo Frontier Champion (v10-lossless + 3INST QTIP-2b + Decoupled SVD-EoRA r=16 Hyb W1, EstKL=0.0212 w/ 6L protection!):
+            //   - Inherits v10-lossless (FP16 RNE GDP, shared_w2_sparse_v10, w2_mlp768_det, DoSA++, Wave 3A GDP/W2/Shared,
+            //     exact MXFP4-S2 W2, exact k=10 routing; pair with --qtip-eora-w1 <path.bin> and optional --v10-turbo-adaptive!)
+            o = from_preset("v10-lossless");
+            o.qtip_eora_c = 0.45f;
         }
         return o;
     }
@@ -581,6 +604,21 @@ struct DenseFfnWeights {
     LinearWeight w2;                          // [3072, 12288] MXFP8
 };
 
+struct QtipEoraW1LayerGpu {
+    bool loaded = false;
+    uint8_t layer_mode = 0;                                             // V10W1QuantMode (0=MXFP4_EXACT, 2=QTIP2B_EORA16_HYB)
+    void* d_slab = nullptr;                                             // Single contiguous GPU slab backing layer payload
+    size_t slab_bytes = 0;
+    const __half* v16_shared = nullptr;                                 // [16, 768] FP16 shared orthonormal basis (inside d_slab)
+    const uint4** w_qtip_ptrs = nullptr;                                // [E] device ptrs -> [N_mid, 12] uint4 (inside d_slab)
+    const spark_v10::qtip_eora_w1::U16HybRow** u16_hyb_ptrs = nullptr;  // [E] device ptrs -> [N_mid] U16HybRow (inside d_slab)
+    const __half** s_g64_ptrs = nullptr;                                // [E] nullable device ptrs -> [N_mid, 12] __half (inside d_slab)
+    const float** u_col_sc_ptrs = nullptr;                              // [E] nullable device ptrs -> [16] float (inside d_slab)
+    const uint8_t* d_expert_mode = nullptr;                             // [E] per-expert V10W1QuantMode (inside d_slab)
+    bool has_g64_scales = false;
+    bool project_x_perp = true;
+};
+
 struct ShortcutMoeWeights {
     __nv_bfloat16* shortcut_read_logit = nullptr; // [3] (null for MTP)
     __nv_bfloat16* shortcut_pre_norm = nullptr;   // [3072]
@@ -636,6 +674,8 @@ struct ShortcutMoeWeights {
     uint8_t* exp_w1_bp_slab = nullptr;            // [E, N_mid, 384]
     const uint8_t** d_w1_bp_ptrs = nullptr;       // [E]
     bool has_w1_bitplane = false;
+    // V10-Turbo Pillar 2B: 3INST QTIP-2b + Decoupled SVD-EoRA r=16 Hyb W1 (W1-only; W2 stays native MXFP4-S2!)
+    QtipEoraW1LayerGpu qtip_eora;
 };
 
 struct MtpWeights {
@@ -1737,9 +1777,11 @@ private:
     void load_dsa_weights(const SafetensorsLoader& st, const std::string& prefix, bool has_wide_res, DsaLayerWeights& w, const SafetensorsLoader* overlay = nullptr);
     void load_moe_weights(const SafetensorsLoader& st, const std::string& prefix, bool has_wide_res,
                           ShortcutMoeWeights& w, std::vector<uint8_t>& stage_buf, bool skip_mxfp4_slabs = false,
-                          const SafetensorsLoader* overlay = nullptr, int ckpt_idx = -1);
+                          const SafetensorsLoader* overlay = nullptr, int ckpt_idx = -1,
+                          bool skip_w1_bitplane = false);
     void convert_moe_to_wht64_on_gpu(ShortcutMoeWeights& w, bool is_q3);
     void load_moe_wht64_file(const std::string& path);
+    void load_qtip_eora_w1_file(const std::string& path);
     void load_nonmoe_wht64_file(const std::string& path);
     bool run_moe_wht64_experts(const ShortcutMoeWeights& w, int T, bool adaptive_moe, int moe_slot = -1, cudaStream_t s = nullptr);
     void load_dflash2(const std::string& dir);
