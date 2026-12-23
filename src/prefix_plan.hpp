@@ -15,6 +15,14 @@ static constexpr int kSnapMinPrompt = 256;     // shorter prompts are cheaper to
 static constexpr int kSnapMinGenerated = 64;   // shorter replies are cheaper to prefill than to track
 static constexpr int kSnapMaxBoundary = 3;     // evenly spaced snapshots inside one long prefill
 
+// Page-aligned position where this prompt diverges from a cached one (shared system prompt/tools, edited
+// history), or 0 if a snapshot there would save too little over resuming at `start`.
+inline int plan_fork_cut(int start, int total, int shared_prefix) {
+    if (total < kSnapMinPrompt) return 0;
+    const int fork = std::min(shared_prefix, total - 1) / kSnapAlign * kSnapAlign;
+    return fork - start >= kSnapMinPrompt ? fork : 0;
+}
+
 // Positions strictly inside (start, total) where prefill must pause for a snapshot, ascending.
 // The snapshot at `total` itself needs no pause and is not listed.
 //   start:         tokens restored from the cache (0 = cold)
@@ -27,8 +35,7 @@ inline std::vector<int> plan_snapshot_cuts(int start, int total, int shared_pref
     };
 
     // Another prompt already diverged here (shared system prompt/tools, edited history): expect it again.
-    const int fork = std::min(shared_prefix, total - 1) / kSnapAlign * kSnapAlign;
-    if (fork - start >= kSnapMinPrompt) add(fork);
+    if (const int fork = plan_fork_cut(start, total, shared_prefix)) add(fork);
 
     // Same long prompt with a different last line.
     if (start == 0 && total >= 1024) add((total - kSnapAlign) / kSnapAlign * kSnapAlign);

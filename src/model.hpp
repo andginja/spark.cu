@@ -971,6 +971,8 @@ public:
 
     // Multi-slot 32-entry Radix/GDP + shared-KV-page prefix cache!
     int try_restore_prefix_snapshot_for_slot(int slot, const std::vector<int32_t>& prompt_ids, bool* out_mtp_valid = nullptr);
+    // Longest prefix shared with any cached snapshot, even where it cannot be resumed.
+    int longest_shared_prefix(const std::vector<int32_t>& tokens) const;
     void compute_logits_from_slot_last_hidden(int slot, int kv_pos_full);
     // Returns true if the snapshot was saved (false = rejected: disabled, budget caps, missing pages).
     bool save_prefix_snapshot_from_slot(int slot, const std::vector<int32_t>& tokens,

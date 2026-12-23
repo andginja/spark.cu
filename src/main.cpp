@@ -1353,10 +1353,12 @@ public:
                                   slot_id < chonk::NemoChonkEngine::kMaxMtpBatchSlots);
 
             int initial_cached_prefix = 0;
+            int shared_prefix = 0;
             bool mtp_cache_valid = false;
             if (eng_.options().enable_prefix_cache) {
-                initial_cached_prefix = eng_.try_restore_prefix_snapshot_for_slot(
-                    slot_id, key_ids.empty() ? eff_ids : key_ids, &mtp_cache_valid);
+                const auto& key = key_ids.empty() ? eff_ids : key_ids;
+                shared_prefix = eng_.longest_shared_prefix(key);
+                initial_cached_prefix = eng_.try_restore_prefix_snapshot_for_slot(slot_id, key, &mtp_cache_valid);
             }
             if (initial_cached_prefix == 0) {
                 eng_.reset_slot(slot_id);
@@ -1380,36 +1382,55 @@ public:
                     /*save_final_snap=*/false);
                 return true;
             };
+            // Prefill up to `end`, keep the MTP drafter KV in step, and leave a snapshot there.
+            const auto prefill_and_snapshot = [&](int end) {
+                if (use_mtp && kv_start > 0 && mtp_cache_valid) {
+                    eng_.forward_mtp_slot(
+                        slot_id, eff_ids.data() + kv_start, eng_.slot_last_hidden(slot_id),
+                        1, kv_start - 1, false, eng_.slot_last_taps(slot_id));
+                }
+                if (!prefill_to(end, /*compute_logits=*/false, /*skip_tail=*/false)) return false;
+                mtp_cache_valid = use_mtp && (kv_start == 0 || mtp_cache_valid);
+                if (mtp_cache_valid && end - kv_start > 1) {
+                    eng_.forward_mtp_slot(slot_id, eff_ids.data() + kv_start + 1, eng_.d_final_hidden(),
+                                          end - kv_start - 1, kv_start, false);
+                }
+                eng_.save_prefix_snapshot_from_slot(
+                    slot_id, cache_key(end), eng_.slot_last_hidden(slot_id),
+                    mtp_cache_valid, eng_.slot_last_taps(slot_id));
+                kv_start = end;
+                return true;
+            };
+
             // On cold Turn 1, detect static system-prompt / tools / model-settings header boundary and snapshot it
             // BEFORE prefilling the unique user suffix so concurrent subagents sharing the same header hit zero-copy!
+            int len_sys = 0;
             if (initial_cached_prefix == 0 && eng_.options().enable_prefix_cache && T_full >= 512) {
                 const auto& sp_ids = tok_.special();
-                int p_sys = -1;
                 for (int i = T_full - 33; i >= 255; --i) {
                     const int32_t tid = eff_ids[static_cast<size_t>(i)];
                     if (tid == sp_ids.model_settings_end ||
                         tid == sp_ids.available_tools_end ||
                         tid == sp_ids.system_prompt_end) {
-                        p_sys = i;
+                        len_sys = i + 1;
                         break;
                     }
                 }
-                if (p_sys >= 255) {
-                    const int len_sys = p_sys + 1;
-                    if (!prefill_to(len_sys, /*compute_logits=*/false, /*skip_tail=*/false)) {
-                        res.ok = false; return res;
-                    }
-                    bool sys_mtp_ok = false;
-                    if (use_mtp && len_sys > 1) {
-                        eng_.forward_mtp_slot(slot_id, eff_ids.data() + 1, eng_.d_final_hidden(), len_sys - 1, 0, false);
-                        sys_mtp_ok = true;
-                    }
-                    eng_.save_prefix_snapshot_from_slot(
-                        slot_id, cache_key(len_sys), eng_.slot_last_hidden(slot_id),
-                        sys_mtp_ok, eng_.slot_last_taps(slot_id));
-                    kv_start = len_sys;
-                    mtp_cache_valid = sys_mtp_ok;
-                }
+            }
+            // Snapshot where this prompt diverges from a cached one: a third prompt will likely share that part too.
+            int fork = chonk::plan_fork_cut(initial_cached_prefix, T_full, shared_prefix);
+            // Page alignment can land just inside a fully shared image: move to its end, or every hit re-encodes it.
+            for (const auto& pi : prompt_imgs) {
+                if (pi.positions.empty()) continue;
+                const int img_stop = pi.positions.back() + 1;
+                if (fork > pi.positions.front() && fork < img_stop && img_stop <= shared_prefix) fork = img_stop;
+            }
+            const bool fork_first = fork > 0 && fork < len_sys;
+            const bool fork_after = fork > 0 && chonk::plan_fork_cut(len_sys, T_full, shared_prefix) > 0;
+            if ((fork_first && !prefill_and_snapshot(fork)) ||
+                (len_sys > 0 && !prefill_and_snapshot(len_sys)) ||
+                (fork_after && !prefill_and_snapshot(fork))) {
+                res.ok = false; return res;
             }
 
             const int T_rem = T_full - kv_start;
@@ -1516,7 +1537,7 @@ public:
             // Always snapshot the full end-of-prompt state (Turn 1 AND Turn 2+ suffix prefills!) right before decode
             // so [THINK]-stripping multi-turn agent loops hit Turn N-1's full prompt snapshot on EVERY subsequent turn!
             if (eng_.options().enable_prefix_cache && T_full >= 64) {
-                if (T_rem >= 32) {
+                if (T_full - initial_cached_prefix >= 32) {
                     if (eng_.save_prefix_snapshot_from_slot(
                             slot_id, ss.cache_key(), eng_.slot_last_hidden(slot_id),
                             use_mtp && mtp_synced_exact, eng_.slot_last_taps(slot_id))) {
