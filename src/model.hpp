@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -592,6 +593,10 @@ struct ShortcutMoeWeights {
     LinearWeight up_proj;                         // [3072, 768] BF16 (or opt FP8)
     LinearWeight shared_w1;                       // [4096, 3072] MXFP8
     LinearWeight shared_w2;                       // [3072, 4096] MXFP8
+    // V10 Optional Latent LoRA adapter (`--expert-mode lora` in train_dflash_dspark_v10.py)
+    __nv_bfloat16* expert_lora_a = nullptr;       // [r, 768] BF16
+    __nv_bfloat16* expert_lora_b = nullptr;       // [768, r] BF16
+    int expert_lora_rank = 0;
     // Contiguous GPU slabs for all 512 MXFP4 routed experts + device pointer tables
     uint8_t* exp_w1_slab = nullptr;               // [512, 4096, 384]
     uint8_t* exp_s1_slab = nullptr;               // [512, 4096, 24]
@@ -757,9 +762,13 @@ public:
     int slot_seq_len(int slot) const;
     int slot_mtp_pos(int slot) const;
     int kv_pool_total_tokens() const { return total_kv_pages_ * kKvPageSize; }
-    int kv_pool_used_tokens() const { return used_kv_pages_ * kKvPageSize; }
+    int kv_pool_used_tokens() const { return used_kv_pages_.load(std::memory_order_relaxed) * kKvPageSize; }
     int prefix_cache_count() const;
     const __nv_bfloat16* slot_last_hidden(int slot) const; // [3072] BF16 last hidden for slot
+    const __nv_bfloat16* slot_last_taps(int slot) const;   // [3*3072] BF16 last 3-tap hidden for slot (or nullptr)
+    const __nv_bfloat16* slot_verify_hidden_row(int slot, int row) const;
+    const __nv_bfloat16* slot_verify_taps_row(int slot, int row) const;
+    int find_prefix_cache_match_len(const std::vector<int32_t>& prompt_ids) const;
 
     // Multi-slot prefill with optional Vision [IMG] embedding injection & automatic 4096/8192-boundary prefix snapshotting!
     //   img_embeds_opt:    device BF16 pointer [n_img_tokens, 3072] (or nullptr for text-only)
@@ -773,7 +782,8 @@ public:
         int n_img_tokens = 0,
         bool compute_logits = true,
         int kv_pos_start = 0,
-        bool skip_tail_l43_hint = false);
+        bool skip_tail_l43_hint = false,
+        bool save_final_snap = true);
 
     // V9 Packed Multi-Prompt Shared-Trunk Prefill (packs B short text prompts up to T_sum <= 2048 into 1 MoE pass!)
     // Writes last hidden for each slot into slot verify pool [slot, 0], populates KV/GDP, and runs batched LM head!
@@ -1314,7 +1324,9 @@ private:
 
     // Paged FP8/BF16 KV Pool & Ref-Counted Copy-on-Write Page Allocator (supports up to 1M ctx / >5M KV!)
     int total_kv_pages_ = 0;
-    int used_kv_pages_ = 0;
+    std::atomic<int> used_kv_pages_{0};
+    std::atomic<int> prefix_cache_count_{0};
+    int protected_prefix_slot_ = -1;
     int max_pages_per_seq_ = 0;
     int max_allocated_page_id_ = -1;
     std::vector<int32_t> free_kv_pages_;
@@ -1330,6 +1342,7 @@ private:
     void retain_kv_page(int32_t pid);
     void release_kv_page(int32_t pid);
     void ensure_slot_pages(int slot, int write_start, int write_end);
+    void ensure_slot_pages_dual(int slot, int kv_start, int kv_end, int mtp_start, int mtp_end);
     void copy_kv_page_device(int32_t dst_pid, int32_t src_pid, int n_tokens);
     void sync_slot_page_table_to_gpu(int slot);
     bool is_slot_identity_paged(int slot, int n_tokens) const;
@@ -1430,7 +1443,7 @@ private:
         bool loaded = false;
         int k_max = 12;
         int k_block = 8;
-        __nv_bfloat16* pos_embed = nullptr;     // [12, 3072]
+        __nv_bfloat16* pos_embed = nullptr;     // [k_max, 3072]
         __nv_bfloat16* mask_embed = nullptr;    // [3072]
         __nv_bfloat16* dwconv_w0 = nullptr;     // [4, 3072]
         __nv_bfloat16* dwconv_w1 = nullptr;     // [4, 3072]
@@ -1441,14 +1454,24 @@ private:
         void* dspark_refiner = nullptr;         // opaque chonk::dflash_v10::DSparkL2RefinerV10*
         __nv_bfloat16* d_h_blk = nullptr;       // [12, 3072]
         __nv_bfloat16* d_h_tmp = nullptr;       // [12, 3072]
+        __nv_bfloat16* d_h_bb  = nullptr;       // [12, 3072] backbone output after mtp_norm
         __nv_bfloat16* d_h_ref = nullptr;       // [12, 3072]
+        __nv_bfloat16* d_slot_emb = nullptr;    // [12, 3072]
+        __nv_bfloat16* d_cond_emb = nullptr;    // [12, 3072]
+        __nv_bfloat16* d_mtp_cat  = nullptr;    // [12, 6144]
         float*   d_slot_probs = nullptr;        // [12]
         int32_t* d_sched_mver = nullptr;        // [1]
+        // Zero-Host-Sync CUDA 13 Graphs: per-T_sync tiny draft graphs + 1 shared 4-way IF verify graph!
+        cudaGraphExec_t g_draft[kMaxVerifySlots + 1] = {};
+        int g_draft_key[kMaxVerifySlots + 1] = {};
+        cudaGraphExec_t g_verify_4way = nullptr;
+        int g_verify_4way_key = -1;
     };
     DFlashV10State dflash_v10_;
     void ensure_prefill_s2_col_tmp();
     void ensure_sp24_ws_v10();
     void load_dflash_v10(const SafetensorsLoader& base_st, const std::string& path, std::vector<uint8_t>& stage_buf);
+    void sync_dflash_v10_l64_borrowed_experts();
     void free_dflash_v10();
 
     int32_t* d_token_ids_ = nullptr;           // [T]

@@ -685,6 +685,7 @@ void HttpServer::record_metrics(const GenerationStats& st) {
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     total_requests_ += 1;
     total_prompt_tokens_ += static_cast<uint64_t>(std::max(0, st.prompt_tokens));
+    total_cached_prefix_tokens_ += static_cast<uint64_t>(std::max(0, st.cached_prefix_tokens));
     total_completion_tokens_ += static_cast<uint64_t>(std::max(0, st.completion_tokens));
     total_mtp_proposed_ += static_cast<uint64_t>(std::max(0, st.mtp_proposed));
     total_mtp_accepted_ += static_cast<uint64_t>(std::max(0, st.mtp_accepted));
@@ -702,24 +703,33 @@ MetricsSnapshot HttpServer::metrics_snapshot() const {
     MetricsSnapshot s;
     s.active_requests = active_requests_.load();
     s.waiting_requests = scheduler_ ? scheduler_->waiting_count() : 0;
-    std::lock_guard<std::mutex> lk(metrics_mutex_);
-    s.total_requests = total_requests_;
-    s.total_prompt_tokens = total_prompt_tokens_;
-    s.total_completion_tokens = total_completion_tokens_;
-    s.total_mtp_proposed = total_mtp_proposed_;
-    s.total_mtp_accepted = total_mtp_accepted_;
-    s.last_decode_tok_s = last_decode_tok_s_;
-    s.last_prefill_tok_s = last_prefill_tok_s_;
-    s.avg_decode_tok_s = (total_decode_ms_ > 0.0)
-                             ? (static_cast<double>(total_completion_tokens_) / (total_decode_ms_ / 1000.0))
-                             : 0.0;
-    s.avg_prefill_tok_s = (total_prefill_ms_ > 0.0)
-                              ? (static_cast<double>(total_prompt_tokens_) / (total_prefill_ms_ / 1000.0))
-                              : 0.0;
-    s.mtp_acceptance_rate = (total_mtp_proposed_ > 0)
-                                ? (static_cast<double>(total_mtp_accepted_) / static_cast<double>(total_mtp_proposed_))
-                                : 0.0;
-    s.uptime_seconds = static_cast<double>(now_steady_ms() - start_time_ms_) / 1000.0;
+    {
+        std::lock_guard<std::mutex> lk(metrics_mutex_);
+        s.total_requests = total_requests_;
+        s.total_prompt_tokens = total_prompt_tokens_;
+        s.total_cached_prefix_tokens = total_cached_prefix_tokens_;
+        s.total_completion_tokens = total_completion_tokens_;
+        s.total_mtp_proposed = total_mtp_proposed_;
+        s.total_mtp_accepted = total_mtp_accepted_;
+        s.last_decode_tok_s = last_decode_tok_s_;
+        s.last_prefill_tok_s = last_prefill_tok_s_;
+        s.avg_decode_tok_s = (total_decode_ms_ > 0.0)
+                                 ? (static_cast<double>(total_completion_tokens_) / (total_decode_ms_ / 1000.0))
+                                 : 0.0;
+        s.avg_prefill_tok_s = (total_prefill_ms_ > 0.0)
+                                  ? (static_cast<double>(total_prompt_tokens_) / (total_prefill_ms_ / 1000.0))
+                                  : 0.0;
+        s.mtp_acceptance_rate = (total_mtp_proposed_ > 0)
+                                    ? (static_cast<double>(total_mtp_accepted_) / static_cast<double>(total_mtp_proposed_))
+                                    : 0.0;
+        s.uptime_seconds = static_cast<double>(now_steady_ms() - start_time_ms_) / 1000.0;
+    }
+    if (kv_metrics_fn_) {
+        KvPoolMetrics km = kv_metrics_fn_();
+        s.kv_pool_used_tokens = km.kv_pool_used_tokens;
+        s.kv_pool_total_tokens = km.kv_pool_total_tokens;
+        s.prefix_cache_entries = km.prefix_cache_entries;
+    }
     return s;
 }
 
@@ -845,7 +855,8 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
         std::snprintf(
             buf, sizeof(buf),
             "{\"model\":%s,\"active_requests\":%llu,\"waiting_requests\":%llu,\"total_requests\":%llu,"
-            "\"total_prompt_tokens\":%llu,\"total_completion_tokens\":%llu,"
+            "\"total_prompt_tokens\":%llu,\"total_cached_prefix_tokens\":%llu,\"total_completion_tokens\":%llu,"
+            "\"kv_pool_used_tokens\":%lld,\"kv_pool_total_tokens\":%lld,\"prefix_cache_entries\":%lld,"
             "\"decode_tok_s\":%.3f,\"prefill_tok_s\":%.3f,"
             "\"avg_decode_tok_s\":%.3f,\"avg_prefill_tok_s\":%.3f,"
             "\"mtp_acceptance_rate\":%.4f,\"mtp_accepted_tokens\":%llu,"
@@ -855,7 +866,11 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
             static_cast<unsigned long long>(m.waiting_requests),
             static_cast<unsigned long long>(m.total_requests),
             static_cast<unsigned long long>(m.total_prompt_tokens),
+            static_cast<unsigned long long>(m.total_cached_prefix_tokens),
             static_cast<unsigned long long>(m.total_completion_tokens),
+            static_cast<long long>(m.kv_pool_used_tokens),
+            static_cast<long long>(m.kv_pool_total_tokens),
+            static_cast<long long>(m.prefix_cache_entries),
             m.last_decode_tok_s, m.last_prefill_tok_s,
             m.avg_decode_tok_s, m.avg_prefill_tok_s,
             m.mtp_acceptance_rate,
@@ -901,6 +916,19 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
         << "vllm:spec_decode_draft_acceptance_rate " << m.mtp_acceptance_rate << "\n"
         << "spark_cu_mtp_accepted_total " << m.total_mtp_accepted << "\n"
         << "spark_cu_mtp_proposed_total " << m.total_mtp_proposed << "\n"
+        << "# HELP spark_cu_cached_prefix_tokens_total Total prompt tokens served from prefix cache\n"
+        << "# TYPE spark_cu_cached_prefix_tokens_total counter\n"
+        << "spark_cu_cached_prefix_tokens_total " << m.total_cached_prefix_tokens << "\n"
+        << "# HELP spark_cu_kv_pool_used_tokens Current paged KV pool tokens in use (active slots + prefix snapshots)\n"
+        << "# TYPE spark_cu_kv_pool_used_tokens gauge\n"
+        << "spark_cu_kv_pool_used_tokens " << m.kv_pool_used_tokens << "\n"
+        << "kv_pool_used_tokens " << m.kv_pool_used_tokens << "\n"
+        << "# HELP spark_cu_kv_pool_total_tokens Total paged KV pool capacity in tokens\n"
+        << "# TYPE spark_cu_kv_pool_total_tokens gauge\n"
+        << "spark_cu_kv_pool_total_tokens " << m.kv_pool_total_tokens << "\n"
+        << "# HELP spark_cu_prefix_cache_entries Number of active radix/GDP prefix cache snapshots\n"
+        << "# TYPE spark_cu_prefix_cache_entries gauge\n"
+        << "spark_cu_prefix_cache_entries " << m.prefix_cache_entries << "\n"
         << "chonk_uptime_seconds " << m.uptime_seconds << "\n";
     send_http_response(fd, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", oss.str());
 }
@@ -1132,6 +1160,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         resp += std::to_string(stats.prompt_tokens);
         resp += ",\"completion_tokens\":" + std::to_string(stats.completion_tokens);
         resp += ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens);
+        resp += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}";
         resp += "}}";
         send_http_response(fd, 200, "OK", "application/json", resp);
         return;
@@ -1189,7 +1218,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                 std::to_string(stats.prompt_tokens) +
                 ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                 ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                "}}";
+                ",\"prompt_tokens_details\":{\"cached_tokens\":" +
+                std::to_string(std::max(0, stats.cached_prefix_tokens)) + "}}}";
             client_ok = send_sse_data(fd, usage_chunk);
         }
 
@@ -1427,6 +1457,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         }
         resp += "],\"stop_reason\":" + json_quote(stop_reason) +
                 ",\"stop_sequence\":null,\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
+                ",\"cache_read_input_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) +
                 ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
         send_http_response(fd, 200, "OK", "application/json", resp);
         return;
@@ -1541,6 +1572,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         std::string md =
             "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":" + json_quote(stop_reason) +
             ",\"stop_sequence\":null},\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
+            ",\"cache_read_input_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) +
             ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
         send_anthropic_sse(fd, "message_delta", md);
         send_anthropic_sse(fd, "message_stop", "{\"type\":\"message_stop\"}");

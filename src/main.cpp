@@ -324,10 +324,12 @@ static void run_generation_core(
 
     const bool greedy = (sp.temperature <= 1e-5f);
     const bool use_dflash = (eng.dflash_loaded() && sp.max_tokens > 1 && L < eng.options().max_seq_len - 2);
-    const bool use_cs = greedy && !use_dflash && eng.options().enable_cs_lm_head &&
+    const bool use_dflash_v10 = (!use_dflash && eng.dflash_v10_loaded() && greedy &&
+                                 sp.max_tokens > 1 && L < eng.options().max_seq_len - 4);
+    const bool use_cs = greedy && !use_dflash && !use_dflash_v10 && eng.options().enable_cs_lm_head &&
                         (eng.options().quant_lm_head == chonk::WeightDType::BF16);
     // MTP-3/4/5/6 accelerates BOTH greedy AND temperature>0 (only needed when generating >1 token!)
-    const int eff_mtp = (!use_dflash && mtp_depth > 0) ? std::max(3, std::min(6, mtp_depth)) : 0;
+    const int eff_mtp = (!use_dflash && !use_dflash_v10 && mtp_depth > 0) ? std::max(3, std::min(6, mtp_depth)) : 0;
     const bool use_mtp = (eff_mtp > 0 && sp.max_tokens > 1 && eng.options().load_mtp && eng.config().mtp.enabled);
     bool allow_shortlist = true;
     if (tok_opt != nullptr && tok_opt->is_loaded()) {
@@ -349,7 +351,7 @@ static void run_generation_core(
 
     // Check 4-Slot Exact Multi-Turn Prefix Cache (0=end-of-prefill, 1=end-of-gen, 2=tight-tail!)
     bool mtp_snap_ok = false;
-    int cached_P = use_dflash ? 0 : eng.try_restore_prefix_snapshot(prompt_ids, &mtp_snap_ok);
+    int cached_P = (use_dflash || use_dflash_v10) ? 0 : eng.try_restore_prefix_snapshot(prompt_ids, &mtp_snap_ok);
     if (cached_P > 0 && use_mtp && !mtp_snap_ok) {
         cached_P = 0; // Need clean MTP KV cache from 0 when generating >1 token with MTP
     }
@@ -366,8 +368,8 @@ static void run_generation_core(
     }
 
     // Prefill only uncached suffix tokens [cached_P .. L-1]
-    if (use_dflash) {
-        eng.prefill_slot(0, prompt_ids.data(), L, nullptr, nullptr, 0, true, 0);
+    if (use_dflash || use_dflash_v10) {
+        eng.prefill_slot(0, prompt_ids.data(), L, nullptr, nullptr, 0, true, 0, false, false);
     } else {
         eng.forward_trunk(prompt_ids.data() + cached_P, suffix_len, cached_P, !use_cs, true, false,
                           nullptr, mid_snap_at2, 0);
@@ -416,7 +418,67 @@ static void run_generation_core(
 
     int kv_pos = L;
 
-    if (use_dflash) {
+    if (use_dflash_v10) {
+        // V10 Pillar 1 CLI Path: 2L Pretrained-DFlash-MTP (mtp_layers.0 + layers.64) + 12 MiB L2 DSpark!
+        if (L > 1) {
+            eng.forward_mtp_slot(0, prompt_ids.data() + 1, eng.d_final_hidden(), L - 1, 0, false);
+        }
+        int mtp_pos = L - 1;
+        int32_t sync_toks[kMaxV] = {};
+        sync_toks[0] = next_tok;
+        int n_sync = 1;
+        while (stats.completion_tokens < sp.max_tokens) {
+            const int kv_avail = eng.options().max_seq_len - kv_pos - 1;
+            if (kv_avail < 4 || mtp_pos + n_sync >= eng.options().max_seq_len) {
+                int32_t fed_tok = next_tok;
+                next_tok = eng.step_trunk_m1_greedy(fed_tok, kv_pos, false);
+                processed_tokens.push_back(fed_tok);
+                kv_pos += 1;
+                if (!emit_one(next_tok)) break;
+                continue;
+            }
+            int m_ver = 0;
+            int32_t verify_toks[kMaxV] = {};
+            int32_t target[kMaxV] = {};
+            eng.step_dflash_v10_c1(
+                0, sync_toks, n_sync, next_tok, kv_pos, mtp_pos, allow_shortlist,
+                &m_ver, verify_toks, target);
+            const int K = std::max(0, m_ver - 1);
+            int n_acc = 0;
+            while (n_acc < K && target[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
+            int32_t emitted[kMaxV] = {};
+            for (int i = 0; i < n_acc; ++i) emitted[i] = verify_toks[i + 1];
+            emitted[n_acc] = target[n_acc];
+
+            stats.mtp_proposed += K;
+            stats.mtp_accepted += n_acc;
+            bool keep_going = true;
+            int stop_slot = n_acc;
+            for (int i = 0; i <= n_acc; ++i) {
+                if (tok_opt != nullptr && allow_shortlist && !is_ascii_token(*tok_opt, emitted[i])) {
+                    allow_shortlist = false;
+                }
+                if (!emit_one(emitted[i])) {
+                    keep_going = false;
+                    stop_slot = i;
+                    break;
+                }
+            }
+            const int n_emit = stop_slot + 1;
+            eng.commit_gdp_slot(0, stop_slot, m_ver);
+            mtp_pos += n_sync;
+            for (int i = 0; i < n_emit; ++i) {
+                processed_tokens.push_back(verify_toks[i]);
+                sync_toks[i] = emitted[i];
+            }
+            n_sync = n_emit;
+            d_last_h = eng.slot_verify_hidden_row(0, stop_slot);
+            d_last_taps = eng.slot_verify_taps_row(0, stop_slot);
+            kv_pos += n_emit;
+            next_tok = emitted[stop_slot];
+            if (!keep_going) break;
+        }
+    } else if (use_dflash) {
         // Native CUDA 13 DFlash 2 Parallel Block-Diffusion Speculative Decode (100% Lossless!)
         const int df_B_cfg = eng.dflash_block_size();
         int32_t df_cand_ids[kMaxV * 32];
@@ -935,83 +997,201 @@ public:
         const int B = static_cast<int>(items.size());
         std::vector<chonk::PrefillResult> out(static_cast<size_t>(B));
         if (B <= 0) return out;
-        auto t0 = std::chrono::steady_clock::now();
         try {
-            int slots_arr[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
-            const int32_t* tok_ptrs[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
-            int lens_arr[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
-            int32_t argmax_out[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
-            bool any_stoch = false;
-            bool skip_tail = (load_hint_ > max_mtp_batch_size());
-            for (int b = 0; b < B; ++b) {
-                slots_arr[b] = items[b].slot_id;
-                tok_ptrs[b]  = items[b].prompt_ids->data();
-                lens_arr[b]  = static_cast<int>(items[b].prompt_ids->size());
-                if (items[b].sampling.temperature > 0.0f) any_stoch = true;
+            // 1. Partition items into prefix-cache hits (>=64 matched tokens) and cold prompts.
+            std::vector<int> hit_indices;
+            std::vector<int> cold_indices;
+            hit_indices.reserve(static_cast<size_t>(B));
+            cold_indices.reserve(static_cast<size_t>(B));
+            if (eng_.options().enable_prefix_cache) {
+                for (int b = 0; b < B; ++b) {
+                    const int match_len = eng_.find_prefix_cache_match_len(*items[b].prompt_ids);
+                    if (match_len >= 64) {
+                        hit_indices.push_back(b);
+                    } else {
+                        cold_indices.push_back(b);
+                    }
+                }
+            } else {
+                for (int b = 0; b < B; ++b) cold_indices.push_back(b);
             }
-            std::vector<int32_t> cids;
-            std::vector<float>   cvals;
-            if (any_stoch) {
-                cids.resize(static_cast<size_t>(B) * 512);
-                cvals.resize(static_cast<size_t>(B) * 512);
+
+            // 2. Prefix-cache hits run directly via prefill_slot() (instant zero-copy KV+GDP restore + tiny suffix!).
+            for (int idx : hit_indices) {
+                out[idx] = prefill_slot(items[idx].slot_id, *items[idx].prompt_ids, items[idx].sampling, {});
             }
-            eng_.prefill_batch_slots(
-                B, slots_arr, tok_ptrs, lens_arr, skip_tail, argmax_out,
-                any_stoch ? cids.data() : nullptr, any_stoch ? cvals.data() : nullptr);
 
-            auto t1 = std::chrono::steady_clock::now();
-            const double avg_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(B);
+            // 3. Coalesce cold items sharing a common prefix P_shared >= 256 tokens (e.g., concurrent subagents
+            //    sharing the same system prompt + tools): prefill P_shared ONCE, snapshot it, and route all
+            //    matching cold items through prefill_slot() so they share ref-counted KV pages zero-copy!
+            if (eng_.options().enable_prefix_cache && cold_indices.size() >= 2u) {
+                std::vector<int> distinct_cold;
+                distinct_cold.reserve(cold_indices.size());
+                std::vector<bool> consumed(cold_indices.size(), false);
+                for (size_t i = 0; i < cold_indices.size(); ++i) {
+                    if (consumed[i]) continue;
+                    const int bi = cold_indices[i];
+                    const auto& pi = *items[bi].prompt_ids;
+                    if (pi.size() < 256u) {
+                        distinct_cold.push_back(bi);
+                        consumed[i] = true;
+                        continue;
+                    }
+                    std::vector<int> grp_idx;
+                    grp_idx.push_back(bi);
+                    size_t common_len = pi.size();
+                    for (size_t j = i + 1; j < cold_indices.size(); ++j) {
+                        if (consumed[j]) continue;
+                        const int bj = cold_indices[j];
+                        const auto& pj = *items[bj].prompt_ids;
+                        if (pj.size() < 256u) continue;
+                        const size_t lim = std::min(common_len, pj.size());
+                        if (lim < 256u) continue;
+                        if (!std::equal(pi.begin(), pi.begin() + 256, pj.begin())) continue;
+                        size_t lcp = 256u;
+                        while (lcp < lim && pi[lcp] == pj[lcp]) ++lcp;
+                        common_len = lcp;
+                        grp_idx.push_back(bj);
+                        consumed[j] = true;
+                    }
+                    consumed[i] = true;
+                    if (grp_idx.size() >= 2u && common_len >= 256u) {
+                        const int P_shared = static_cast<int>(common_len);
+                        const int lead_b = grp_idx[0];
+                        const int lead_slot = items[lead_b].slot_id;
+                        auto ts0 = std::chrono::steady_clock::now();
+                        eng_.reset_slot(lead_slot);
+                        eng_.prefill_slot(
+                            lead_slot, pi.data(), P_shared,
+                            nullptr, nullptr, 0,
+                            /*compute_logits=*/false, /*kv_pos_start=*/0,
+                            /*skip_tail_l43_hint=*/false, /*save_final_snap=*/false);
+                        bool shared_mtp_ok = false;
+                        if (mtp_depth_ >= 3 && eng_.options().load_mtp && load_hint_ <= max_mtp_batch_size() &&
+                            lead_slot < chonk::NemoChonkEngine::kMaxMtpBatchSlots && P_shared > 1) {
+                            eng_.forward_mtp_slot(lead_slot, pi.data() + 1, eng_.d_final_hidden(), P_shared - 1, 0, false);
+                            shared_mtp_ok = true;
+                        }
+                        std::vector<int32_t> shared_toks(pi.begin(), pi.begin() + P_shared);
+                        eng_.save_prefix_snapshot_from_slot(
+                            lead_slot, shared_toks, eng_.slot_last_hidden(lead_slot),
+                            shared_mtp_ok, eng_.slot_last_taps(lead_slot));
+                        const double shared_ms =
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
 
-            for (int b = 0; b < B; ++b) {
-                const int s = items[b].slot_id;
-                const auto& pids = *items[b].prompt_ids;
-                const auto& sp = items[b].sampling;
-                auto& ss = slots_[s];
-                ss.reset_fields();
-                ss.sam.attach_global(&global_sam_);
-                ss.rng.seed(sp.seed ? static_cast<uint64_t>(sp.seed)
-                                    : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (s * 0x517cc1b727220a95ULL)));
+                        for (size_t g = 0; g < grp_idx.size(); ++g) {
+                            const int gb = grp_idx[g];
+                            out[gb] = prefill_slot(items[gb].slot_id, *items[gb].prompt_ids, items[gb].sampling, {});
+                            if (g == 0) {
+                                // Lead item paid the cold shared-prefix prefill cost.
+                                out[gb].cached_prefix_tokens = 0;
+                                out[gb].prefill_ms += shared_ms;
+                            }
+                        }
+                    } else {
+                        distinct_cold.push_back(bi);
+                    }
+                }
+                cold_indices = std::move(distinct_cold);
+            }
 
-                int32_t first_tok = argmax_out[b];
-                if (sp.temperature > 0.0f) {
-                    std::vector<std::pair<int32_t, float>> probs;
-                    build_top512_probs(cids.data() + static_cast<size_t>(b) * 512,
-                                       cvals.data() + static_cast<size_t>(b) * 512, sp, probs);
-                    first_tok = sample_from_probs(probs, ss.rng);
+            // 4. Remaining truly distinct cold items: single item via prefill_slot(), >=2 via packed prefill_batch_slots().
+            if (cold_indices.size() == 1u) {
+                const int idx = cold_indices[0];
+                out[idx] = prefill_slot(items[idx].slot_id, *items[idx].prompt_ids, items[idx].sampling, {});
+            } else if (cold_indices.size() >= 2u) {
+                const int Bc = static_cast<int>(cold_indices.size());
+                auto t0 = std::chrono::steady_clock::now();
+                int slots_arr[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
+                const int32_t* tok_ptrs[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
+                int lens_arr[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
+                int32_t argmax_out[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
+                bool any_stoch = false;
+                bool skip_tail = (load_hint_ > max_mtp_batch_size());
+                for (int c = 0; c < Bc; ++c) {
+                    const int b = cold_indices[c];
+                    slots_arr[c] = items[b].slot_id;
+                    tok_ptrs[c]  = items[b].prompt_ids->data();
+                    lens_arr[c]  = static_cast<int>(items[b].prompt_ids->size());
+                    if (items[b].sampling.temperature > 0.0f) any_stoch = true;
                 }
-                bool prompt_ascii = true;
-                for (int32_t id : pids) {
-                    if (!is_ascii_token(tok_, id)) { prompt_ascii = false; break; }
+                std::vector<int32_t> cids;
+                std::vector<float>   cvals;
+                if (any_stoch) {
+                    cids.resize(static_cast<size_t>(Bc) * 512);
+                    cvals.resize(static_cast<size_t>(Bc) * 512);
                 }
-                if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
-                ss.allow_shortlist = prompt_ascii;
-                // Wave 2C: Seed Batched MTP directly from packed prefill_batch() whenever load_hint_ <= max_mtp_batch_size()
-                // (unlocks C4, C8, and C16 step_mtp_batch with zero MTP prefill overhead; 3-tap EAGLE-3 scattered in prefill_batch_slots!).
-                const bool use_mtp = (load_hint_ <= max_mtp_batch_size() && mtp_depth_ >= 3 &&
-                                      eng_.options().load_mtp && sp.max_tokens > 1);
-                ss.use_mtp = use_mtp;
-                if (use_mtp) {
-                    ss.mtp_pos = 0;
-                    ss.n_sync = 1;
-                    ss.sync_toks[0] = first_tok;
-                }
-                ss.processed_tokens = pids;
-                if (eng_.options().enable_prompt_lookup) {
-                    ss.sam.feed(ss.processed_tokens);
-                    ss.sam.feed_one(first_tok);
-                }
-                ss.active = true;
-                ss.had_images = false;
+                eng_.prefill_batch_slots(
+                    Bc, slots_arr, tok_ptrs, lens_arr, skip_tail, argmax_out,
+                    any_stoch ? cids.data() : nullptr, any_stoch ? cvals.data() : nullptr);
 
-                out[b].first_token = first_tok;
-                out[b].cached_prefix_tokens = 0;
-                out[b].prefill_ms = avg_ms;
-                out[b].ok = true;
+                auto t1 = std::chrono::steady_clock::now();
+                const double avg_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(Bc);
+
+                for (int c = 0; c < Bc; ++c) {
+                    const int b = cold_indices[c];
+                    const int s = items[b].slot_id;
+                    const auto& pids = *items[b].prompt_ids;
+                    const auto& sp = items[b].sampling;
+                    auto& ss = slots_[s];
+                    ss.reset_fields();
+                    ss.sam.attach_global(&global_sam_);
+                    ss.rng.seed(sp.seed ? static_cast<uint64_t>(sp.seed)
+                                        : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (s * 0x517cc1b727220a95ULL)));
+
+                    int32_t first_tok = argmax_out[c];
+                    if (sp.temperature > 0.0f) {
+                        std::vector<std::pair<int32_t, float>> probs;
+                        build_top512_probs(cids.data() + static_cast<size_t>(c) * 512,
+                                           cvals.data() + static_cast<size_t>(c) * 512, sp, probs);
+                        first_tok = sample_from_probs(probs, ss.rng);
+                    }
+                    bool prompt_ascii = true;
+                    for (int32_t id : pids) {
+                        if (!is_ascii_token(tok_, id)) { prompt_ascii = false; break; }
+                    }
+                    if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
+                    ss.allow_shortlist = prompt_ascii;
+                    // Wave 2C: Seed Batched MTP directly from packed prefill_batch() whenever load_hint_ <= max_mtp_batch_size()
+                    // (unlocks C4, C8, and C16 step_mtp_batch with zero MTP prefill overhead; 3-tap EAGLE-3 scattered in prefill_batch_slots!).
+                    const bool use_mtp = (load_hint_ <= max_mtp_batch_size() && mtp_depth_ >= 3 &&
+                                          eng_.options().load_mtp && sp.max_tokens > 1 &&
+                                          s < chonk::NemoChonkEngine::kMaxMtpBatchSlots);
+                    ss.use_mtp = use_mtp;
+                    if (use_mtp) {
+                        ss.mtp_pos = 0;
+                        ss.n_sync = 1;
+                        ss.sync_toks[0] = first_tok;
+                    }
+                    ss.processed_tokens = pids;
+                    ss.last_hidden_row = 0;
+                    if (eng_.options().enable_prompt_lookup) {
+                        ss.sam.feed(ss.processed_tokens);
+                        ss.sam.feed_one(first_tok);
+                    }
+                    if (eng_.options().enable_prefix_cache && pids.size() >= 256u) {
+                        eng_.save_prefix_snapshot_from_slot(
+                            s, ss.processed_tokens, eng_.slot_last_hidden(s), false, eng_.slot_last_taps(s));
+                        ss.last_snapped_len = static_cast<int>(pids.size());
+                    }
+                    ss.active = true;
+                    ss.had_images = false;
+
+                    out[b].first_token = first_tok;
+                    out[b].cached_prefix_tokens = 0;
+                    out[b].prefill_ms = avg_ms;
+                    out[b].ok = true;
+                }
             }
         } catch (const std::exception& e) {
             for (int b = 0; b < B; ++b) {
-                out[b].ok = false;
-                out[b].error = e.what();
+                if (!out[b].ok && out[b].error.empty()) {
+                    out[b].ok = false;
+                    out[b].error = e.what();
+                } else if (out[b].first_token < 0) {
+                    out[b].ok = false;
+                    out[b].error = e.what();
+                }
             }
         }
         return out;
@@ -1103,30 +1283,85 @@ public:
                 res.ok = false; res.error = "Prompt length out of bounds"; return res;
             }
 
-            int cached_prefix = 0;
+            const bool use_peagle3 = (eng_.peagle3_loaded() && slot_id < 4 && sampling.max_tokens > 1 && load_hint_ <= 1);
+            const bool use_mtp = (!use_peagle3 && mtp_depth_ >= 3 && eng_.options().load_mtp &&
+                                  sampling.max_tokens > 1 && load_hint_ <= max_mtp_batch_size() &&
+                                  slot_id < chonk::NemoChonkEngine::kMaxMtpBatchSlots);
+
+            int initial_cached_prefix = 0;
             bool mtp_cache_valid = false;
             if (images.empty() && eng_.options().enable_prefix_cache) {
-                cached_prefix = eng_.try_restore_prefix_snapshot_for_slot(slot_id, eff_ids, &mtp_cache_valid);
+                initial_cached_prefix = eng_.try_restore_prefix_snapshot_for_slot(slot_id, eff_ids, &mtp_cache_valid);
             }
-            if (cached_prefix == 0) {
+            if (initial_cached_prefix == 0) {
                 eng_.reset_slot(slot_id);
             }
-            const int T_rem = T_full - cached_prefix;
+            int kv_start = initial_cached_prefix;
+            // On cold Turn 1, detect static system-prompt / tools / model-settings header boundary and snapshot it
+            // BEFORE prefilling the unique user suffix so concurrent subagents sharing the same header hit zero-copy!
+            if (initial_cached_prefix == 0 && images.empty() && eng_.options().enable_prefix_cache && T_full >= 512) {
+                const auto& sp_ids = tok_.special();
+                int p_sys = -1;
+                for (int i = T_full - 33; i >= 255; --i) {
+                    const int32_t tid = eff_ids[static_cast<size_t>(i)];
+                    if (tid == sp_ids.model_settings_end ||
+                        tid == sp_ids.available_tools_end ||
+                        tid == sp_ids.system_prompt_end) {
+                        p_sys = i;
+                        break;
+                    }
+                }
+                if (p_sys >= 255) {
+                    const int len_sys = p_sys + 1;
+                    eng_.prefill_slot(
+                        slot_id,
+                        eff_ids.data(),
+                        len_sys,
+                        nullptr,
+                        nullptr,
+                        0,
+                        /*compute_logits=*/false,
+                        /*kv_pos_start=*/0,
+                        /*skip_tail_l43_hint=*/false,
+                        /*save_final_snap=*/false);
+                    bool sys_mtp_ok = false;
+                    if (use_mtp && len_sys > 1) {
+                        eng_.forward_mtp_slot(slot_id, eff_ids.data() + 1, eng_.d_final_hidden(), len_sys - 1, 0, false);
+                        sys_mtp_ok = true;
+                    }
+                    std::vector<int32_t> sys_toks(eff_ids.begin(), eff_ids.begin() + len_sys);
+                    eng_.save_prefix_snapshot_from_slot(
+                        slot_id, sys_toks, eng_.slot_last_hidden(slot_id),
+                        sys_mtp_ok, eng_.slot_last_taps(slot_id));
+                    kv_start = len_sys;
+                    mtp_cache_valid = sys_mtp_ok;
+                }
+            }
+
+            const int T_rem = T_full - kv_start;
             const bool skip_tail_l43 = (sampling.max_tokens <= 1 || load_hint_ > max_mtp_batch_size());
             if (T_rem == 0) {
                 // V9 <5 ms Warm Exact Repeat: snapshot already restored KV pages, FP8 GDP state & ps.last_hidden!
                 eng_.compute_logits_from_slot_last_hidden(slot_id, T_full);
             } else {
+                // Close the exact MTP bridge pair (eff_ids[kv_start], h[kv_start - 1]) at mtp_pos = kv_start - 1
+                // BEFORE eng_.prefill_slot() overwrites slot_last_hidden(slot_id)!
+                if (use_mtp && kv_start > 0 && mtp_cache_valid) {
+                    eng_.forward_mtp_slot(
+                        slot_id, eff_ids.data() + kv_start, eng_.slot_last_hidden(slot_id),
+                        1, kv_start - 1, false, eng_.slot_last_taps(slot_id));
+                }
                 eng_.prefill_slot(
                     slot_id,
-                    eff_ids.data() + cached_prefix,
+                    eff_ids.data() + kv_start,
                     T_rem,
                     d_img_concat,
                     img_positions.empty() ? nullptr : img_positions.data(),
                     total_img_tokens,
                     true,
-                    cached_prefix,
-                    skip_tail_l43);
+                    kv_start,
+                    skip_tail_l43,
+                    /*save_final_snap=*/false);
             }
             if (d_img_concat) cudaFree(d_img_concat);
 
@@ -1151,12 +1386,10 @@ public:
             if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
             ss.allow_shortlist = prompt_ascii;
 
-            // V9/V10: Skip MTP prefill sync whenever active + waiting > max_mtp_batch_size() (e.g. C32 never runs MTP!)
-            const bool use_peagle3 = (eng_.peagle3_loaded() && slot_id < 4 && sampling.max_tokens > 1 && load_hint_ <= 1);
-            const bool use_mtp = (!use_peagle3 && mtp_depth_ >= 3 && eng_.options().load_mtp &&
-                                  sampling.max_tokens > 1 && load_hint_ <= max_mtp_batch_size());
             ss.use_mtp = use_mtp;
             ss.processed_tokens = std::move(eff_ids);
+            ss.last_hidden_row = 0;
+            ss.last_snapped_len = 0;
             ss.sam.reset();
             ss.sam.attach_global(&global_sam_);
             if (eng_.options().enable_prompt_lookup) {
@@ -1168,7 +1401,7 @@ public:
                 // Sync P-EAGLE-3 / AR-EAGLE-3 3-taps from prefill (tail window up to 256 tokens on cold start)
                 const int sync_n = std::min(T_rem, 256);
                 if (sync_n > 0) {
-                    const int sync_pos = cached_prefix + (T_rem - sync_n);
+                    const int sync_pos = kv_start + (T_rem - sync_n);
                     eng_.peagle3_sync_slot(slot_id, sync_n, sync_pos,
                                            eng_.peagle3_is_ar() ? (ss.processed_tokens.data() + sync_pos) : nullptr,
                                            /*from_verify_pool=*/false);
@@ -1181,37 +1414,56 @@ public:
                 ss.peagle3_ctx_len = T_full;
             }
             ss.mtp_pos = 0;
+            bool mtp_synced_exact = false;
             if (use_mtp) {
                 // Fast prefill MTP sync over tail chunk (or full prompt if small) so MTP attention has full prompt KV!
-                if (cached_prefix == 0) {
+                if (kv_start == 0) {
                     if (T_full > 1) {
                         eng_.forward_mtp_slot(slot_id, ss.processed_tokens.data() + 1, eng_.d_final_hidden(), T_full - 1, 0, false);
                     }
                     ss.mtp_pos = T_full - 1;
+                    mtp_synced_exact = true;
                 } else {
-                    // Prefix cache restored up to cached_prefix; sync suffix tokens into MTP
-                    if (mtp_cache_valid && T_rem > 1) {
-                        eng_.forward_mtp_slot(slot_id, ss.processed_tokens.data() + cached_prefix + 1,
-                                              eng_.d_final_hidden(), T_rem - 1, cached_prefix, false);
+                    // Prefix cache restored up to kv_start; bridge token at kv_start - 1 was synced above when mtp_cache_valid!
+                    if (mtp_cache_valid) {
+                        if (T_rem > 1) {
+                            eng_.forward_mtp_slot(slot_id, ss.processed_tokens.data() + kv_start + 1,
+                                                  eng_.d_final_hidden(), T_rem - 1, kv_start, false);
+                        }
                         ss.mtp_pos = T_full - 1;
-                    } else if (!mtp_cache_valid && T_rem > 1) {
-                        // Fast suffix-only MTP seeding from cached_prefix (safe: MTP is only a speculative drafter, 0.000 trunk KL!)
-                        eng_.forward_mtp_slot(slot_id, ss.processed_tokens.data() + cached_prefix + 1,
+                        mtp_synced_exact = true;
+                    } else if (T_rem > 1) {
+                        // Fast suffix-only MTP seeding from kv_start (safe: MTP is only a speculative drafter, 0.000 trunk KL!)
+                        eng_.forward_mtp_slot(slot_id, ss.processed_tokens.data() + kv_start + 1,
                                               eng_.d_final_hidden(), T_rem - 1, 0, false);
                         ss.mtp_pos = T_rem - 1;
                     } else {
-                        ss.mtp_pos = mtp_cache_valid ? (T_full - 1) : 0;
+                        ss.mtp_pos = 0;
                     }
                 }
                 ss.n_sync = 1;
                 ss.sync_toks[0] = first_tok;
             }
+
+            // Always snapshot the full end-of-prompt state (Turn 1 AND Turn 2+ suffix prefills!) right before decode
+            // so [THINK]-stripping multi-turn agent loops hit Turn N-1's full prompt snapshot on EVERY subsequent turn!
+            if (images.empty() && eng_.options().enable_prefix_cache && T_full >= 64) {
+                if (T_rem >= 32) {
+                    eng_.save_prefix_snapshot_from_slot(
+                        slot_id, ss.processed_tokens, eng_.slot_last_hidden(slot_id),
+                        use_mtp && mtp_synced_exact, eng_.slot_last_taps(slot_id));
+                    ss.last_snapped_len = T_full;
+                } else if (T_rem == 0) {
+                    ss.last_snapped_len = T_full;
+                }
+            }
+
             ss.active = true;
             ss.had_images = !images.empty();
 
             auto t1 = std::chrono::steady_clock::now();
             res.first_token = first_tok;
-            res.cached_prefix_tokens = cached_prefix;
+            res.cached_prefix_tokens = initial_cached_prefix;
             res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             res.ok = true;
         } catch (const std::exception& e) {
@@ -1245,7 +1497,7 @@ public:
             const int sam_hard_cap = is_greedy ? (kMaxV - 1) : 16; // K<=31 greedy, K<=16 lossless T>0 SAM!
             const int max_k = std::min({sam_hard_cap, max_rem - 1, kv_avail});
             const int min_match = is_greedy ? 4 : 6;
-            if (!sd.force_close_think && sd.think_end_logit_bias <= 0.0f && max_k >= 3 && ss.sam.slot_sam().size() >= 6) {
+            if (sd.slot_id < kMaxMtpB && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f && max_k >= 3 && ss.sam.slot_sam().size() >= 6) {
                 const chonk::SamDraft sdraft = ss.sam.propose(max_k, min_match);
                 if (sdraft.match_len >= min_match && sdraft.len >= 3) {
                     const int K = std::min(sdraft.len, max_k);
@@ -1323,6 +1575,7 @@ public:
                     }
                     // Lazy MTP sync: leave latest n_emit tokens in ss.sync_toks[] (matches d_slot_verify_hidden_[0..n_emit-1]!)
                     ss.n_sync = n_emit;
+                    ss.last_hidden_row = n_emit - 1;
 
                     chonk::BatchStepOutput bo;
                     bo.slot_id = sd.slot_id;
@@ -1376,6 +1629,7 @@ public:
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
                 ss.n_sync = n_emit;
+                ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
                 bo.slot_id = sd.slot_id;
@@ -1426,6 +1680,7 @@ public:
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
+                ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
                 bo.slot_id = sd.slot_id;
@@ -1514,6 +1769,7 @@ public:
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
+                ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
                 bo.slot_id = sd.slot_id;
@@ -1626,6 +1882,7 @@ public:
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
                 ss.n_sync = n_emit;
+                ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
                 bo.slot_id = sd.slot_id;
@@ -1689,6 +1946,7 @@ public:
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
                 ss.n_sync = n_emit;
+                ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
                 bo.slot_id = sd.slot_id;
@@ -1745,6 +2003,7 @@ public:
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
                 ss.n_sync = n_emit;
+                ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
                 bo.slot_id = sd.slot_id;
@@ -1834,6 +2093,7 @@ public:
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
                 ss.n_sync = n_emit;
+                ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
                 bo.slot_id = sd.slot_id;
@@ -1896,6 +2156,7 @@ public:
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
                 ss.n_sync = n_emit;
+                ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
                 bo.slot_id = sd.slot_id;
@@ -1988,6 +2249,7 @@ public:
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
                 ss.n_sync = n_emit;
+                ss.last_hidden_row = n_emit - 1;
 
                 chonk::BatchStepOutput bo;
                 bo.slot_id = sd.slot_id;
@@ -2053,6 +2315,7 @@ public:
                 }
                 bo.token_id = chosen;
                 ss.processed_tokens.push_back(sd.last_token);
+                ss.last_hidden_row = 0;
                 if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(chosen);
                 if (ss.allow_shortlist && !is_ascii_token(tok_, chosen)) ss.allow_shortlist = false;
                 // Keep MTP alive on ALL slots! step_m1_batch updated d_slot_verify_hidden_[slot, 0],
@@ -2168,6 +2431,7 @@ public:
                 if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[i])) ss.allow_shortlist = false;
             }
             ss.n_sync = n_emit;
+            ss.last_hidden_row = n_emit - 1;
 
             chonk::BatchStepOutput bo;
             bo.slot_id = sd.slot_id;
@@ -2185,19 +2449,22 @@ public:
 
     void free_slot(int32_t slot_id) override {
         if (slot_id < 0 || slot_id >= max_batch_) return;
-        int active_slots = 0;
-        for (int s = 0; s < max_batch_; ++s) {
-            if (slots_[s].active) ++active_slots;
-        }
         auto& ss = slots_[slot_id];
         if (eng_.options().enable_prompt_lookup && ss.processed_tokens.size() >= 16) {
             const size_t n = ss.processed_tokens.size();
             const size_t take = std::min<size_t>(n, 2048);
             chonk::HybridSuffixDrafter::feed_global(global_sam_, ss.processed_tokens.data() + (n - take), static_cast<int>(take));
         }
-        if (active_slots <= 1 && ss.active && !ss.had_images &&
-            eng_.options().enable_prefix_cache && ss.processed_tokens.size() >= 64) {
-            eng_.save_prefix_snapshot_from_slot(slot_id, ss.processed_tokens, eng_.slot_last_hidden(slot_id), false);
+        const int proc_len = static_cast<int>(ss.processed_tokens.size());
+        if (ss.active && !ss.had_images && eng_.options().enable_prefix_cache &&
+            proc_len >= 64 && proc_len == eng_.slot_seq_len(slot_id) && proc_len != ss.last_snapped_len) {
+            eng_.save_prefix_snapshot_from_slot(
+                slot_id,
+                ss.processed_tokens,
+                eng_.slot_verify_hidden_row(slot_id, ss.last_hidden_row),
+                false,
+                eng_.slot_verify_taps_row(slot_id, ss.last_hidden_row));
+            ss.last_snapped_len = proc_len;
         }
         ss.active = false;
         ss.processed_tokens.clear();
@@ -2214,6 +2481,8 @@ private:
         int mtp_pos = 0;
         int peagle3_ctx_len = 0;
         int n_sync = 0;
+        int last_hidden_row = 0;
+        int last_snapped_len = 0;
         int32_t sync_toks[chonk::NemoChonkEngine::kMaxVerifySlots] = {};
         std::vector<int32_t> processed_tokens;
         chonk::HybridSuffixDrafter sam{chonk::SuffixAutomaton::kDefaultMaxTokens};
@@ -2227,6 +2496,8 @@ private:
             mtp_pos = 0;
             peagle3_ctx_len = 0;
             n_sync = 0;
+            last_hidden_row = 0;
+            last_snapped_len = 0;
             std::memset(sync_toks, 0, sizeof(sync_toks));
             processed_tokens.clear();
             sam.reset();
@@ -2793,6 +3064,13 @@ int main(int argc, char** argv) {
             sched.start();
 
             chonk::HttpServer server(scfg, tokenizer, sched);
+            server.set_kv_metrics_fn([&eng]() {
+                chonk::KvPoolMetrics km;
+                km.kv_pool_used_tokens = eng.kv_pool_used_tokens();
+                km.kv_pool_total_tokens = eng.kv_pool_total_tokens();
+                km.prefix_cache_entries = eng.prefix_cache_count();
+                return km;
+            });
             g_stop_requested.store(false);
             std::signal(SIGINT, signal_handler);
             std::signal(SIGTERM, signal_handler);

@@ -398,6 +398,359 @@ __global__ void __launch_bounds__(128, 4) dflash_bidir_block_attn_v10_kernel(
     }
 }
 
+// Paged + BF16/FP8-KV-Capable Bidirectional Block Attention (CUDA-Graph safe, 0 spills!)
+//   - Supports BOTH paged BF16 KV (`FP8_KV=false`) AND paged 528-byte Fp8KvRow528 (`FP8_KV=true`).
+//   - Reads `ctx_len = (d_ctx_len ? *d_ctx_len : ctx_len_imm) + ctx_len_bias` on GPU.
+//   - Clamps context window to `[max(0, ctx_len - max_ctx_win), ctx_len)` for O(1) long-context latency.
+template <bool FP8_KV>
+__global__ void __launch_bounds__(128, 4) dflash_bidir_block_attn_paged_v10_kernel(
+    const __nv_bfloat16* __restrict__ q_blk,       // [M, 16, 256]
+    const uint8_t*       __restrict__ kv_fp8_ctx,  // [pool_tokens * 528] when FP8_KV
+    const __nv_bfloat16* __restrict__ k_bf16_ctx,  // [pool_tokens, 256] when !FP8_KV
+    const __nv_bfloat16* __restrict__ v_bf16_ctx,  // [pool_tokens, 256] when !FP8_KV
+    const int32_t*       __restrict__ page_table,  // [max_pages_per_seq] (PAGE_SIZE=64; nullptr=linear)
+    const __nv_bfloat16* __restrict__ k_blk,       // [M, 256]
+    const __nv_bfloat16* __restrict__ v_blk,       // [M, 256]
+    __nv_bfloat16*       __restrict__ out_blk,     // [M, 16, 256]
+    int M,
+    int ctx_len_imm,
+    const int32_t*       __restrict__ d_ctx_len,   // optional device ctx_len base
+    int ctx_len_bias,                              // added to ctx_len (e.g. T_sync - 1)
+    int max_ctx_win) {                             // local window cap (e.g. 2048; <=0 means full)
+
+    const int h = blockIdx.x;  // 0..15
+    const int b = blockIdx.y;  // 0..M-1
+    if (h >= kDsaNumQHeads || b >= M) return;
+
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d0   = lane << 3;         // 0, 8, ..., 248
+    const int grp  = d0 >> 7;           // 0 for dims 0..127, 1 for dims 128..255
+
+    const int raw_ctx   = (d_ctx_len ? *d_ctx_len : ctx_len_imm) + ctx_len_bias;
+    const int ctx_len   = max(0, raw_ctx);
+    const int ctx_start = (max_ctx_win > 0 && ctx_len > max_ctx_win) ? (ctx_len - max_ctx_win) : 0;
+    const int n_ctx     = ctx_len - ctx_start;
+    const int total_keys = n_ctx + M;
+    constexpr float kScale = 0.0625f;
+
+    const uint4 qv = *reinterpret_cast<const uint4*>(
+        q_blk + (static_cast<size_t>(b) * kDsaNumQHeads + h) * kDsaHeadDim + d0);
+    const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    const float q0  = __bfloat162float(q2[0].x) * kScale;
+    const float q1  = __bfloat162float(q2[0].y) * kScale;
+    const float q2f = __bfloat162float(q2[1].x) * kScale;
+    const float q3  = __bfloat162float(q2[1].y) * kScale;
+    const float q4  = __bfloat162float(q2[2].x) * kScale;
+    const float q5  = __bfloat162float(q2[2].y) * kScale;
+    const float q6  = __bfloat162float(q2[3].x) * kScale;
+    const float q7  = __bfloat162float(q2[3].y) * kScale;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+
+#pragma unroll 1
+    for (int idx = wid; idx < total_keys; idx += 4) {
+        float kv_f[8], vv_f[8];
+        if (idx < n_ctx) {
+            const int lpos = ctx_start + idx;
+            const int phys = (page_table != nullptr)
+                ? ((page_table[lpos >> 6] << 6) | (lpos & 63))
+                : lpos;
+            if constexpr (FP8_KV) {
+                const uint8_t* row = kv_fp8_ctx + static_cast<size_t>(phys) * 528ULL;
+                const float sk = *reinterpret_cast<const float*>(row + 512 + grp * 4);
+                const float sv = *reinterpret_cast<const float*>(row + 520 + grp * 4);
+                const uint2 kp = *reinterpret_cast<const uint2*>(row + d0);
+                const uint2 vp = *reinterpret_cast<const uint2*>(row + 256 + d0);
+                const uint8_t* kb = reinterpret_cast<const uint8_t*>(&kp);
+                const uint8_t* vb = reinterpret_cast<const uint8_t*>(&vp);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    kv_f[i] = v10_ue4m3_to_f32(kb[i]) * sk;
+                    vv_f[i] = v10_ue4m3_to_f32(vb[i]) * sv;
+                }
+            } else {
+                const uint4 kv = *reinterpret_cast<const uint4*>(
+                    k_bf16_ctx + static_cast<size_t>(phys) * kDsaHeadDim + d0);
+                const uint4 vv = *reinterpret_cast<const uint4*>(
+                    v_bf16_ctx + static_cast<size_t>(phys) * kDsaHeadDim + d0);
+                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kv);
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vv);
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    kv_f[2 * p + 0] = __bfloat162float(k2[p].x);
+                    kv_f[2 * p + 1] = __bfloat162float(k2[p].y);
+                    vv_f[2 * p + 0] = __bfloat162float(v2[p].x);
+                    vv_f[2 * p + 1] = __bfloat162float(v2[p].y);
+                }
+            }
+        } else {
+            const int j = idx - n_ctx;
+            const uint4 kv = *reinterpret_cast<const uint4*>(
+                k_blk + static_cast<size_t>(j) * kDsaHeadDim + d0);
+            const uint4 vv = *reinterpret_cast<const uint4*>(
+                v_blk + static_cast<size_t>(j) * kDsaHeadDim + d0);
+            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kv);
+            const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vv);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                kv_f[2 * p + 0] = __bfloat162float(k2[p].x);
+                kv_f[2 * p + 1] = __bfloat162float(k2[p].y);
+                vv_f[2 * p + 0] = __bfloat162float(v2[p].x);
+                vv_f[2 * p + 1] = __bfloat162float(v2[p].y);
+            }
+        }
+
+        float dot = fmaf(q0, kv_f[0], fmaf(q1, kv_f[1], fmaf(q2f, kv_f[2], fmaf(q3, kv_f[3],
+                    fmaf(q4, kv_f[4], fmaf(q5, kv_f[5], fmaf(q6, kv_f[6], q7 * kv_f[7])))))));
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        }
+
+        const float new_max = fmaxf(m_max, dot);
+        const float alpha   = __expf(m_max - new_max);
+        const float p       = __expf(dot - new_max);
+        l_sum = fmaf(l_sum, alpha, p);
+        o0 = fmaf(o0, alpha, p * vv_f[0]);
+        o1 = fmaf(o1, alpha, p * vv_f[1]);
+        o2 = fmaf(o2, alpha, p * vv_f[2]);
+        o3 = fmaf(o3, alpha, p * vv_f[3]);
+        o4 = fmaf(o4, alpha, p * vv_f[4]);
+        o5 = fmaf(o5, alpha, p * vv_f[5]);
+        o6 = fmaf(o6, alpha, p * vv_f[6]);
+        o7 = fmaf(o7, alpha, p * vv_f[7]);
+        m_max = new_max;
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_o[4][kDsaHeadDim];
+
+    if (lane == 0) {
+        s_m[wid] = m_max;
+        s_l[wid] = l_sum;
+    }
+    s_o[wid][d0 + 0] = o0; s_o[wid][d0 + 1] = o1;
+    s_o[wid][d0 + 2] = o2; s_o[wid][d0 + 3] = o3;
+    s_o[wid][d0 + 4] = o4; s_o[wid][d0 + 5] = o5;
+    s_o[wid][d0 + 6] = o6; s_o[wid][d0 + 7] = o7;
+    __syncthreads();
+
+    if (wid == 0) {
+        const float gm = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+        const float w0 = (s_l[0] > 0.0f) ? __expf(s_m[0] - gm) : 0.0f;
+        const float w1 = (s_l[1] > 0.0f) ? __expf(s_m[1] - gm) : 0.0f;
+        const float w2 = (s_l[2] > 0.0f) ? __expf(s_m[2] - gm) : 0.0f;
+        const float w3 = (s_l[3] > 0.0f) ? __expf(s_m[3] - gm) : 0.0f;
+        const float gl = s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3;
+        const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+
+        uint4 out_v;
+        __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_v);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int d_a = d0 + 2 * p;
+            const int d_b = d_a + 1;
+            const float va = (s_o[0][d_a] * w0 + s_o[1][d_a] * w1 + s_o[2][d_a] * w2 + s_o[3][d_a] * w3) * inv_l;
+            const float vb = (s_o[0][d_b] * w0 + s_o[1][d_b] * w1 + s_o[2][d_b] * w2 + s_o[3][d_b] * w3) * inv_l;
+            out2[p] = __floats2bfloat162_rn(va, vb);
+        }
+        *reinterpret_cast<uint4*>(
+            out_blk + (static_cast<size_t>(b) * kDsaNumQHeads + h) * kDsaHeadDim + d0) = out_v;
+    }
+}
+
+// ============================================================================
+// 3B. Exact DFlash-V10 Block Input, Layer-1 Gate, Latent-LoRA & Argmax/Prob Helpers (0 Spills!)
+// ============================================================================
+
+// Build slot embeddings [M, D]: slot 0 = tok_embeddings[d_tok0[0]], slots 1..M-1 = mask_embed (or 0 if nullptr)
+__global__ void __launch_bounds__(256, 4) dflash_build_slot_embs_v10_kernel(
+    const __nv_bfloat16* __restrict__ tok_embeddings,
+    const int32_t*       __restrict__ d_tok0,
+    const __nv_bfloat16* __restrict__ mask_embed, // nullptr -> zeros for slots 1..M-1 (DSpark Pass 1a!)
+    __nv_bfloat16*       __restrict__ out_emb,    // [M, D]
+    int M, int D) {
+    const int d = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int m = static_cast<int>(blockIdx.y);
+    if (m >= M || d >= D) return;
+    const size_t dst = static_cast<size_t>(m) * D + d;
+    if (m == 0) {
+        const int32_t tid = *d_tok0;
+        out_emb[dst] = tok_embeddings[static_cast<size_t>(tid) * D + d];
+    } else {
+        out_emb[dst] = (mask_embed != nullptr) ? mask_embed[d] : __float2bfloat16_rn(0.0f);
+    }
+}
+
+// Broadcast-anchor RMSNorm + Concat [M, 2*D]:
+//   out[m, 0..D-1]   = rms_norm(slot_emb[m], norm_e)
+//   out[m, D..2*D-1] = rms_norm(h_anchor_fused, norm_h)
+__global__ void __launch_bounds__(256, 4) dflash_broadcast_norm_concat_v10_kernel(
+    const __nv_bfloat16* __restrict__ slot_emb,       // [M, D]
+    const __nv_bfloat16* __restrict__ h_anchor_fused, // [D]
+    const __nv_bfloat16* __restrict__ norm_e,         // [D]
+    const __nv_bfloat16* __restrict__ norm_h,         // [D]
+    __nv_bfloat16*       __restrict__ out_cat,        // [M, 2*D]
+    int M, int D, float eps) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const __nv_bfloat16* erow = slot_emb + static_cast<size_t>(m) * D;
+    __nv_bfloat16* orow = out_cat + static_cast<size_t>(m) * (2 * D);
+
+    float se = 0.0f, sh = 0.0f;
+    for (int d = tid; d < D; d += blockDim.x) {
+        const float ve = __bfloat162float(erow[d]);
+        const float vh = __bfloat162float(h_anchor_fused[d]);
+        se = fmaf(ve, ve, se);
+        sh = fmaf(vh, vh, sh);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        se += __shfl_xor_sync(0xFFFFFFFFu, se, off);
+        sh += __shfl_xor_sync(0xFFFFFFFFu, sh, off);
+    }
+    __shared__ float s_e[8], s_h[8];
+    if (lane == 0) { s_e[wid] = se; s_h[wid] = sh; }
+    __syncthreads();
+    if (wid == 0) {
+        float te = (lane < 8) ? s_e[lane] : 0.0f;
+        float th = (lane < 8) ? s_h[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            te += __shfl_xor_sync(0xFFFFFFFFu, te, off);
+            th += __shfl_xor_sync(0xFFFFFFFFu, th, off);
+        }
+        if (lane == 0) {
+            s_e[0] = rsqrtf(te / static_cast<float>(D) + eps);
+            s_h[0] = rsqrtf(th / static_cast<float>(D) + eps);
+        }
+    }
+    __syncthreads();
+    const float inv_e = s_e[0];
+    const float inv_h = s_h[0];
+    for (int d = tid; d < D; d += blockDim.x) {
+        orow[d]     = __float2bfloat16_rn(__bfloat162float(erow[d])           * inv_e * __bfloat162float(norm_e[d]));
+        orow[D + d] = __float2bfloat16_rn(__bfloat162float(h_anchor_fused[d]) * inv_h * __bfloat162float(norm_h[d]));
+    }
+}
+
+// Exact Layer-1 zero-init residual gate matching `train_dflash_dspark_v10.py`:
+//   out[m, d] = h_in[m, d] + alpha_l1[d] * (res_full[m, d] - h_in[m, d])
+__global__ void __launch_bounds__(256, 4) dflash_l1_alpha_gate_v10_kernel(
+    const __nv_bfloat16* h_in,     // [M, D]
+    const __nv_bfloat16* __restrict__ res_full, // [M, D]
+    const __nv_bfloat16* __restrict__ alpha_l1, // [D] (nullptr -> pass res_full)
+    __nv_bfloat16*       out,      // [M, D] (safe if out == h_in)
+    int M, int D) {
+    const int d = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int m = static_cast<int>(blockIdx.y);
+    if (m >= M || d >= D) return;
+    const size_t off = static_cast<size_t>(m) * D + d;
+    const float hi = __bfloat162float(h_in[off]);
+    const float rf = __bfloat162float(res_full[off]);
+    const float a  = (alpha_l1 != nullptr) ? __bfloat162float(alpha_l1[d]) : 1.0f;
+    out[off] = __float2bfloat16_rn(fmaf(a, rf - hi, hi));
+}
+
+// Exact `--expert-mode lora` latent adapter:
+//   routed_latent[t, c] += ((latent_in[t] @ lora_a^T) @ lora_b^T)[c]  in FP32 BEFORE routed_expert_norm!
+//   Grid: T, Block: 256 (supports rank <= 64, < 3 us!)
+__global__ void __launch_bounds__(256, 4) dflash_moe_latent_lora_add_f32_v10_kernel(
+    const __nv_bfloat16* __restrict__ latent_in, // [T, K_lat]
+    const __nv_bfloat16* __restrict__ lora_a,    // [rank, K_lat]
+    const __nv_bfloat16* __restrict__ lora_b,    // [K_lat, rank]
+    float*               __restrict__ lat_out,   // [T, K_lat] FP32 (accumulated in-place)
+    int T, int K_lat, int rank) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T || rank <= 0 || rank > 64) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const __nv_bfloat16* xin = latent_in + static_cast<size_t>(t) * K_lat;
+    float* yout = lat_out + static_cast<size_t>(t) * K_lat;
+
+    __shared__ float s_mid[64];
+    // Step 1: 8 warps compute s_mid[r] = dot(xin, lora_a[r]) for r in 0..rank-1
+    for (int r = wid; r < rank; r += 8) {
+        const __nv_bfloat16* arow = lora_a + static_cast<size_t>(r) * K_lat;
+        float acc = 0.0f;
+        for (int c = lane; c < K_lat; c += 32) {
+            acc = fmaf(__bfloat162float(xin[c]), __bfloat162float(arow[c]), acc);
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) s_mid[r] = acc;
+    }
+    __syncthreads();
+
+    // Step 2: Each thread accumulates delta for its channels c in 0..K_lat-1
+    for (int c = tid; c < K_lat; c += blockDim.x) {
+        const __nv_bfloat16* brow = lora_b + static_cast<size_t>(c) * rank;
+        float acc = 0.0f;
+        for (int r = 0; r < rank; ++r) {
+            acc = fmaf(s_mid[r], __bfloat162float(brow[r]), acc);
+        }
+        yout[c] += acc;
+    }
+}
+
+// Extract exact argmax draft token + top-1 softmax probability from rescored [n_slots, kr_stride] candidates!
+//   Grid: n_slots, Block: 32 (1 warp per slot, 0 spills!)
+__global__ void __launch_bounds__(32, 8) dflash_extract_toks_and_probs_v10_kernel(
+    const int32_t* __restrict__ cands,      // [n_slots, kr_stride]
+    const float*   __restrict__ vals,       // [n_slots, kr_stride]
+    int32_t*       __restrict__ out_toks,   // [n_slots] (written to d_verify_toks + 1)
+    float*         __restrict__ out_probs,  // optional [n_slots] top-1 prob over top-K support
+    int n_slots, int kr_stride) {
+    const int s = static_cast<int>(blockIdx.x);
+    if (s >= n_slots) return;
+    const int lane = threadIdx.x;
+    const int32_t* crow = cands + static_cast<size_t>(s) * kr_stride;
+    const float*   vrow = vals  + static_cast<size_t>(s) * kr_stride;
+
+    float   best_v = -1e30f;
+    int32_t best_t = 0;
+    for (int i = lane; i < kr_stride; i += 32) {
+        const float v = vrow[i];
+        const int32_t t = crow[i];
+        if (v > best_v) { best_v = v; best_t = t; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        const int32_t ot = __shfl_xor_sync(0xFFFFFFFFu, best_t, off);
+        if (ov > best_v || (ov == best_v && ot < best_t)) { best_v = ov; best_t = ot; }
+    }
+    const float mx = best_v;
+    if (lane == 0 && out_toks != nullptr) out_toks[s] = best_t;
+    if (out_probs != nullptr) {
+        float se = 0.0f;
+        for (int i = lane; i < kr_stride; i += 32) {
+            se += __expf(vrow[i] - mx);
+        }
+        for (int off = 16; off > 0; off >>= 1) se += __shfl_xor_sync(0xFFFFFFFFu, se, off);
+        if (lane == 0) out_probs[s] = (se > 0.0f) ? (1.0f / se) : 0.0f;
+    }
+}
+
+// CUDA 13 4-Way Conditional Dispatch Helper: sets mutually exclusive IF handles from *d_sched_mver
+__global__ void __launch_bounds__(32, 8) dflash_set_4way_cond_v10_kernel(
+    const int32_t* __restrict__ d_sched_mver,
+    cudaGraphConditionalHandle h_m4,
+    cudaGraphConditionalHandle h_m6,
+    cudaGraphConditionalHandle h_m8,
+    cudaGraphConditionalHandle h_m12) {
+    if (threadIdx.x != 0) return;
+    const int32_t m = *d_sched_mver;
+    cudaGraphSetConditional(h_m4,  (m <= 4)          ? 1u : 0u);
+    cudaGraphSetConditional(h_m6,  (m > 4 && m <= 6) ? 1u : 0u);
+    cudaGraphSetConditional(h_m8,  (m > 6 && m <= 8) ? 1u : 0u);
+    cudaGraphSetConditional(h_m12, (m > 8)           ? 1u : 0u);
+}
+
 // ============================================================================
 // 4. KERNEL 3: 12 MiB Persisting-L2 DSpark Sequential Refinement Head (`d = 768`)
 //
@@ -665,10 +1018,10 @@ __global__ void __launch_bounds__(256, 4) dspark_l2_swiglu_v10_kernel(
 //           with optional causal exponential mixing across slots m=0..M-1!
 // mode = 1: Post-refinement residual gate merge: `h_out[m, d] = h_bb[m, d] + dspark_alpha[d] * delta[m, d]`
 __global__ void __launch_bounds__(256, 4) dspark_l2_refine_v10_kernel(
-    const __nv_bfloat16* __restrict__ h_bb,         // [M, D]
+    const __nv_bfloat16* h_bb,         // [M, D]
     const __nv_bfloat16* __restrict__ aux_in,       // [M, D] (s_emb in mode=0, delta in mode=1)
     const __nv_bfloat16* __restrict__ param_vec,    // [M, D] slot_pos in mode=0; [D] dspark_alpha in mode=1
-    __nv_bfloat16*       __restrict__ out,          // [M, D]
+    __nv_bfloat16*       out,          // [M, D]
     int M,
     int D,
     int mode) {
