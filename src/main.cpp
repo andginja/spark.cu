@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "kv_budget.hpp"
 #include "json_min.hpp"
 #include "tekken.hpp"
 #include "http_server.hpp"
@@ -933,6 +934,17 @@ public:
         const int B = static_cast<int>(items.size());
         std::vector<chonk::PrefillResult> out(static_cast<size_t>(B));
         if (B <= 0) return out;
+        auto fail_unfinished = [&](const std::string& msg) {
+            for (int b = 0; b < B; ++b) {
+                if (!out[b].ok && out[b].error.empty()) {
+                    out[b].ok = false;
+                    out[b].error = msg;
+                } else if (out[b].ok && out[b].first_token < 0) {
+                    out[b].ok = false;
+                    out[b].error = msg;
+                }
+            }
+        };
         try {
             // 1. Partition items into prefix-cache hits (>=64 matched tokens) and cold prompts.
             std::vector<int> hit_indices;
@@ -1097,29 +1109,25 @@ public:
                         ss.sam.feed_one(first_tok);
                     }
                     if (eng_.options().enable_prefix_cache && pids.size() >= 256u) {
-                        eng_.save_prefix_snapshot_from_slot(
-                            s, ss.processed_tokens, eng_.slot_last_hidden(s), false, eng_.slot_last_taps(s));
-                        ss.last_snapped_len = static_cast<int>(pids.size());
+                        if (eng_.save_prefix_snapshot_from_slot(
+                                s, ss.processed_tokens, eng_.slot_last_hidden(s), false, eng_.slot_last_taps(s))) {
+                            ss.last_snapped_len = static_cast<int>(pids.size());
+                        }
                     }
                     ss.active = true;
                     ss.had_images = false;
 
                     out[b].first_token = first_tok;
                     out[b].cached_prefix_tokens = 0;
+                    out[b].prompt_tokens = lens_arr[c];
                     out[b].prefill_ms = avg_ms;
                     out[b].ok = true;
                 }
             }
         } catch (const std::exception& e) {
-            for (int b = 0; b < B; ++b) {
-                if (!out[b].ok && out[b].error.empty()) {
-                    out[b].ok = false;
-                    out[b].error = e.what();
-                } else if (out[b].first_token < 0) {
-                    out[b].ok = false;
-                    out[b].error = e.what();
-                }
-            }
+            fail_unfinished(e.what()[0] ? std::string(e.what()) : std::string("prefill failed (backend exception)"));
+        } catch (...) {
+            fail_unfinished("prefill failed (unknown backend exception)");
         }
         return out;
     }
@@ -1377,10 +1385,11 @@ public:
             // so [THINK]-stripping multi-turn agent loops hit Turn N-1's full prompt snapshot on EVERY subsequent turn!
             if (images.empty() && eng_.options().enable_prefix_cache && T_full >= 64) {
                 if (T_rem >= 32) {
-                    eng_.save_prefix_snapshot_from_slot(
-                        slot_id, ss.processed_tokens, eng_.slot_last_hidden(slot_id),
-                        use_mtp && mtp_synced_exact, eng_.slot_last_taps(slot_id));
-                    ss.last_snapped_len = T_full;
+                    if (eng_.save_prefix_snapshot_from_slot(
+                            slot_id, ss.processed_tokens, eng_.slot_last_hidden(slot_id),
+                            use_mtp && mtp_synced_exact, eng_.slot_last_taps(slot_id))) {
+                        ss.last_snapped_len = T_full;
+                    }
                 } else if (T_rem == 0) {
                     ss.last_snapped_len = T_full;
                 }
@@ -1392,11 +1401,15 @@ public:
             auto t1 = std::chrono::steady_clock::now();
             res.first_token = first_tok;
             res.cached_prefix_tokens = initial_cached_prefix;
+            res.prompt_tokens = T_full;
             res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             res.ok = true;
         } catch (const std::exception& e) {
             res.ok = false;
-            res.error = e.what();
+            res.error = e.what()[0] ? e.what() : "prefill failed (backend exception)";
+        } catch (...) {
+            res.ok = false;
+            res.error = "prefill failed (unknown backend exception)";
         }
         return res;
     }
@@ -2269,13 +2282,14 @@ public:
         const int proc_len = static_cast<int>(ss.processed_tokens.size());
         if (ss.active && !ss.had_images && eng_.options().enable_prefix_cache &&
             proc_len >= 64 && proc_len == eng_.slot_seq_len(slot_id) && proc_len != ss.last_snapped_len) {
-            eng_.save_prefix_snapshot_from_slot(
-                slot_id,
-                ss.processed_tokens,
-                eng_.slot_verify_hidden_row(slot_id, ss.last_hidden_row),
-                false,
-                eng_.slot_verify_taps_row(slot_id, ss.last_hidden_row));
-            ss.last_snapped_len = proc_len;
+            if (eng_.save_prefix_snapshot_from_slot(
+                    slot_id,
+                    ss.processed_tokens,
+                    eng_.slot_verify_hidden_row(slot_id, ss.last_hidden_row),
+                    false,
+                    eng_.slot_verify_taps_row(slot_id, ss.last_hidden_row))) {
+                ss.last_snapped_len = proc_len;
+            }
         }
         ss.active = false;
         ss.processed_tokens.clear();
@@ -2794,6 +2808,13 @@ int main(int argc, char** argv) {
 
             chonk::SchedulerConfig sched_cfg;
             sched_cfg.max_batch = std::max(1, std::min(max_batch, chonk::NemoChonkEngine::kMaxBatchSlots));
+            {
+                const auto kv_check = chonk::check_kv_headroom(
+                    eng.kv_pool_total_tokens(), sched_cfg.max_batch, opts.max_seq_len);
+                if (kv_check.warn) {
+                    std::fprintf(stderr, "[spark.cu] WARNING: %s\n", kv_check.message.c_str());
+                }
+            }
             sched_cfg.special_ids = tokenizer.special();
             sched_cfg.enable_think_guard = enable_think_guard;
             sched_cfg.is_paragraph_boundary = [&](int32_t tok) {
