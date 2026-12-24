@@ -18,6 +18,7 @@ spark.cu v11-turbo (`FITQ-EoRA`) — Production Fast Calibrator (Wave 6A)
 from __future__ import annotations
 
 import argparse
+import base64
 import gc
 import glob
 import hashlib
@@ -35,7 +36,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+    HAS_NUMPY = True
+except ImportError:
+    np = None  # type: ignore
+    HAS_NUMPY = False
 
 try:
     import torch
@@ -123,10 +129,14 @@ SYAV_CENTRE = 32347.0 / 256.0
 Q2_K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 Q2_CENTRE = 21.0
 
-E2M1_LUT_NP = np.array(
-    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
-    dtype=np.float32,
+E2M1_LUT_NP = (
+    np.array(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+         -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=np.float32,
+    )
+    if HAS_NUMPY
+    else None
 )
 
 DEFAULT_HYBRID_PATTERN = (
@@ -423,8 +433,8 @@ def _build_e4m3fn_lut_np() -> np.ndarray:
     return lut
 
 
-FP8_E4M3FN_LUT_NP = _build_e4m3fn_lut_np()
-_FP8_POS_VALS = FP8_E4M3FN_LUT_NP[:127].copy()
+FP8_E4M3FN_LUT_NP = _build_e4m3fn_lut_np() if HAS_NUMPY else None
+_FP8_POS_VALS = FP8_E4M3FN_LUT_NP[:127].copy() if HAS_NUMPY else None
 
 
 def encode_fp8_e4m3fn_np(x: np.ndarray) -> np.ndarray:
@@ -1220,9 +1230,20 @@ def calibrate_family_a_dense_2d_torch(
     W_eff = W
     H_eff = H
     if smoothquant_alpha > 0.0:
+        # Runtime kernel `fitq_v11_dense_prep_{z,xrot}_kernel` computes `x_eff = x * sq_scale`.
+        # Classic SmoothQuant divides outlier activations by `s = a_amax^alpha / w_amax^(1-alpha)`
+        # and multiplies weights by `s`, so `sq_scale = 1 / s_norm` (geomean-normalized for FP16 safety):
+        #   x_eff = x * sq_scale = x / s_norm,  W_eff = W / sq_scale = W * s_norm,
+        #   H_eff = diag(sq_scale) @ H @ diag(sq_scale)  ==>  W_eff @ x_eff == W @ x (exact!).
         w_amax = W.abs().amax(dim=0).clamp(min=1e-5)
-        a_amax = torch.sqrt(torch.diag(H).clamp(min=1e-8)) if act_amax is None else act_amax.to(device).clamp(min=1e-5)
-        sq = (a_amax.pow(smoothquant_alpha) / w_amax.pow(1.0 - smoothquant_alpha)).clamp(1e-3, 1e3)
+        a_amax = (
+            torch.sqrt(torch.diag(H).clamp(min=1e-8))
+            if act_amax is None
+            else act_amax.to(device=device, dtype=torch.float32).clamp(min=1e-5)
+        )
+        s_raw = a_amax.pow(smoothquant_alpha) / w_amax.pow(1.0 - smoothquant_alpha)
+        s_geo = torch.exp(torch.log(s_raw.clamp(min=1e-8)).mean())
+        sq = (s_geo / s_raw.clamp(min=1e-8)).clamp(1e-3, 1e3)
         sq_h_t = sq.to(torch.float16)
         sq_f = sq_h_t.to(torch.float32)
         sq_scale_h = sq_h_t.cpu().numpy()
@@ -2115,14 +2136,21 @@ def run_smoke_test(device_str: str, effort: str) -> None:
     W_a = torch.tensor((rng.standard_normal((N_a, K_a)) * 0.04).astype(np.float32), device=device)
     H_a = torch.eye(K_a, dtype=torch.float32, device=device)
     H_a[0, 0] = 2025.0; H_a[1, 1] = 2025.0
-    res_a = calibrate_family_a_dense_2d_torch(W_a, H_a, RATE_2P5, 32, cb_t, H16_t, smoothquant_alpha=0.5, effort="med")
+    amax_a = torch.ones(K_a, dtype=torch.float32, device=device)
+    amax_a[0] = 45.0; amax_a[1] = 45.0
+    res_a = calibrate_family_a_dense_2d_torch(
+        W_a, H_a, RATE_2P5, 32, cb_t, H16_t, smoothquant_alpha=0.5, act_amax=amax_a, effort="med"
+    )
+    # Verify SmoothQuant shrinks spike channels in x_eff (sq_scale[0] < median)
+    sq_np = res_a["sq_scale_h"].astype(np.float32)
+    assert sq_np[0] < 0.3 * float(np.median(sq_np)), f"SmoothQuant sign wrong: sq[0]={sq_np[0]} vs med={np.median(sq_np)}"
     W_b = torch.tensor((rng.standard_normal((128, 768)) * 0.04).astype(np.float32), device=device)
     H_b = torch.eye(768, dtype=torch.float32, device=device); H_b[0, 0] = 500.0
     res_b = calibrate_family_b_moe_w1_torch(W_b, H_b, RATE_3P0, cb_t, Q64_t, effort="med")
     W_c = torch.tensor((rng.standard_normal((768, 128)) * 0.04).astype(np.float32), device=device)
     res_c = calibrate_family_c_w2_left_wht64_torch(W_c, RATE_3P0, cb_t, Q64_t, effort="med")
 
-    print(f"  [2/4] Family A: H_RelL2={res_a['h_rel_l2']:.4f} SQNR={res_a['sqnr_db']:.2f} dB | "
+    print(f"  [2/4] Family A: H_RelL2={res_a['h_rel_l2']:.4f} SQNR={res_a['sqnr_db']:.2f} dB (sq[0]={sq_np[0]:.4f}) | "
           f"Family B: H_RelL2={res_b['h_rel_l2']:.4f} SQNR={res_b['sqnr_db']:.2f} dB | "
           f"Family C: RelL2={res_c['h_rel_l2']:.4f} SQNR={res_c['sqnr_db']:.2f} dB")
 
@@ -2135,9 +2163,17 @@ def run_smoke_test(device_str: str, effort: str) -> None:
         wr.add_family_c_w2("layers.5.experts.0.w2", 5, 0, ROLE_MOE_W2, RATE_3P0, CODEC_3INSTP_F16, 768, 128, res_c)
         avg_bpw = wr.close()
         vinfo = verify_fitq11_file(str(bin_p))
+        # Also verify `--merge-nonmoe` end-to-end!
+        patch_p = Path(td) / "smoke_nonmoe_patch.bin"
+        merged_p = Path(td) / "smoke_merged.bin"
+        wr_p = V11FitqStreamWriter(str(patch_p), max_tensors=4, preset_name="v11-turbo-gold", flags=FLAG_PRESET_GOLD, est_kl=0.025)
+        wr_p.add_family_a_tensor("gdp.0.wo", 0, ROLE_GDP_WO, RATE_3P0, CODEC_3INSTP_F16, N_a, K_a, 32, 0.5, res_a)
+        wr_p.close()
+        merge_info = merge_fitq11_nonmoe(str(bin_p), str(patch_p), str(merged_p), verify=True)
+        assert merge_info["verification"]["num_tensors"] == 4
         hdr_p = Path(__file__).resolve().parent.parent / "src" / "v11_fitq_eora_format.hpp"
         cpp_msg = _verify_cpp17_v11_header(hdr_p, bin_p, g64_samples)
-        print(f"  [3/4] FITQ11V1 (avg_bpw={avg_bpw:.3f}, crc64=OK, sha256={vinfo['sha256'][:16]}...) -> {cpp_msg}")
+        print(f"  [3/4] FITQ11V1 (avg_bpw={avg_bpw:.3f}, crc64=OK, merge=OK, sha256={vinfo['sha256'][:16]}...) -> {cpp_msg}")
 
     print(f"  [4/4] ALL SMOKE CHECKS PASSED in {time.time() - t0:.2f}s!")
 
@@ -2179,13 +2215,824 @@ def _load_nonmoe_hessian_or_eye(
     return torch.eye(K, dtype=torch.float32, device=device), "eye"
 
 
+def _load_nonmoe_diag_vec(
+    hdirs: Sequence[str], spec: NonMoETensorSpec, K: int
+) -> Tuple[Optional["torch.Tensor"], str]:
+    cands = [
+        spec.name,
+        spec.name.replace(".", "_"),
+        f"{spec.name}.diag",
+        f"nonmoe_{spec.name.replace('.', '_')}",
+    ]
+    for hd in hdirs:
+        if not hd or hd.lower() == "none":
+            continue
+        for c in cands:
+            t = _load_tensor_pt_or_npy(os.path.join(hd, c), device=None)
+            if t is not None:
+                if t.ndim == 1 and t.shape == (K,):
+                    return t.clamp(min=0.0), "hdiag"
+                if t.ndim == 2 and t.shape == (K, K):
+                    return torch.diag(t).clamp(min=0.0), "hfull_d"
+    return None, "colsp"
+
+
+def _load_nonmoe_amax(
+    hdirs: Sequence[str], spec: NonMoETensorSpec, K: int, device: "torch.device"
+) -> Tuple[Optional["torch.Tensor"], str]:
+    cands = [
+        f"{spec.name}.amax",
+        f"{spec.name}_amax",
+        f"{spec.name.replace('.', '_')}_amax",
+    ]
+    for hd in hdirs:
+        if not hd or hd.lower() == "none":
+            continue
+        for c in cands:
+            t = _load_tensor_pt_or_npy(os.path.join(hd, c), device=device)
+            if t is not None and t.ndim == 1 and t.shape == (K,):
+                return t, "amax"
+    return None, "hrms"
+
+
+# ============================================================================
+# 11. Wave 6C: Multi-Domain `CHTK0001` Builder, Real Non-MoE Hessian + a_amax
+#     Collector (Scratch `spark.cu`), & Streaming `FITQ11V1` Merger!
+# ============================================================================
+class _TekkenV15Minimal:
+    """Self-contained Mistral Tekken v15 BPE encoder (fast `tiktoken` or pure-Python fallback)."""
+
+    TOK_BOS = 1
+    TOK_EOS = 2
+    TOK_INST = 3
+    TOK_EINST = 4
+
+    def __init__(self, tekken_path: Path) -> None:
+        data = json.loads(tekken_path.read_text(encoding="utf-8"))
+        cfg = data["config"]
+        self.num_special = int(cfg.get("default_num_special_tokens", 1000))
+        self.vocab_size = int(cfg.get("default_vocab_size", 262144))
+        self.pattern: str = cfg["pattern"]
+        self.bytes_to_rank: Dict[bytes, int] = {}
+        max_bpe = self.vocab_size - self.num_special
+        for entry in data["vocab"]:
+            rank = int(entry["rank"])
+            if rank >= max_bpe:
+                continue
+            self.bytes_to_rank[base64.b64decode(entry["token_bytes"])] = rank
+
+        self._tiktoken = None
+        self._regex = None
+        try:
+            import tiktoken  # type: ignore
+
+            self._tiktoken = tiktoken.Encoding(
+                name="tekken_v15",
+                pat_str=self.pattern,
+                mergeable_ranks=self.bytes_to_rank,
+                special_tokens={},
+            )
+            self.backend = "tiktoken"
+        except Exception:
+            self.backend = "python"
+            try:
+                import regex as re_mod  # type: ignore
+                self._regex = re_mod.compile(self.pattern)
+            except Exception:
+                self._regex = re.compile(
+                    r"[^\r\nA-Za-z0-9]?[A-Z]*[a-z]+|[^\r\nA-Za-z0-9]?[A-Z]+[a-z]*|"
+                    r"[0-9]{1,3}| ?[^\sA-Za-z0-9]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                )
+        self._cache: Dict[bytes, List[int]] = {}
+
+    def _bpe_piece(self, piece: bytes) -> List[int]:
+        hit = self._cache.get(piece)
+        if hit is not None:
+            return hit
+        direct = self.bytes_to_rank.get(piece)
+        if direct is not None:
+            res = [self.num_special + direct]
+            if len(self._cache) < 200_000:
+                self._cache[piece] = res
+            return res
+        parts = [bytes([b]) for b in piece]
+        ranks = self.bytes_to_rank
+        INF = 1 << 30
+        while len(parts) > 1:
+            br, bi = INF, -1
+            for i in range(len(parts) - 1):
+                r = ranks.get(parts[i] + parts[i + 1], INF)
+                if r < br:
+                    br, bi = r, i
+            if bi < 0:
+                break
+            parts[bi:bi + 2] = [parts[bi] + parts[bi + 1]]
+        res = [self.num_special + ranks[p] for p in parts]
+        if len(self._cache) < 200_000:
+            self._cache[piece] = res
+        return res
+
+    def encode(self, text: str) -> List[int]:
+        if not text:
+            return []
+        if self._tiktoken is not None:
+            off = self.num_special
+            return [r + off for r in self._tiktoken.encode_ordinary(text)]
+        out: List[int] = []
+        for piece in self._regex.findall(text):
+            out.extend(self._bpe_piece(piece.encode("utf-8")))
+        return out
+
+    def encode_chat(self, user: str, assistant: str) -> List[int]:
+        return [self.TOK_BOS, self.TOK_INST] + self.encode(user) + [self.TOK_EINST] + self.encode(assistant) + [self.TOK_EOS]
+
+
+def build_multidomain_calib_tokens(
+    model_dir: str, out_path: str, num_seqs: int = 256, seq_len: int = 512, seed: int = 20261224
+) -> str:
+    """Build a balanced 4-domain (WikiText-2, Code, Math, Reasoning) CHTK0001 tokens.bin."""
+    from datasets import load_dataset  # type: ignore
+
+    tk_path = Path(model_dir) / "tekken.json"
+    if not tk_path.is_file():
+        raise FileNotFoundError(f"tekken.json not found in {model_dir}")
+    tok = _TekkenV15Minimal(tk_path)
+    print(f"[CalibTokens] Loaded Tekken v15 ({tok.backend}, vocab={tok.vocab_size}) -> building {num_seqs}x{seq_len} ({num_seqs*seq_len:,} toks)", flush=True)
+
+    per_dom = num_seqs // 4
+    rem = num_seqs - per_dom * 4
+    dom_targets = {
+        "wikitext": per_dom + (1 if rem > 0 else 0),
+        "code": per_dom + (1 if rem > 1 else 0),
+        "math": per_dom + (1 if rem > 2 else 0),
+        "reasoning": per_dom,
+    }
+
+    def pack_chunks(tok_iter, want_seqs: int, label: str) -> List[List[int]]:
+        buf: List[int] = []
+        seqs: List[List[int]] = []
+        for ids in tok_iter:
+            if not ids:
+                continue
+            buf.extend(ids)
+            while len(buf) >= seq_len and len(seqs) < want_seqs:
+                seqs.append(buf[:seq_len])
+                buf = buf[seq_len:]
+            if len(seqs) >= want_seqs:
+                break
+        print(f"  [CalibTokens] domain={label:<10s} collected {len(seqs)}/{want_seqs} seqs ({len(seqs)*seq_len:,} toks)", flush=True)
+        return seqs
+
+    def iter_wikitext():
+        ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")
+        for row in ds:
+            t = (row.get("text") or "").strip()
+            if len(t) >= 80:
+                yield [tok.TOK_BOS] + tok.encode(t) + [tok.TOK_EOS]
+
+    def iter_code():
+        for ds_name, cfg, split in (
+            ("iamtarun/python_code_instructions_18k_alpaca", None, "train"),
+            ("sahil2801/CodeAlpaca-20k", None, "train"),
+        ):
+            try:
+                ds = load_dataset(ds_name, cfg, split=split)
+                for row in ds:
+                    u = (row.get("instruction") or "").strip()
+                    inp = (row.get("input") or "").strip()
+                    if inp:
+                        u = f"{u}\n\n{inp}"
+                    a = (row.get("output") or "").strip()
+                    if len(u) >= 16 and len(a) >= 40:
+                        yield tok.encode_chat(u, a)
+                return
+            except Exception as ex:
+                print(f"  [WARN] code dataset {ds_name} failed ({ex}), trying fallback...", flush=True)
+
+    def iter_math():
+        for ds_name, cfg, split in (
+            ("openai/gsm8k", "main", "train"),
+            ("meta-math/MetaMathQA", None, "train"),
+        ):
+            try:
+                ds = load_dataset(ds_name, cfg, split=split)
+                for row in ds:
+                    u = (row.get("question") or row.get("query") or "").strip()
+                    a = (row.get("answer") or row.get("response") or "").strip()
+                    if len(u) >= 16 and len(a) >= 24:
+                        yield tok.encode_chat(u, a)
+                return
+            except Exception as ex:
+                print(f"  [WARN] math dataset {ds_name} failed ({ex}), trying fallback...", flush=True)
+
+    def iter_reasoning():
+        for ds_name, cfg, split in (
+            ("TIGER-Lab/MMLU-Pro", None, "test"),
+            ("allenai/sciq", None, "train"),
+        ):
+            try:
+                ds = load_dataset(ds_name, cfg, split=split)
+                for row in ds:
+                    if "question" in row and "options" in row:
+                        opts = "\n".join(f"{chr(65+i)}. {o}" for i, o in enumerate(row["options"]))
+                        u = f"Question: {row['question']}\n\nOptions:\n{opts}\n\nSolve step by step and state the correct letter."
+                        a = (row.get("cot_content") or "").strip()
+                        ans = str(row.get("answer") or "").strip()
+                        if a:
+                            a = f"{a}\nAnswer: {ans}"
+                        else:
+                            a = f"Let's analyze each option carefully. The correct answer is {ans}."
+                        yield tok.encode_chat(u, a)
+                    elif "question" in row and "support" in row:
+                        u = f"{row['question']}\nExplain your reasoning clearly."
+                        a = f"{row['support']}\nTherefore, the answer is {row.get('correct_answer', '')}."
+                        yield tok.encode_chat(u, a)
+                return
+            except Exception as ex:
+                print(f"  [WARN] reasoning dataset {ds_name} failed ({ex}), trying fallback...", flush=True)
+
+    all_seqs: List[List[int]] = []
+    all_seqs.extend(pack_chunks(iter_wikitext(), dom_targets["wikitext"], "wikitext"))
+    all_seqs.extend(pack_chunks(iter_code(), dom_targets["code"], "code"))
+    all_seqs.extend(pack_chunks(iter_math(), dom_targets["math"], "math"))
+    all_seqs.extend(pack_chunks(iter_reasoning(), dom_targets["reasoning"], "reasoning"))
+
+    if len(all_seqs) < num_seqs:
+        raise RuntimeError(f"Collected only {len(all_seqs)}/{num_seqs} sequences!")
+
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(len(all_seqs))
+    arr = np.asarray([all_seqs[int(i)] for i in order[:num_seqs]], dtype="<i4")
+    assert arr.shape == (num_seqs, seq_len)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    hdr = struct.pack("<8sIIIIQ", b"CHTK0001", num_seqs, seq_len, tok.vocab_size, 0, 0)
+    with open(out_path, "wb") as f:
+        f.write(hdr)
+        f.write(arr.tobytes())
+    print(f"[CalibTokens] Wrote {out_path} ({os.path.getsize(out_path):,} bytes, {num_seqs}x{seq_len} tokens)", flush=True)
+    return out_path
+
+
+def _detect_cuda_arch() -> str:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip().splitlines()[0].strip()
+        major, minor = out.split(".")
+        return f"sm_{major}{minor}" + ("a" if int(major) >= 10 else "")
+    except Exception:
+        return "sm_120a"
+
+
+def _read_chtk_seq_len(tokens_bin_path: str) -> int:
+    with open(tokens_bin_path, "rb") as f:
+        hdr = f.read(32)
+    if len(hdr) >= 16 and hdr[:8] == b"CHTK0001":
+        _, seq_len = struct.unpack("<II", hdr[8:16])
+        return int(seq_len)
+    return 512
+
+
+_V11_HESS_MODEL_HPP_ANCHOR = "    void run_profile_prefill(int T = 512);"
+_V11_HESS_MODEL_HPP_INSERT = """    void run_profile_prefill(int T = 512);
+    void dump_nonmoe_hessians_v11(const std::string& tokens_bin_path, const std::string& out_dir,
+                                  int max_seqs = 256);"""
+
+_V11_HESS_MEMBER_ANCHOR = "    void* fp8_prefill_ctx_ = nullptr;"
+_V11_HESS_MEMBER_INSERT = """    void* fp8_prefill_ctx_ = nullptr;
+    void* nonmoe_hess_v11_ctx_ = nullptr;"""
+
+_V11_HESS_RUN_LINEAR_ANCHOR = """void NemoChonkEngine::run_linear_on_stream(
+    const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M,
+    bool apply_act, bool reuse_x, cudaStream_t s, __half* fp8_x_h, float* int4_gsum) {"""
+
+_V11_HESS_RUN_LINEAR_INSERT = r"""namespace {
+__global__ void v11_hess_accum_f32_to_f64(const float* __restrict__ src, double* __restrict__ dst, size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += static_cast<double>(src[i]);
+}
+__global__ void v11_hess_accum_amax_and_diag_bf16(
+    const __nv_bfloat16* __restrict__ X,
+    double* __restrict__ diag_out,
+    float*  __restrict__ amax_out,
+    int M, int K) {
+    int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= K) return;
+    double acc = 0.0;
+    float mx = amax_out[c];
+    for (int m = 0; m < M; ++m) {
+        float v = __bfloat162float(X[static_cast<size_t>(m) * K + c]);
+        float av = fabsf(v);
+        if (av > mx) mx = av;
+        if (diag_out != nullptr) acc += static_cast<double>(v) * static_cast<double>(v);
+    }
+    amax_out[c] = mx;
+    if (diag_out != nullptr) diag_out[c] += acc;
+}
+struct V11NonMoEHessSlot {
+    std::string name;
+    int in_dim = 0;
+    bool diag_only = false;
+    double* d_H = nullptr;
+    float*  d_amax = nullptr;
+    uint64_t n_toks = 0;
+};
+struct V11NonMoEHessCtx {
+    int max_T = 512;
+    std::vector<V11NonMoEHessSlot> slots;
+    std::unordered_map<const LinearWeight*, int> ptr_to_slot;
+    float* d_tmp_x = nullptr;
+    float* d_tmp_H = nullptr;
+};
+static void v11_write_npy_f32(const std::string& path, const std::vector<size_t>& shape, const float* data) {
+    std::string ss = "(";
+    size_t total = 1;
+    for (size_t i = 0; i < shape.size(); ++i) {
+        ss += std::to_string(shape[i]);
+        if (shape.size() == 1 || i + 1 < shape.size()) ss += ", ";
+        total *= shape[i];
+    }
+    ss += ")";
+    std::string hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': " + ss + ", }";
+    size_t pad = (64 - ((10 + hdr.size() + 1) % 64)) % 64;
+    hdr.append(pad, ' ');
+    hdr.push_back('\n');
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) throw std::runtime_error("Cannot open for write: " + path);
+    const uint8_t magic[8] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0};
+    uint16_t hlen = static_cast<uint16_t>(hdr.size());
+    std::fwrite(magic, 1, 8, fp);
+    std::fwrite(&hlen, 2, 1, fp);
+    std::fwrite(hdr.data(), 1, hdr.size(), fp);
+    std::fwrite(data, sizeof(float), total, fp);
+    std::fclose(fp);
+}
+} // anonymous namespace
+
+void NemoChonkEngine::run_linear_on_stream(
+    const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M,
+    bool apply_act, bool reuse_x, cudaStream_t s, __half* fp8_x_h, float* int4_gsum) {
+    if (nonmoe_hess_v11_ctx_ != nullptr && M > 0) {
+        auto* hc = static_cast<V11NonMoEHessCtx*>(nonmoe_hess_v11_ctx_);
+        auto it = hc->ptr_to_slot.find(&lw);
+        if (it != hc->ptr_to_slot.end() && M <= hc->max_T) {
+            auto& sl = hc->slots[it->second];
+            const int K = sl.in_dim;
+            if (sl.diag_only) {
+                v11_hess_accum_amax_and_diag_bf16<<<(K + 255) / 256, 256, 0, s>>>(X, sl.d_H, sl.d_amax, M, K);
+            } else {
+                v11_hess_accum_amax_and_diag_bf16<<<(K + 255) / 256, 256, 0, s>>>(X, nullptr, sl.d_amax, M, K);
+                if (cublas_handle_ != nullptr) {
+                    auto ch = static_cast<cublasHandle_t>(cublas_handle_);
+                    if (s != stream_) cublasSetStream(ch, s);
+                    const size_t n_x = static_cast<size_t>(M) * K;
+                    bf16_to_f32_kernel<<<(n_x + 255) / 256, 256, 0, s>>>(X, hc->d_tmp_x, n_x);
+                    const float one = 1.0f, zero = 0.0f;
+                    cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_T, K, K, M,
+                                &one, hc->d_tmp_x, K, hc->d_tmp_x, K, &zero, hc->d_tmp_H, K);
+                    const size_t n_h = static_cast<size_t>(K) * K;
+                    v11_hess_accum_f32_to_f64<<<(n_h + 255) / 256, 256, 0, s>>>(hc->d_tmp_H, sl.d_H, n_h);
+                    if (s != stream_) cublasSetStream(ch, stream_);
+                }
+            }
+            sl.n_toks += static_cast<uint64_t>(M);
+        }
+    }"""
+
+_V11_HESS_DUMP_METHOD = r"""void NemoChonkEngine::dump_nonmoe_hessians_v11(
+    const std::string& tokens_bin_path, const std::string& out_dir, int max_seqs) {
+
+    FILE* tfp = std::fopen(tokens_bin_path.c_str(), "rb");
+    if (!tfp) throw std::runtime_error("Cannot open tokens.bin: " + tokens_bin_path);
+    struct TokensHdr {
+        char magic[8]; uint32_t num_seqs, seq_len, vocab_size, flags; uint64_t reserved;
+    } thdr{};
+    if (std::fread(&thdr, sizeof(thdr), 1, tfp) != 1 || std::memcmp(thdr.magic, "CHTK0001", 8) != 0) {
+        std::fclose(tfp);
+        throw std::runtime_error("Invalid CHTK0001 header: " + tokens_bin_path);
+    }
+    const int n_seqs = (max_seqs > 0) ? std::min(static_cast<int>(thdr.num_seqs), max_seqs)
+                                      : static_cast<int>(thdr.num_seqs);
+    const int seq_len = static_cast<int>(thdr.seq_len);
+    std::vector<int32_t> all_toks(static_cast<size_t>(n_seqs) * seq_len);
+    if (std::fread(all_toks.data(), sizeof(int32_t), all_toks.size(), tfp) != all_toks.size()) {
+        std::fclose(tfp);
+        throw std::runtime_error("Truncated tokens payload: " + tokens_bin_path);
+    }
+    std::fclose(tfp);
+    (void)std::system(("mkdir -p \"" + out_dir + "\"").c_str());
+
+    V11NonMoEHessCtx hc;
+    hc.max_T = seq_len;
+    int max_full_K = 0;
+    size_t total_accum_bytes = 0;
+    auto reg = [&](const std::string& name, const LinearWeight& lw, bool diag_only) {
+        int idx = static_cast<int>(hc.slots.size());
+        V11NonMoEHessSlot sl;
+        sl.name = name;
+        sl.in_dim = lw.in_dim;
+        sl.diag_only = diag_only;
+        if (!diag_only) max_full_K = std::max(max_full_K, lw.in_dim);
+        size_t n = diag_only ? static_cast<size_t>(lw.in_dim)
+                             : (static_cast<size_t>(lw.in_dim) * lw.in_dim);
+        CHONK_CUDA_CHECK(cudaMalloc(&sl.d_H, n * sizeof(double)));
+        CHONK_CUDA_CHECK(cudaMemset(sl.d_H, 0, n * sizeof(double)));
+        CHONK_CUDA_CHECK(cudaMalloc(&sl.d_amax, static_cast<size_t>(lw.in_dim) * sizeof(float)));
+        CHONK_CUDA_CHECK(cudaMemset(sl.d_amax, 0, static_cast<size_t>(lw.in_dim) * sizeof(float)));
+        total_accum_bytes += n * sizeof(double) + static_cast<size_t>(lw.in_dim) * sizeof(float);
+        hc.ptr_to_slot[&lw] = idx;
+        hc.slots.push_back(sl);
+    };
+    for (size_t i = 0; i < gdp_w_.size(); ++i) {
+        reg("gdp." + std::to_string(i) + ".wqkv_gate", gdp_w_[i].wqkv_gate, false);
+        reg("gdp." + std::to_string(i) + ".wo", gdp_w_[i].wo, false);
+    }
+    for (size_t i = 0; i < dsa_w_.size(); ++i) {
+        reg("dsa." + std::to_string(i) + ".wqkv", dsa_w_[i].wqkv, false);
+        reg("dsa." + std::to_string(i) + ".wo", dsa_w_[i].wo, false);
+    }
+    for (size_t i = 0; i < moe_w_.size(); ++i) {
+        reg("shared." + std::to_string(i) + ".w1", moe_w_[i].shared_w1, false);
+        reg("shared." + std::to_string(i) + ".w2", moe_w_[i].shared_w2, true);
+    }
+    for (size_t i = 0; i < dense_w_.size(); ++i) {
+        reg("dense." + std::to_string(i) + ".w1", dense_w_[i].w1, false);
+        reg("dense." + std::to_string(i) + ".w2", dense_w_[i].w2, true);
+    }
+    CHONK_CUDA_CHECK(cudaMalloc(&hc.d_tmp_x, static_cast<size_t>(seq_len) * max_full_K * sizeof(float)));
+    CHONK_CUDA_CHECK(cudaMalloc(&hc.d_tmp_H, static_cast<size_t>(max_full_K) * max_full_K * sizeof(float)));
+
+    // Force every Non-MoE linear layer through run_linear_on_stream!
+    const bool prev_nv4 = opts_.use_nvfp4_prefill;
+    const bool prev_sp24 = opts_.prefill_sp24;
+    const bool prev_sw2 = opts_.use_sparse_w2;
+    opts_.use_nvfp4_prefill = false;
+    opts_.prefill_sp24 = false;
+    opts_.use_sparse_w2 = false;
+    nonmoe_hess_v11_ctx_ = &hc;
+
+    std::printf("[V11 Non-MoE Hessian+a_amax Collector] %zu projections | %d seqs x %d toks = %d toks | accum=%.2f GiB\n",
+                hc.slots.size(), n_seqs, seq_len, n_seqs * seq_len, total_accum_bytes / (1024.0 * 1024.0 * 1024.0));
+    std::fflush(stdout);
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < n_seqs; ++s) {
+        reset_state();
+        prefill_slot(0, all_toks.data() + static_cast<size_t>(s) * seq_len, seq_len,
+                     nullptr, nullptr, 0, false, 0);
+        if ((s + 1) % 16 == 0 || s + 1 == n_seqs) {
+            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("  [V11-NonMoE-Hess] %3d/%3d seqs (%7d toks) | %5.1fs | %.0f tok/s\n",
+                        s + 1, n_seqs, (s + 1) * seq_len, sec, ((s + 1) * seq_len) / std::max(sec, 1e-6));
+            std::fflush(stdout);
+        }
+    }
+    CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    double total_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    nonmoe_hess_v11_ctx_ = nullptr;
+    opts_.use_nvfp4_prefill = prev_nv4;
+    opts_.prefill_sp24 = prev_sp24;
+    opts_.use_sparse_w2 = prev_sw2;
+
+    const uint64_t expected_toks = static_cast<uint64_t>(n_seqs) * static_cast<uint64_t>(seq_len);
+    int missing_cnt = 0;
+    for (auto& sl : hc.slots) {
+        if (sl.n_toks != expected_toks) {
+            std::fprintf(stderr, "  [WARN] %s saw %llu tokens (expected %llu)!\n",
+                         sl.name.c_str(), (unsigned long long)sl.n_toks, (unsigned long long)expected_toks);
+            ++missing_cnt;
+        }
+        const double inv_n = (sl.n_toks > 0) ? (1.0 / static_cast<double>(sl.n_toks)) : 1.0;
+        const size_t K = static_cast<size_t>(sl.in_dim);
+        std::vector<float> hamax(K);
+        CHONK_CUDA_CHECK(cudaMemcpy(hamax.data(), sl.d_amax, K * sizeof(float), cudaMemcpyDeviceToHost));
+        v11_write_npy_f32(out_dir + "/" + sl.name + ".amax.npy", {K}, hamax.data());
+        if (sl.diag_only) {
+            std::vector<double> hd(K);
+            std::vector<float> hf(K);
+            CHONK_CUDA_CHECK(cudaMemcpy(hd.data(), sl.d_H, K * sizeof(double), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < K; ++i) hf[i] = static_cast<float>(hd[i] * inv_n);
+            v11_write_npy_f32(out_dir + "/" + sl.name + ".npy", {K}, hf.data());
+        } else {
+            std::vector<double> hd(K * K);
+            std::vector<float> hf(K * K);
+            CHONK_CUDA_CHECK(cudaMemcpy(hd.data(), sl.d_H, K * K * sizeof(double), cudaMemcpyDeviceToHost));
+            for (size_t r = 0; r < K; ++r) {
+                for (size_t c = r; c < K; ++c) {
+                    float v = static_cast<float>(0.5 * (hd[r * K + c] + hd[c * K + r]) * inv_n);
+                    hf[r * K + c] = v;
+                    hf[c * K + r] = v;
+                }
+            }
+            v11_write_npy_f32(out_dir + "/" + sl.name + ".npy", {K, K}, hf.data());
+        }
+        cudaFree(sl.d_H);
+        cudaFree(sl.d_amax);
+    }
+    cudaFree(hc.d_tmp_x);
+    cudaFree(hc.d_tmp_H);
+
+    FILE* mfp = std::fopen((out_dir + "/nonmoe_hessian_meta.json").c_str(), "w");
+    if (mfp) {
+        std::fprintf(mfp,
+            "{\n  \"num_projections\": %zu,\n  \"num_seqs\": %d,\n  \"seq_len\": %d,\n"
+            "  \"total_tokens\": %llu,\n  \"missing_count\": %d,\n  \"elapsed_sec\": %.3f\n}\n",
+            hc.slots.size(), n_seqs, seq_len, (unsigned long long)expected_toks, missing_cnt, total_sec);
+        std::fclose(mfp);
+    }
+    if (missing_cnt > 0) {
+        throw std::runtime_error("Some Non-MoE projections were not captured (missing_count=" + std::to_string(missing_cnt) + ")");
+    }
+    std::printf("[V11 Non-MoE Hessian+a_amax Collector] DONE! All %zu projections captured (%llu toks each) in %.1fs -> %s\n",
+                hc.slots.size(), (unsigned long long)expected_toks, total_sec, out_dir.c_str());
+}
+
+} // namespace chonk"""
+
+
+def run_collect_nonmoe_hessians(args: argparse.Namespace) -> None:
+    """Non-invasively patch a scratch copy of spark.cu, build, and collect ALL 144 Non-MoE H + a_amax."""
+    if not args.spark_dir or not args.model_dir or not args.nonmoe_hessian_dir:
+        raise ValueError("--collect-nonmoe-hessians requires --spark-dir, --model-dir, and --nonmoe-hessian-dir")
+
+    tokens_bin = args.tokens_bin
+    if not tokens_bin or not os.path.exists(tokens_bin):
+        tokens_bin = tokens_bin or os.path.join(args.nonmoe_hessian_dir, "calib_multidomain_256x512.bin")
+        build_multidomain_calib_tokens(args.model_dir, tokens_bin, num_seqs=args.calib_seqs, seq_len=args.calib_seq_len)
+
+    src = Path(args.spark_dir).resolve()
+    work = Path(args.work_dir).resolve()
+    out_dir = Path(args.nonmoe_hessian_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    arch = args.arch or _detect_cuda_arch()
+    tok_seq_len = _read_chtk_seq_len(tokens_bin)
+    max_seq_arg = max(2048, tok_seq_len)
+
+    print(f"[V11 Collect Non-MoE Hessians] src={src} -> scratch={work} | arch={arch} | tokens={tokens_bin} ({args.calib_seqs}x{tok_seq_len})", flush=True)
+    if work.exists():
+        shutil.rmtree(work)
+    shutil.copytree(src, work, ignore=shutil.ignore_patterns("build", "*.bin", "*.safetensors", "__pycache__", ".git"))
+
+    def _patch(rel: str, old: str, new: str) -> None:
+        p = work / rel
+        txt = p.read_text(encoding="utf-8")
+        cnt = txt.count(old)
+        if cnt != 1:
+            raise RuntimeError(f"Anchor mismatch in {rel}: count={cnt} for {old[:80]!r}")
+        p.write_text(txt.replace(old, new, 1), encoding="utf-8")
+
+    _patch("src/model.hpp", _V11_HESS_MODEL_HPP_ANCHOR, _V11_HESS_MODEL_HPP_INSERT)
+    _patch("src/model.hpp", _V11_HESS_MEMBER_ANCHOR, _V11_HESS_MEMBER_INSERT)
+    _patch("src/model.cu", _V11_HESS_RUN_LINEAR_ANCHOR, _V11_HESS_RUN_LINEAR_INSERT)
+    mcu = (work / "src/model.cu").read_text(encoding="utf-8")
+    idx = mcu.rfind("} // namespace chonk")
+    if idx < 0:
+        raise RuntimeError("Missing final '} // namespace chonk' in src/model.cu")
+    (work / "src/model.cu").write_text(mcu[:idx] + _V11_HESS_DUMP_METHOD + mcu[idx + len("} // namespace chonk"):], encoding="utf-8")
+
+    _patch(
+        "src/main.cpp",
+        "    bool profile_mode = false;",
+        "    bool profile_mode = false;\n"
+        "    std::string v11_hess_toks, v11_hess_out;\n"
+        "    int v11_hess_seqs = 256;",
+    )
+    _patch(
+        "src/main.cpp",
+        '        else if (a == "--profile") profile_mode = true;',
+        '        else if (a == "--profile") profile_mode = true;\n'
+        '        else if (a == "--dump-nonmoe-hessians-v11" && i + 2 < argc) { v11_hess_toks = argv[++i]; v11_hess_out = argv[++i]; }\n'
+        '        else if (a == "--v11-hess-seqs" && i + 1 < argc) v11_hess_seqs = std::stoi(argv[++i]);',
+    )
+    _patch(
+        "src/main.cpp",
+        '        if (!golden_dir.empty()) {\n            run_verify_golden(eng, golden_dir);\n            return 0;\n        }',
+        '        if (!golden_dir.empty()) {\n            run_verify_golden(eng, golden_dir);\n            return 0;\n        }\n'
+        '        if (!v11_hess_toks.empty()) {\n'
+        '            eng.dump_nonmoe_hessians_v11(v11_hess_toks, v11_hess_out, v11_hess_seqs);\n'
+        '            return 0;\n'
+        '        }',
+    )
+
+    mk = (work / "Makefile").read_text(encoding="utf-8")
+    mk = re.sub(r"sm_\d+a?", arch, mk)
+    mk = re.sub(r"compute_\d+a?", f"compute_{arch[3:]}", mk)
+    (work / "Makefile").write_text(mk, encoding="utf-8")
+
+    # Compatibility shims in scratch copy for GCC 11 (libstdc++11) + CUDA 12.x toolkits
+    jm_p = work / "src" / "json_min.hpp"
+    if jm_p.exists():
+        jm = jm_p.read_text(encoding="utf-8")
+        if "std::unordered_map<std::string, Value>" in jm:
+            jm = jm.replace("#include <unordered_map>", "#include <map>\n#include <unordered_map>", 1)
+            jm = jm.replace("std::unordered_map<std::string, Value>", "std::map<std::string, Value>")
+            jm_p.write_text(jm, encoding="utf-8")
+    nvcc_ver_out = subprocess.run(["nvcc", "--version"], capture_output=True, text=True).stdout
+    m_ver = re.search(r"release\s+(\d+)\.(\d+)", nvcc_ver_out)
+    if m_ver and int(m_ver.group(1)) < 13:
+        ver_tuple = (int(m_ver.group(1)), int(m_ver.group(2)))
+        for cu_p in list((work / "src").glob("*.cu")) + list((work / "src").glob("*.cuh")):
+            txt = cu_p.read_text(encoding="utf-8")
+            new_txt = re.sub(
+                r"cudaGraphAddNode\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*nullptr\s*,\s*([^,]+),\s*([^)]+)\)",
+                r"cudaGraphAddNode(\1, \2, \3, \4, \5)",
+                txt,
+            )
+            new_txt = re.sub(
+                r"cudaGraphAddDependencies\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*nullptr\s*,\s*([^)]+)\)",
+                r"cudaGraphAddDependencies(\1, \2, \3, \4)",
+                new_txt,
+            )
+            # PTX 8.8 (.v8. 256-bit loads) requires CUDA 12.9+; fall back to the built-in 2x uint4 #else path on <=12.8
+            if ver_tuple < (12, 9) and ".v8." in new_txt:
+                for fn_sig in (
+                    "wht16_ld_cs_256b(const void* ptr, uint4& lo, uint4& hi) {\n",
+                    "ld_evict_256b_l2_256b(\n    const void* ptr, uint64_t pol, uint4& lo, uint4& hi) {\n",
+                    "ld_evict_256b_l2_64b(\n    const void* ptr, uint64_t pol, uint4& lo, uint4& hi) {\n",
+                    "ld_pol_256b(const void* ptr, uint64_t pol, uint4& lo, uint4& hi) {\n",
+                ):
+                    old_blk = fn_sig + "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)"
+                    new_blk = fn_sig + "#if 0"
+                    new_txt = new_txt.replace(old_blk, new_blk)
+            if new_txt != txt:
+                cu_p.write_text(new_txt, encoding="utf-8")
+
+    t_b = time.time()
+    subprocess.check_call(["make", f"-j{os.cpu_count() or 8}", "engine"], cwd=str(work))
+    print(f"[V11 Collect Non-MoE Hessians] Compiled scratch engine in {time.time() - t_b:.1f}s", flush=True)
+
+    exe = work / "build" / "spark-cu"
+    if not exe.exists():
+        exe = work / "build" / "spark.cu"
+    cmd = [
+        str(exe),
+        "--model", str(Path(args.model_dir).resolve()),
+        "--preset", "fp8",
+        "--max-seq", str(max_seq_arg),
+        "--no-mtp-load",
+        "--no-vision",
+        "--dump-nonmoe-hessians-v11", str(Path(tokens_bin).resolve()), str(out_dir),
+        "--v11-hess-seqs", str(args.calib_seqs),
+    ]
+    print(f"[V11 Collect Non-MoE Hessians] Running: {' '.join(cmd)}", flush=True)
+    subprocess.check_call(cmd)
+
+
+def _read_fitq11_header_and_records(path: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    with open(path, "rb") as f:
+        hdr = f.read(128)
+        assert len(hdr) == 128, f"Truncated header: {path}"
+        f1 = struct.unpack("<8s10IQQQ", hdr[:72])
+        (hcrc,) = struct.unpack("<Q", hdr[72:80])
+        assert f1[0] == FITQ11_MAGIC and f1[1] == FITQ11_VERSION, f"Bad magic/version in {path}"
+        assert fnv1a64_bytes(hdr[:72] + hdr[80:128]) == hcrc, f"header_crc64 mismatch in {path}"
+        avg_bpw, est_kl, pname = struct.unpack("<ff24s", hdr[80:112])
+        num_t, dir_off, dir_crc = f1[3], f1[12], f1[13]
+        f.seek(dir_off)
+        dir_bytes = f.read(num_t * 128)
+        assert len(dir_bytes) == num_t * 128 and fnv1a64_bytes(dir_bytes) == dir_crc, f"directory_crc64 mismatch in {path}"
+
+    hinfo = {
+        "flags": f1[2], "num_tensors": num_t, "default_codec": f1[4],
+        "avg_bpw": float(avg_bpw), "est_kl": float(est_kl),
+        "preset": pname.split(b"\x00", 1)[0].decode("ascii", errors="replace"),
+    }
+    recs: List[Dict[str, Any]] = []
+    for i in range(num_t):
+        r = struct.unpack("<48siiBBBBIIIIIQQQffffII", dir_bytes[i * 128:(i + 1) * 128])
+        recs.append({
+            "name": r[0].split(b"\x00", 1)[0].decode("ascii", errors="replace"),
+            "ckpt_layer_idx": r[1], "expert_idx": r[2], "role": r[3],
+            "geometry": r[4], "rate": r[5], "codec": r[6], "flags": r[7],
+            "rows_n": r[8], "cols_k": r[9], "eora_rank": r[10], "num_experts_in_blob": r[11],
+            "data_offset": r[12], "data_bytes": r[13], "payload_crc64": r[14],
+            "smoothquant_alpha": r[15], "h_rel_l2": r[16], "sqnr_db": r[17], "effective_bpw": r[18],
+        })
+    return hinfo, recs
+
+
+def merge_fitq11_nonmoe(
+    base_path: str, nonmoe_patch_path: str, out_path: str, verify: bool = True
+) -> Dict[str, Any]:
+    """
+    Streaming FITQ11V1 merger:
+      - Keeps ALL MoE records (`role >= ROLE_MOE_W1`) from `base_path` (24,604 tensors!)
+      - Replaces ALL Non-MoE records (`ROLE_GDP_WQKVG <= role <= ROLE_DENSE_W2`) with `nonmoe_patch_path` (135 tensors!)
+      - Streams raw payloads in 16 MiB chunks, updates offsets/avg_bpw/CRC64, and verifies SHA-256!
+    """
+    t0 = time.time()
+    base_hdr, base_recs = _read_fitq11_header_and_records(base_path)
+    patch_hdr, patch_recs = _read_fitq11_header_and_records(nonmoe_patch_path)
+
+    new_nonmoe = [r for r in patch_recs if ROLE_GDP_WQKVG <= r["role"] <= ROLE_DENSE_W2]
+    old_nonmoe = [r for r in base_recs if ROLE_GDP_WQKVG <= r["role"] <= ROLE_DENSE_W2]
+    kept_moe = [r for r in base_recs if r["role"] >= ROLE_MOE_W1]
+    if not new_nonmoe:
+        raise RuntimeError(f"Patch file {nonmoe_patch_path} contains 0 Non-MoE records!")
+
+    merged_plan: List[Tuple[str, Dict[str, Any]]] = (
+        [("patch", r) for r in new_nonmoe] + [("base", r) for r in kept_moe]
+    )
+    n_total = len(merged_plan)
+    dir_offset = 128
+    payload_start = align_up_64(128 + n_total * 128)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    out_recs: List[Dict[str, Any]] = []
+    total_bits = 0.0
+    total_weights = 0
+    CHUNK = 16 * 1024 * 1024
+
+    with open(base_path, "rb") as fb, open(nonmoe_patch_path, "rb") as fp, open(out_path, "wb") as fo:
+        fo.write(b"\x00" * payload_start)
+        for src_tag, rec in merged_plan:
+            pos = fo.tell()
+            if pos & 63:
+                fo.write(b"\x00" * (64 - (pos & 63)))
+            new_off = fo.tell()
+            f_src = fp if src_tag == "patch" else fb
+            f_src.seek(rec["data_offset"])
+            rem = rec["data_bytes"]
+            while rem > 0:
+                buf = f_src.read(min(CHUNK, rem))
+                if not buf:
+                    raise RuntimeError(f"Unexpected EOF copying {rec['name']} from {src_tag}")
+                fo.write(buf)
+                rem -= len(buf)
+            new_rec = dict(rec)
+            new_rec["data_offset"] = new_off
+            out_recs.append(new_rec)
+            if new_rec["role"] != ROLE_MOE_W1_V16:
+                total_bits += new_rec["data_bytes"] * 8.0
+                total_weights += new_rec["rows_n"] * new_rec["cols_k"]
+
+        dir_bytes = b"".join(_pack_v11_tensor_record(r) for r in out_recs)
+        dir_crc = fnv1a64_bytes(dir_bytes)
+        avg_bpw = total_bits / max(total_weights, 1)
+        hdr = _pack_v11_header(
+            base_hdr["flags"] | patch_hdr["flags"], n_total, base_hdr["default_codec"],
+            dir_offset, dir_crc, avg_bpw, patch_hdr["est_kl"], base_hdr["preset"],
+        )
+        fo.seek(0)
+        fo.write(hdr)
+        fo.seek(dir_offset)
+        fo.write(dir_bytes)
+
+    print(
+        f"[FITQ11V1 Merge] base={base_path} ({len(kept_moe)} MoE kept, {len(old_nonmoe)} old NonMoE dropped) "
+        f"+ patch={nonmoe_patch_path} ({len(new_nonmoe)} new NonMoE) -> {out_path} ({n_total} total) in {time.time()-t0:.1f}s",
+        flush=True,
+    )
+
+    # Print before-vs-after H-RelL2 summary per Non-MoE role!
+    role_names = {
+        ROLE_GDP_WQKVG: "GDP wqkv_gate", ROLE_GDP_WO: "GDP wo",
+        ROLE_DSA_WQKV: "DSA wqkv", ROLE_DSA_WO: "DSA wo",
+        ROLE_SHARED_W1: "Shared W1", ROLE_SHARED_W2: "Shared W2",
+        ROLE_DENSE_W1: "Dense W1", ROLE_DENSE_W2: "Dense W2",
+    }
+    print("  [Before vs After Non-MoE H-RelL2]:", flush=True)
+    for role in range(ROLE_GDP_WQKVG, ROLE_DENSE_W2 + 1):
+        o_vals = [r["h_rel_l2"] for r in old_nonmoe if r["role"] == role]
+        n_vals = [r["h_rel_l2"] for r in new_nonmoe if r["role"] == role]
+        o_m = (sum(o_vals) / len(o_vals)) if o_vals else float("nan")
+        n_m = (sum(n_vals) / len(n_vals)) if n_vals else float("nan")
+        print(f"    {role_names[role]:<15s} (cnt {len(o_vals):2d}->{len(n_vals):2d}): {o_m:.5f} -> {n_m:.5f}", flush=True)
+
+    vinfo = verify_fitq11_file(out_path, verify_payload_crcs=True) if verify else None
+    if vinfo:
+        print(
+            f"[FITQ11V1 Merge VERIFIED] {vinfo['path']} | {vinfo['gib']:.3f} GiB | "
+            f"tensors={vinfo['num_tensors']} | avg_bpw={vinfo['avg_effective_bpw']:.4f} | sha256={vinfo['sha256']}",
+            flush=True,
+        )
+    return {
+        "kept_moe": len(kept_moe), "replaced_nonmoe": len(new_nonmoe),
+        "dropped_old_nonmoe": len(old_nonmoe), "verification": vinfo,
+    }
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="spark.cu v11-turbo (`FITQ-EoRA`) Production Calibrator")
     ap.add_argument("--smoke-test", action="store_true")
     ap.add_argument("--verify-bin", type=str, default="", help="Verify an existing FITQ11V1 file")
+    ap.add_argument("--build-calib-tokens", action="store_true", help="Build balanced 4-domain CHTK0001 tokens.bin")
+    ap.add_argument("--collect-nonmoe-hessians", action="store_true", help="Collect real FP64 Non-MoE H + a_amax via scratch spark.cu")
+    ap.add_argument("--merge-nonmoe", nargs=2, metavar=("BASE_FITQ_BIN", "NONMOE_PATCH_BIN"), default=None,
+                    help="Merge newly calibrated Non-MoE patch into an existing full FITQ11V1 file -> --output")
+    ap.add_argument("--spark-dir", type=str, default="", help="Path to clean spark.cu repo for scratch Hessian collection")
+    ap.add_argument("--work-dir", type=str, default="/tmp/spark-v11-nonmoe-hess", help="Scratch build dir for Hessian collector")
+    ap.add_argument("--arch", type=str, default="", help="CUDA arch override (auto-detected if empty)")
+    ap.add_argument("--tokens-bin", type=str, default="", help="CHTK0001 calibration tokens.bin path")
+    ap.add_argument("--calib-seqs", type=int, default=256, help="Number of calibration sequences (default 256 x 512 = 131K toks)")
+    ap.add_argument("--calib-seq-len", type=int, default=512, help="Tokens per calibration sequence")
     ap.add_argument("--model-dir", type=str, default="")
     ap.add_argument("--hessian-dir", type=str, default="", help="MoE Hessian directory (layer_*_H_w1.npy, layer_*_H_w2_diag.npy)")
-    ap.add_argument("--nonmoe-hessian-dir", type=str, default="", help="Optional Non-MoE Hessian directory (gdp.0.wqkv_gate.npy, ...)")
+    ap.add_argument("--nonmoe-hessian-dir", type=str, default="", help="Non-MoE Hessian directory (gdp.0.wqkv_gate.npy, *.amax.npy, ...)")
     ap.add_argument("--mode", choices=("nonmoe", "moe_w1", "moe_w2", "all"), default="all")
     ap.add_argument("--preset", choices=("v11-turbo-gold", "v11-turbo-champion"), default="v11-turbo-gold")
     ap.add_argument("--nonmoe-effort", choices=("fast", "fast2", "med", "med8", "high", "ultra"), default="high")
@@ -2241,6 +3088,8 @@ def run_production_calibration(args: argparse.Namespace) -> None:
     if len(gdp_wo_spikes) >= int(gdp_wo_cfg.get("protect_top_k", 5)):
         gdp_wo_spikes.sort(reverse=True)
         gdp_wo_protected = {L for _, L in gdp_wo_spikes[:int(gdp_wo_cfg["protect_top_k"])]}
+        top_str = ", ".join(f"L{L:02d}:{sp:.1f}x" for sp, L in gdp_wo_spikes[:10])
+        print(f"  [GDP wo Real Spike Ranking (top-10 max/med diag(H))]: {top_str}", flush=True)
 
     print("=" * 108, flush=True)
     print(f"spark.cu v11-turbo (`FITQ11V1`) Production Calibration | preset={args.preset} | mode={args.mode}", flush=True)
@@ -2311,24 +3160,30 @@ def run_production_calibration(args: argparse.Namespace) -> None:
             if rate == RATE_EXACT:
                 continue
             W = st.load_nonmoe_f32(sp, device=device)
+            amax_src = "-"
             if sp.role in (ROLE_SHARED_W2, ROLE_DENSE_W2):
-                res = calibrate_family_c_w2_left_wht64_torch(
-                    W, rate, cb_t, Q64_t, effort=args.nonmoe_effort, row_chunk=args.viterbi_row_chunk
-                )
+                h_diag, hkind = _load_nonmoe_diag_vec(nonmoe_hdirs, sp, W.shape[1])
+                res = calibrate_family_c_w2_batch_torch(
+                    W.unsqueeze(0), rate, cb_t, Q64_t,
+                    H_w2_diag_batch=(h_diag.unsqueeze(0) if h_diag is not None else None),
+                    effort=args.nonmoe_effort, row_chunk=args.viterbi_row_chunk,
+                )[0]
                 writer.add_family_c_w2(sp.name, L, -1, sp.role, rate, CODEC_3INSTP_F16, W.shape[0], W.shape[1], res)
-                hkind = "colsp"
             else:
                 H, hkind = _load_nonmoe_hessian_or_eye(nonmoe_hdirs, sp, W.shape[1], device)
+                act_amax = None
+                if sqa > 0.0:
+                    act_amax, amax_src = _load_nonmoe_amax(nonmoe_hdirs, sp, W.shape[1], device)
                 res = calibrate_family_a_dense_2d_torch(
-                    W, H, rate, erank, cb_t, H16_t, smoothquant_alpha=sqa,
+                    W, H, rate, erank, cb_t, H16_t, smoothquant_alpha=sqa, act_amax=act_amax,
                     effort=args.nonmoe_effort, damp=args.damp, row_chunk=args.viterbi_row_chunk,
                 )
                 writer.add_family_a_tensor(sp.name, L, sp.role, rate, CODEC_3INSTP_F16, W.shape[0], W.shape[1], erank, sqa, res)
-            print(f"  [NonMoE] {sp.name:<24s} L{L:02d} {r_str}b E{erank:2d} SQ={sqa:.1f} H={hkind:<5s} | "
+            print(f"  [NonMoE] {sp.name:<24s} L{L:02d} {r_str}b E{erank:2d} SQ={sqa:.1f}({amax_src:<4s}) H={hkind:<7s} | "
                   f"HL2={res['h_rel_l2']:.4f} SQNR={res['sqnr_db']:5.2f} dB", flush=True)
             telemetry["nonmoe"].append({
-                "name": sp.name, "ckpt_layer_idx": L, "rate": r_str, "eora_rank": erank,
-                "sq_alpha": sqa, "h_kind": hkind, "h_rel_l2": round(res["h_rel_l2"], 5),
+                "name": sp.name, "ckpt_layer_idx": L, "role": sp.role, "rate": r_str, "eora_rank": erank,
+                "sq_alpha": sqa, "amax_src": amax_src, "h_kind": hkind, "h_rel_l2": round(res["h_rel_l2"], 5),
                 "sqnr_db": round(res["sqnr_db"], 3),
             })
         print(f"  [NonMoE DONE] {len(telemetry['nonmoe'])} tensors in {(time.time() - t_nm)/60.0:.2f} min", flush=True)
@@ -2473,11 +3328,23 @@ def main() -> None:
         info = verify_fitq11_file(args.verify_bin, verify_payload_crcs=True)
         print(json.dumps(info, indent=2))
         return
+    if args.merge_nonmoe:
+        base_p, patch_p = args.merge_nonmoe
+        merge_fitq11_nonmoe(base_p, patch_p, args.output, verify=True)
+        return
+    if args.build_calib_tokens:
+        if not args.model_dir or not args.tokens_bin:
+            raise SystemExit("--build-calib-tokens requires --model-dir and --tokens-bin")
+        build_multidomain_calib_tokens(args.model_dir, args.tokens_bin, args.calib_seqs, args.calib_seq_len)
+        return
+    if args.collect_nonmoe_hessians:
+        run_collect_nonmoe_hessians(args)
+        return
     if args.smoke_test:
         run_smoke_test(args.device, args.nonmoe_effort)
         return
     if not args.model_dir:
-        raise SystemExit("Pass --smoke-test, --verify-bin, or --model-dir <path>")
+        raise SystemExit("Pass --smoke-test, --verify-bin, --merge-nonmoe, --collect-nonmoe-hessians, or --model-dir <path>")
     run_production_calibration(args)
 
 
