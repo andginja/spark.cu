@@ -5562,7 +5562,23 @@ bool NemoChonkEngine::save_prefix_snapshot_from_slot(
     const __nv_bfloat16* d_last_taps) {
     if (!opts_.enable_prefix_cache || opts_.prefix_cache_slots <= 0 || tokens.empty()) return false;
     int pslot = pick_prefix_slot_for_insert(tokens);
+    if (!mtp_valid && prefix_snap_[pslot].mtp_valid && prefix_snap_[pslot].tokens == tokens) {
+        prefix_snap_[pslot].last_used_tick = ++prefix_lru_tick_; // keep the better snapshot of the same prefix
+        return true;
+    }
     return save_prefix_snapshot_into(pslot, slot, tokens, d_last_hidden, mtp_valid, d_last_taps);
+}
+
+int NemoChonkEngine::longest_shared_prefix(const std::vector<int32_t>& tokens) const {
+    if (!opts_.enable_prefix_cache) return 0;
+    size_t best = 0;
+    for (const auto& ps : prefix_snap_) {
+        const size_t n = std::min(ps.tokens.size(), tokens.size());
+        if (n <= best) continue;
+        const auto diff = std::mismatch(ps.tokens.begin(), ps.tokens.begin() + n, tokens.begin());
+        best = std::max(best, static_cast<size_t>(diff.first - ps.tokens.begin()));
+    }
+    return static_cast<int>(best);
 }
 
 int NemoChonkEngine::try_restore_prefix_snapshot_for_slot(
