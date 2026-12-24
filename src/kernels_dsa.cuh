@@ -8,6 +8,7 @@
 //   - MTP KV cache: BF16 ([K(256) | V(256)])
 //   - Indexer: 4 heads, dim = 128, topk = 2048, upward power-of-2 FP32 scales, c_w = 1/sqrt(512)
 
+#include "kernels_mxfp4.cuh"
 #include "kernels_fp8.cuh"
 
 #include <cuda_runtime.h>
@@ -781,6 +782,11 @@ __global__ void __launch_bounds__(256, 4) dsa_indexer_select_topk_4k_kernel(
 //     The candidate order is maintained as packed (ordered_key, index) u64 pairs sorted
 //     "descending key, ascending index on ties".
 // ============================================================================
+constexpr int kIdxTopkMax = 2048;
+constexpr int kIdxSelBlockKeys = 4096;
+constexpr int kIdxSelMaxBlocks = 256; // 256 * 4096 = 1M keys
+constexpr int kIdxShortlistMinLen = 8192; // shortlist is only worth it above two 4096-blocks
+
 __device__ __forceinline__ uint64_t tp_pack(uint32_t key, uint32_t idx) {
     return (static_cast<uint64_t>(key) << 32) | idx;
 }
@@ -832,7 +838,7 @@ __device__ __forceinline__ bool select_topk_pairs_desc(
     const uint64_t* __restrict__ a, int n, int32_t* out_row, int topk,
     int tid, int nthreads, uint32_t* hist, uint64_t* sel) {
 
-    constexpr int kSelCap = 2048;
+    constexpr int kSelCap = kIdxTopkMax;
     if (topk <= 0 || topk > kSelCap || n < topk) return false;
     const uint64_t kFlip = 0xFFFFFFFFull;
 
@@ -878,7 +884,7 @@ __device__ __forceinline__ bool select_topk_pairs_desc(
             const int base = atomicAdd(&sel_n, nb);
             for (int i = 0; i < nb; ++i) {
                 if (base + i < topk) sel[base + i] = buf[i];
-                else sel_over = 1; // benign same-value shared write; read after sync
+                else atomicMax(&sel_over, 1);
             }
             nb = 0;
         };
@@ -938,12 +944,13 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_shortlist_kernel(
         return;
     }
 
-    constexpr int kMaxTopk = 2048;
-    constexpr int kBlockKeys = 4096;
-    constexpr int kMaxBlocks = 256; // 256 * 4096 = 1M keys
+    constexpr int kMaxTopk = kIdxTopkMax;
+    constexpr int kBlockKeys = kIdxSelBlockKeys;
+    constexpr int kMaxBlocks = kIdxSelMaxBlocks;
 
-    // Static shared memory, about 80 KB in total. Launching this kernel needs a block
-    // on a Volta or newer GPU (48 KB static limit on older ones).
+    // Static shared memory: 51,216 bytes (~50 KiB): cand(16 KiB) + blk(32 KiB) + border(2 KiB).
+    // CUDA 13 allows static >48 KiB only on architecture-specific 'a' targets
+    // (sm_90a/100a/103a/110a/120a/121a); generic sm_75..sm_110 targets fail ptxas.
     __shared__ uint64_t cand[kMaxTopk];
     __shared__ uint64_t blk[kBlockKeys];
     __shared__ uint64_t border[kMaxBlocks];
@@ -1065,6 +1072,10 @@ inline void launch_dsa_fill_float(float* p, int n, float v, cudaStream_t stream 
 //     3-pass radix selector on the same row. Worst case equals the old cost; typical
 //     rows cost one DRAM read instead of two to three.
 // ============================================================================
+constexpr int kIdxFastCacheCap = 4096;
+constexpr int kIdxFastSamples = 1024;
+constexpr int kIdxFastSampleTarget = 3000;
+
 __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
     const float* __restrict__ scores,
     int32_t* __restrict__ topk_out,
@@ -1090,7 +1101,7 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
         return;
     }
 
-    constexpr int kCacheCap = 4096;
+    constexpr int kCacheCap = kIdxFastCacheCap;
     __shared__ uint64_t cand[kCacheCap]; // (ordered_key, idx); reused as s_keys[8192] in fallback
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t warp_sums[8];
@@ -1100,23 +1111,21 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
 
     const float* srow = scores + static_cast<size_t>(t) * score_stride;
 
-    // ---- Sample to place the cache floor at roughly the 1.5k/n quantile: the
+    // ---- Sample to place the cache floor at roughly the target-quantile: the
     //      cached volume then brackets the top-k mass with slack in both directions.
     {
-        constexpr int kSamples = 1024;
+        constexpr int kSamples = kIdxFastSamples;
         const int stride = max(1, seq_len / kSamples);
-        __shared__ uint32_t smp[kSamples];
         for (int i = tid; i < kSamples; i += blockDim.x) {
             const int s = min(seq_len - 1, i * stride);
-            smp[i] = float_to_ordered_u32(srow[s]);
+            cand[i] = tp_pack(float_to_ordered_u32(srow[s]), 0u);
         }
         __syncthreads();
-        // Descending sort of the samples (pair-idx 0); 1024 entries.
-        for (int i = tid; i < kSamples; i += blockDim.x) cand[i] = tp_pack(smp[i], 0u);
-        __syncthreads();
+        // Descending sort of the samples (pair-idx 0).
         bitonic_sort_u64(cand, kSamples, TpDesc{}, tid, blockDim.x);
         __syncthreads();
-        const int want = min(kSamples - 1, (int)((int64_t)kSamples * 3000 / max(1, seq_len)));
+        const int want = min(kSamples - 1,
+                             (int)((int64_t)kSamples * kIdxFastSampleTarget / max(1, seq_len)));
         if (tid == 0) floor_key = tp_key(cand[want]);
         __syncthreads();
     }
@@ -1136,7 +1145,7 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
             const int base = atomicAdd(&cand_n, nb);
             for (int i = 0; i < nb; ++i) {
                 if (base + i < kCacheCap) cand[base + i] = buf[i];
-                else overflow = 1;
+                else atomicMax(&overflow, 1);
             }
             nb = 0;
         };
@@ -1204,10 +1213,9 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
 // ============================================================================
 constexpr unsigned int kIdxSurvivorTarget = 4096; // 2x topk; wide band vs cap for pilot noise
 
-// Candidate arena cap shared by the engine scratch and the compact select kernel.
-// A template parameter keeps the kernel's shared memory from silently diverging from the
-// engine's allocation (model.hpp NemoChonkEngine::kIdxCandCap).
-constexpr int kIdxCandCap = 8192;
+// Candidate arena capacity is chosen by the caller's cand_stride. The compact select
+// kernel is templated on the shared copy capacity (4096 or 8192 entries); the launcher
+// picks the smallest variant that covers cand_stride and certifies against cand_stride.
 
 __global__ void dsa_indexer_pilot_thresh_kernel(
     const float* __restrict__ pilot,   // [T, pilot_stride]
@@ -1294,8 +1302,9 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
     }
 
     const unsigned int n_raw = cand_cnt[t];
+    const unsigned int arena_cap = static_cast<unsigned int>(min(kCandCap, cand_stride));
     // Rows outside the band are exact-repaired via the row path.
-    const bool certified = (n_raw >= (unsigned int)topk) && (n_raw <= (unsigned int)kCandCap);
+    const bool certified = (n_raw >= (unsigned int)topk) && (n_raw <= arena_cap);
     if (!certified) {
         // Underflow (fewer than topk keys >= tau) or overflow (arena full):
         // exact repair pass recomputes the row and uses the row-based selector.
@@ -1303,8 +1312,9 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
         return;
     }
 
-    // Static shared memory: kCandCap * 8 B + 17 KB (about 81 KB for the 8192 arena).
-    // This only fits a block on Volta and newer GPUs (48 KB static limit on older ones).
+    // Static shared memory: kCandCap * 8 B + 17 KiB (82,976 B for 8192; 50,208 B for 4096).
+    // CUDA 13 allows static >48 KiB only on architecture-specific 'a' targets
+    // (sm_90a/100a/103a/110a/120a/121a); generic sm_75..sm_110 targets fail ptxas.
     __shared__ uint64_t s[kCandCap];
     __shared__ uint64_t sel[2048];
     __shared__ uint32_t rhist[256];
@@ -1342,10 +1352,10 @@ inline void launch_dsa_indexer_select_topk(
     // ~99.3rd percentile, so almost every 4096-key block's maximum exceeds it unless the
     // top-k mass is block-clustered (measured: not the case for this model's indexer).
     // Scanning unprunable blocks costs ~60x the radix path's streaming reads, so the
-    // The caller opts in by passing the block maxima (the engine does so under
-    // SPARK_SHORTLIST=1).
-    if (block_max != nullptr && bm_stride > 0 && pos_start + T > 8192 &&
-        topk <= 2048 && pos_start + T <= (256 * 4096)) {
+    // caller opts in by passing the block maxima (the engine does so under
+    // SPARK_SHORTLIST=1 on the legacy row path).
+    if (block_max != nullptr && bm_stride > 0 && pos_start + T > kIdxShortlistMinLen &&
+        topk <= kIdxTopkMax && pos_start + T <= (kIdxSelMaxBlocks * kIdxSelBlockKeys)) {
         dsa_indexer_select_topk_shortlist_kernel<<<T, 256, 0, stream>>>(
             scores, block_max, bm_stride, topk_out, topk_len, pos_start, score_stride, topk, T);
     } else if (pos_start + T <= 4096) {

@@ -51,7 +51,7 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
 
 .PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server \
         test_spec_tree test_suffix_automaton test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
-        test_topk_equiv clean
+        test_topk_equiv bench_indexer clean
 
 all: engine
 

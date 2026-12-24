@@ -1594,7 +1594,7 @@ private:
     // keeps Blackwell NVFP4/FP8 GEMMs in their peak tile sweet spot while tiling d_idx_scores_ in 256-row slabs!)
     static constexpr int kPrefillChunkSize = 8192;
     static constexpr int kIdxScoreTile = 256;
-    static constexpr int kIdxCandCap = 8192;   // candidate arena per row; also instantiated as dsa_indexer_select_compact_kernel<8192>
+    static constexpr int kIdxCandCap = 8192;   // candidate arena per row (compact-select template caps at 8192)
     static constexpr int kIdxPilotStride = 3328; // round_up_64(max(256, 524288/160))
     int effective_prefill_chunk() const {
         return opts_.use_prefill_v8 ? 8192 : 4096;
@@ -2031,6 +2031,8 @@ private:
     void run_gdp_tree(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
                       int T, uint32_t packed_parents);
     void run_gdp_batch(int layer_slot, int B, int T_per_seq, const __nv_bfloat16* x_in, __nv_bfloat16* out, bool save_ckpts);
+    void launch_dsa_indexer_tile(const DsaLayerState& st, int q_row_off, int pos_start, int T,
+                                 const int32_t* pt_gpu, int out_row_off, cudaStream_t s);
     void run_dsa(const DsaLayerWeights& w, DsaLayerState& st, const __nv_bfloat16* x_in, __nv_bfloat16* out,
                  int T, int kv_pos, int seq_slot, const int32_t* d_kv_pos_ptr = nullptr, bool is_mtp = false);
     void run_dsa_prefill_projs(const DsaLayerWeights& w, DsaLayerState& st, const __nv_bfloat16* x_in,

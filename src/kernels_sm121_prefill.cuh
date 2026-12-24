@@ -2755,9 +2755,9 @@ __device__ __forceinline__ void atomic_maxf(float* addr, float val) {
     } while (old != assumed);
 }
 
-// QTILE = query tokens per CTA (16 or 32). 32 stages each 64-key K tile once for twice the
-// queries (halves the K-cache staging traffic); the per-warp math is identical, so <32>
-// is bit-for-bit equal to <16> on the same (token, key) scores.
+// QTILE = query tokens per CTA (16, 32, 64 or 128). Each CTA stages each 64-key K tile
+// once for QTILE queries (halving staging traffic per doubling); the per-warp math is
+// identical, so all instantiations are bit-for-bit equal on the same (token, key) scores.
 template <int QTILE>
 __global__ void __launch_bounds__(QTILE * 8) dsa_indexer_score_tc_prefill_kernel(
     const uint8_t* __restrict__ q_fp8,         // [T, 4, 128]
@@ -3151,18 +3151,15 @@ inline void launch_indexer_streaming_select(
         nullptr, 0, 1, b.tau_ord, nullptr, b.cand, b.cand_stride, b.cand_cnt,
         scores_out, score_stride);
 
-    // The arena template follows the caller's scratch capacity (kernels_dsa.cuh
-    // kIdxCandCap); the shared candidate copy would otherwise exceed the 48 KB static
-    // limit for arenas larger than 8192.
+    // The arena template follows the caller's scratch stride. Both variants hold at most
+    // 8192 candidate pairs in shared memory; larger strides are safe because the kernel
+    // certifies against min(template_cap, cand_stride) and only copies certified entries.
     if (b.cand_stride <= 4096)
         dsa_indexer_select_compact_kernel<4096><<<T, 256, 0, stream>>>(
             b.cand, b.cand_cnt, b.cand_stride, pos_start, topk, T, topk_out, topk_len, b.repair);
-    else if (b.cand_stride <= 8192)
+    else
         dsa_indexer_select_compact_kernel<8192><<<T, 256, 0, stream>>>(
             b.cand, b.cand_cnt, b.cand_stride, pos_start, topk, T, topk_out, topk_len, b.repair);
-    else
-        printf("launch_indexer_streaming_select: cand_stride=%d exceeds the 8192-entry "
-               "compact select kernel\n", b.cand_stride);
 
     // Exact repair: recompute the flagged rows into the score row, then run the
     // proven single-read row selector on those rows only.

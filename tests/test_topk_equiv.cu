@@ -1,11 +1,14 @@
-// tests/test_topk_equiv.cu — equivalence of the two-level shortlist top-k selector and the
-// widened (32-token) TC indexer tile against their reference implementations.
+// tests/test_topk_equiv.cu — equivalence of the two-level shortlist, single-read fast and
+// certified streaming top-k pipelines plus the widened TC indexer tiles against references.
 //
-//   1. dsa_indexer_select_topk_shortlist_kernel vs dsa_indexer_select_topk_kernel:
-//      bitwise-identical topk_out / topk_len on every row, including tie-heavy rows
-//      (the shortlist replicates the radix selector's tie rule and output layout).
-//   2. dsa_indexer_score_tc_prefill_kernel<32> vs <16>:
-//      bitwise-identical scores and block-max side channel (same per-warp math, wider tile).
+//   1. shortlist / fast selectors vs dsa_indexer_select_topk_kernel:
+//      bitwise-identical topk_out / topk_len on every row, including tie-heavy rows,
+//      padded score_stride, and the 1M-token shortlist boundary (same tie rule/layout).
+//   2. dsa_indexer_score_tc_prefill_kernel<16/32/64>:
+//      bitwise-identical scores and block-max side channel (same per-warp math).
+//   3. launch_indexer_streaming_select (pilot + compact + repair) with healthy and
+//      deliberately-faulted thresholds (underflow/overflow), paged KV, T < 16, and
+//      2048/4096/8192/16384 candidate-arena strides.
 #include "kernels_sm121_prefill.cuh"
 
 #include <cstdio>
@@ -57,15 +60,17 @@ void fill_row_distribution(std::vector<float>& row, int seq_len, int kind, Rng& 
     }
 }
 
-void run_select_case(int seq_len, int pos_start, int n_rows, int kind, Rng& rng) {
-    const int stride = seq_len; // stride == seq_len keeps rows packed
-    const int n_blocks = (seq_len + kBlockKeys - 1) / kBlockKeys;
+void run_select_case(int seq_len, int pos_start, int n_rows, int kind, Rng& rng,
+                     bool padded_stride = false) {
+    const int stride = padded_stride ? (((seq_len + 15) & ~15) + 16) : seq_len;
+    const int max_causal = pos_start + n_rows;
+    const int n_blocks = (max_causal + kBlockKeys - 1) / kBlockKeys;
 
     std::vector<float> h_scores(static_cast<size_t>(n_rows) * stride);
     std::vector<float> h_bounds(static_cast<size_t>(n_rows) * n_blocks);
     for (int t = 0; t < n_rows; ++t) {
         std::vector<float> row(stride);
-        fill_row_distribution(row, seq_len, kind, rng);
+        fill_row_distribution(row, stride, kind, rng);
         // Stale garbage beyond the row's causal length must never be read.
         for (int s = 0; s < stride; ++s) {
             h_scores[static_cast<size_t>(t) * stride + s] = (s < pos_start + t + 1) ? row[s] : 123.456f;
@@ -260,12 +265,12 @@ void run_score_case(int bt, int pos_start, bool paged, Rng& rng) {
 // Full certified-streaming pipeline (pilot -> tau -> compact -> repair) vs the
 // legacy row path (score kernel + radix selector), bitwise. force_mode drives
 // the fault-injection thresholds (1: underflow, 2: overflow) to exercise repair.
-void run_pipeline_case(int bt, int pos_start, bool paged, int force_mode, Rng& rng) {
+void run_pipeline_case(int bt, int pos_start, bool paged, int force_mode, Rng& rng,
+                       int cand_cap = 8192) {
     const int cur_end = pos_start + bt;
     const int stride = (cur_end + 15) & ~15;
     const int bm_stride = (cur_end + kBlockKeys - 1) / kBlockKeys;
     constexpr int kRows = 256;
-    constexpr int kCandCap = 8192;
     constexpr int kPilotStride = 3328;
 
     std::vector<uint8_t> h_q(static_cast<size_t>(bt) * 512);
@@ -308,7 +313,7 @@ void run_pipeline_case(int bt, int pos_start, bool paged, int force_mode, Rng& r
     alloc(reinterpret_cast<void**>(&d_pilot), (size_t)bt * kPilotStride * 4);
     alloc(reinterpret_cast<void**>(&d_tau), (size_t)bt * 4);
     alloc(reinterpret_cast<void**>(&d_repair), (size_t)bt);
-    alloc(reinterpret_cast<void**>(&d_cand), (size_t)bt * kCandCap * 8);
+    alloc(reinterpret_cast<void**>(&d_cand), (size_t)bt * cand_cap * 8);
     alloc(reinterpret_cast<void**>(&d_cnt), (size_t)bt * 4);
     if (paged) alloc(reinterpret_cast<void**>(&d_pt), h_pt.size() * 4);
     CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice) == cudaSuccess);
@@ -329,7 +334,7 @@ void run_pipeline_case(int bt, int pos_start, bool paged, int force_mode, Rng& r
     // Candidate: certified streaming pipeline.
     launch_indexer_streaming_select(
         d_q, d_w, d_k, d_ks, d_scores, stride, pos_start, bt, kTopk, d_pt,
-        IdxStreamSelBufs{d_pilot, kPilotStride, d_tau, d_repair, d_cand, kCandCap, d_cnt},
+        IdxStreamSelBufs{d_pilot, kPilotStride, d_tau, d_repair, d_cand, cand_cap, d_cnt},
         d_out_new, d_len_new, force_mode, nullptr);
 
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
@@ -348,7 +353,8 @@ void run_pipeline_case(int bt, int pos_start, bool paged, int force_mode, Rng& r
     cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_ks); cudaFree(d_scores);
     cudaFree(d_pt); cudaFree(d_out_old); cudaFree(d_out_new); cudaFree(d_len_old); cudaFree(d_len_new);
     cudaFree(d_pilot); cudaFree(d_tau); cudaFree(d_repair); cudaFree(d_cand); cudaFree(d_cnt);
-    std::printf("[PASS] pipeline bt=%d pos_start=%d paged=%d force=%d\n", bt, pos_start, (int)paged, force_mode);
+    std::printf("[PASS] pipeline bt=%d pos_start=%d paged=%d force=%d cand_cap=%d\n",
+                bt, pos_start, (int)paged, force_mode, cand_cap);
 }
 
 } // namespace
@@ -363,7 +369,11 @@ int main() {
         run_select_case(100000, 99996, 4, kind, rng);
         run_select_case(262144, 262140, 4, kind, rng);
         run_select_case(20000, 7000, 2, kind, rng);         // mid-prompt tile rows
+        run_select_case(20000, 7000, 2, kind, rng, true);   // padded score_stride > causal row
+        run_select_case(8192, 8188, 4, kind, rng, true);    // padded radix boundary
     }
+    run_select_case(1048576, 1048572, 2, 0, rng);           // shortlist kMaxBlocks=256 boundary
+    run_select_case(1048576, 1048572, 2, 2, rng);           // 1M all-equal ties
     for (int bt : {16, 25, 256}) {
         run_score_case(bt, 0, false, rng);
         run_score_case(bt, 1000, true, rng);
@@ -376,6 +386,11 @@ int main() {
         run_pipeline_case(64, 100000, true, force, rng);     // long rows -> pilot + compact
         run_pipeline_case(256, 30000, false, force, rng);    // full tile
     }
+    run_pipeline_case(8, 8200, false, 0, rng);              // T < 16 streaming path
+    run_pipeline_case(8, 8200, true, 2, rng);               // T < 16 paged + overflow repair
+    run_pipeline_case(64, 100000, true, 0, rng, 4096);      // compact<4096> template path
+    run_pipeline_case(32, 30000, false, 0, rng, 2048);      // cand_stride < template cap
+    run_pipeline_case(64, 100000, true, 0, rng, 16384);     // cand_stride > 8192 tiled striding
     std::printf("ALL TOPK/SCORE EQUIVALENCE TESTS PASSED!\n");
     return 0;
 }

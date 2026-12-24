@@ -62,6 +62,19 @@ int main() {
     CK(cudaMalloc(&d_topk, (size_t)rows * topk * 4));
     CK(cudaMalloc(&d_len, rows * 4));
 
+    constexpr int kCandCap = 8192;
+    constexpr int kPilotStride = 3328;
+    float* d_pilot = nullptr;
+    uint32_t* d_tau = nullptr;
+    unsigned char* d_repair = nullptr;
+    uint64_t* d_cand = nullptr;
+    unsigned int* d_cnt = nullptr;
+    CK(cudaMalloc(&d_pilot, (size_t)rows * kPilotStride * 4));
+    CK(cudaMalloc(&d_tau, (size_t)rows * 4));
+    CK(cudaMalloc(&d_repair, (size_t)rows));
+    CK(cudaMalloc(&d_cand, (size_t)rows * kCandCap * 8));
+    CK(cudaMalloc(&d_cnt, (size_t)rows * 4));
+
     const int gk64 = (cur_end + 63) / 64;
     const int gk16 = gk64;
 
@@ -93,16 +106,45 @@ int main() {
         dsa_indexer_select_topk_kernel<<<rows, 256, 0, s>>>(
             d_scores, d_topk, d_len, pos_start, stride, topk, rows);
     });
+    float t_stream = bench([&](cudaStream_t s) {
+        launch_indexer_streaming_select(
+            d_q, d_w, d_k, d_ks, d_scores, stride, pos_start, rows, topk, nullptr,
+            IdxStreamSelBufs{d_pilot, kPilotStride, d_tau, d_repair, d_cand, kCandCap, d_cnt},
+            d_topk, d_len, 0, s);
+    });
+    launch_dsa_fill_float(d_bm, rows * bm_stride, -3.402823466e+38f);
+    {
+        dim3 g(gk64, (rows + 63) / 64);
+        dsa_indexer_score_tc_prefill_kernel<64><<<g, 512>>>(
+            d_q, d_w, d_k, d_ks, d_scores, pos_start, stride, rows, nullptr, d_bm, bm_stride);
+    }
+    CK(cudaDeviceSynchronize());
+    float t_shortlist = bench([&](cudaStream_t s) {
+        dsa_indexer_select_topk_shortlist_kernel<<<rows, 256, 0, s>>>(
+            d_scores, d_bm, bm_stride, d_topk, d_len, pos_start, stride, topk, rows);
+    });
 
-    printf("rows=%d pos_start=%d (per score-tile of %d rows, 8 layers, %d tok/chunk)\n",
-                rows, pos_start, rows, rows);
+    launch_indexer_streaming_select(
+        d_q, d_w, d_k, d_ks, d_scores, stride, pos_start, rows, topk, nullptr,
+        IdxStreamSelBufs{d_pilot, kPilotStride, d_tau, d_repair, d_cand, kCandCap, d_cnt},
+        d_topk, d_len, 0, nullptr);
+    CK(cudaDeviceSynchronize());
+    std::vector<unsigned char> h_rep(rows);
+    CK(cudaMemcpy(h_rep.data(), d_repair, rows, cudaMemcpyDeviceToHost));
+    int n_rep = 0;
+    for (unsigned char f : h_rep) n_rep += (f != 0);
+    printf("rows=%d pos_start=%d (per score-tile of %d rows, 8 layers, %d tok/chunk) repairs=%d/%d\n",
+                rows, pos_start, rows, rows, n_rep, rows);
     printf("  score <32>  (256 thr, row+bm): %8.3f ms\n", t32);
     printf("  score <64>  (512 thr, row+bm): %8.3f ms\n", t64);
     printf("  score <128> (1024 thr,row+bm): %8.3f ms\n", t128);
     printf("  score <64>  no blockmax      : %8.3f ms\n", t64_nobm);
     printf("  select fast (cache+sorts)    : %8.3f ms\n", t_fast);
     printf("  select radix (3-pass)        : %8.3f ms\n", t_radix);
-    printf("per-token per-layer at 280K: score64=%.1f us fast=%.1f us\n",
-                t64 * 1000.f / rows, t_fast * 1000.f / rows);
+    printf("  select shortlist (blockmax)  : %8.3f ms\n", t_shortlist);
+    printf("  streaming pipeline (full)    : %8.3f ms\n", t_stream);
+    printf("per-token per-layer at 280K: score64=%.1f us fast=%.1f us stream=%.1f us\n",
+                t64 * 1000.f / rows, t_fast * 1000.f / rows, t_stream * 1000.f / rows);
+    cudaFree(d_pilot); cudaFree(d_tau); cudaFree(d_repair); cudaFree(d_cand); cudaFree(d_cnt);
     return 0;
 }
