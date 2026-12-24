@@ -942,6 +942,8 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_shortlist_kernel(
     constexpr int kBlockKeys = 4096;
     constexpr int kMaxBlocks = 256; // 256 * 4096 = 1M keys
 
+    // Static shared memory, about 80 KB in total. Launching this kernel needs a block
+    // on a Volta or newer GPU (48 KB static limit on older ones).
     __shared__ uint64_t cand[kMaxTopk];
     __shared__ uint64_t blk[kBlockKeys];
     __shared__ uint64_t border[kMaxBlocks];
@@ -949,7 +951,12 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_shortlist_kernel(
     const int n_blocks = (seq_len + kBlockKeys - 1) / kBlockKeys;
     // Unreachable in production: cfg_.dsa.topk = 2048 and max_seq_len <= 1M.
     if (topk > kMaxTopk || n_blocks > kMaxBlocks) {
-        if (tid == 0) topk_len[t] = 0;
+        if (tid == 0) {
+            topk_len[t] = 0;
+            printf("dsa_indexer_select_topk_shortlist_kernel: row %d unsupported (topk=%d, n_blocks=%d, "
+                   "limits 2048 / 256); emitting an empty selection\n",
+                   t, topk, n_blocks);
+        }
         return;
     }
     const float* srow = scores + static_cast<size_t>(t) * score_stride;
@@ -1070,7 +1077,8 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
 
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
-    if (t >= T) return;
+    // One block per row: every thread in the block sees the same flag, so this early
+    // return is block-uniform and cannot skip a __syncthreads() for only part of the block.
     if (only_rows != nullptr && !only_rows[t]) return; // repair pass: touch flagged rows only
 
     const int seq_len = pos_start + t + 1;
@@ -1196,6 +1204,27 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
 // ============================================================================
 constexpr unsigned int kIdxSurvivorTarget = 4096; // 2x topk; wide band vs cap for pilot noise
 
+// Candidate arena cap shared by the engine scratch and the compact select kernel.
+// A template parameter keeps the kernel's shared memory from silently diverging from the
+// engine's allocation (model.hpp NemoChonkEngine::kIdxCandCap).
+constexpr int kIdxCandCap = 8192;
+
+// Indexer environment flags, resolved once per process so every call site sees the same
+// configuration. SPARK_SHORTLIST and SPARK_SELECT_RADIX only apply to the row-based
+// (legacy) select path.
+struct IdxSelectEnv {
+    bool use_shortlist;
+    bool use_radix;
+};
+
+inline const IdxSelectEnv& idx_select_env() {
+    static const IdxSelectEnv env = {
+        std::getenv("SPARK_SHORTLIST") != nullptr,
+        std::getenv("SPARK_SELECT_RADIX") != nullptr
+    };
+    return env;
+}
+
 __global__ void dsa_indexer_pilot_thresh_kernel(
     const float* __restrict__ pilot,   // [T, pilot_stride]
     int pilot_stride,
@@ -1257,8 +1286,9 @@ __global__ void dsa_indexer_pilot_thresh_kernel(
     if (tid == 0) tau_ord[q] = prefix_bits;
 }
 
+template <int kCandCap>
 __global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
-    const uint64_t* __restrict__ cand,   // [T, cand_stride]
+    const uint64_t* __restrict__ cand,   // [T, kCandCap]
     const unsigned int* __restrict__ cand_cnt,
     int cand_stride,
     int pos_start, int topk, int T,
@@ -1280,8 +1310,8 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
     }
 
     const unsigned int n_raw = cand_cnt[t];
-    // Candidate cap 8192; rows outside the band are exact-repaired via the row path.
-    const bool certified = (n_raw >= (unsigned int)topk) && (n_raw <= 8192u);
+    // Rows outside the band are exact-repaired via the row path.
+    const bool certified = (n_raw >= (unsigned int)topk) && (n_raw <= (unsigned int)kCandCap);
     if (!certified) {
         // Underflow (fewer than topk keys >= tau) or overflow (arena full):
         // exact repair pass recomputes the row and uses the row-based selector.
@@ -1289,10 +1319,16 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
         return;
     }
 
-    __shared__ uint64_t s[8192];
+    // Static shared memory: kCandCap * 8 B + 17 KB (about 81 KB for the 8192 arena).
+    // This only fits a block on Volta and newer GPUs (48 KB static limit on older ones).
+    __shared__ uint64_t s[kCandCap];
     __shared__ uint64_t sel[2048];
     __shared__ uint32_t rhist[256];
     const int n = (int)n_raw;
+    if (n > kCandCap) {
+        if (tid == 0) repair[t] = 1;
+        return;
+    }
     for (int i = tid; i < n; i += blockDim.x) {
         s[i] = cand[static_cast<size_t>(t) * cand_stride + i];
     }
@@ -1322,17 +1358,16 @@ inline void launch_dsa_indexer_select_topk(
     // ~99.3rd percentile, so almost every 4096-key block's maximum exceeds it unless the
     // top-k mass is block-clustered (measured: not the case for this model's indexer).
     // Scanning unprunable blocks costs ~60x the radix path's streaming reads, so the
-    // shortlist is opt-in (SPARK_SHORTLIST=1).
-    static const int kUseShortlist = (std::getenv("SPARK_SHORTLIST") != nullptr) ? 1 : 0;
-    static const int kRadixOnly = (std::getenv("SPARK_SELECT_RADIX") != nullptr) ? 1 : 0;
-    if (kUseShortlist && block_max != nullptr && bm_stride > 0 && pos_start + T > 8192 &&
+    // shortlist is opt-in (SPARK_SHORTLIST=1, ignored when SPARK_SELECT_RADIX is set).
+    const IdxSelectEnv& env = idx_select_env();
+    if (env.use_shortlist && block_max != nullptr && bm_stride > 0 && pos_start + T > 8192 &&
         topk <= 2048 && pos_start + T <= (256 * 4096)) {
         dsa_indexer_select_topk_shortlist_kernel<<<T, 256, 0, stream>>>(
             scores, block_max, bm_stride, topk_out, topk_len, pos_start, score_stride, topk, T);
     } else if (pos_start + T <= 4096) {
         dsa_indexer_select_topk_4k_kernel<<<T, 256, 0, stream>>>(
             scores, topk_out, topk_len, pos_start, score_stride, topk, T);
-    } else if (!kRadixOnly) {
+    } else if (!env.use_radix) {
         // Default long-row path: fused single-read candidate-cache select.
         dsa_indexer_select_topk_fast_kernel<<<T, 256, 0, stream>>>(
             scores, topk_out, topk_len, pos_start, score_stride, topk, T);

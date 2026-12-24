@@ -1594,7 +1594,7 @@ private:
     // keeps Blackwell NVFP4/FP8 GEMMs in their peak tile sweet spot while tiling d_idx_scores_ in 256-row slabs!)
     static constexpr int kPrefillChunkSize = 8192;
     static constexpr int kIdxScoreTile = 256;
-    static constexpr int kIdxCandCap = 8192;   // candidate arena per row (certified when cnt fits)
+    static constexpr int kIdxCandCap = 8192;   // candidate arena per row; also instantiated as dsa_indexer_select_compact_kernel<8192>
     static constexpr int kIdxPilotStride = 3328; // round_up_64(max(256, 524288/160))
     int effective_prefill_chunk() const {
         return opts_.use_prefill_v8 ? 8192 : 4096;

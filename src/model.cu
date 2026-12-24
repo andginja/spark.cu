@@ -47,9 +47,9 @@
 
 namespace chonk {
 
-// Certified streaming pipeline (no score row) is the default: measured faster at
-// long context (2774 vs 2656 tok/s at 280K). SPARK_LEGACY_INDEXER=1 restores the
-// row-based score+fast-select path. Exactness: tests/test_topk_equiv.cu.
+// Indexer pipeline switch. The streaming pipeline (no score row) is the default:
+// measured faster at long context (2774 vs 2656 tok/s at 280K). SPARK_LEGACY_INDEXER=1
+// restores the row-based score+fast-select path. Exactness: tests/test_topk_equiv.cu.
 static const bool g_stream_idx = (std::getenv("SPARK_LEGACY_INDEXER") == nullptr);
 
 
