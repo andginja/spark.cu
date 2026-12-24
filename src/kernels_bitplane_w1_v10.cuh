@@ -51,6 +51,7 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace spark_v10::bitplane_w1 {
@@ -61,6 +62,86 @@ static constexpr int kBitplaneBlocks = kBitplaneKLat / 32; // 24 blocks of 32 el
 // ============================================================================
 // 1. Low-Level Blackwell sm_121a Device Primitives & Bijective Bit-Plane Codec
 // ============================================================================
+
+__device__ __forceinline__ void bpw1_pdl_wait(uint32_t enable_pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    #pragma unroll 1
+    for (uint32_t i = 0u; i < enable_pdl; ++i) {
+        asm volatile("griddepcontrol.wait;\n" ::: "memory");
+    }
+#else
+    (void)enable_pdl;
+#endif
+}
+
+__device__ __forceinline__ void bpw1_pdl_launch_dep(uint32_t enable_pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    if (enable_pdl != 0u) {
+        asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+    }
+#else
+    (void)enable_pdl;
+#endif
+}
+
+template <typename... Params, typename... Args>
+inline cudaError_t bpw1_launch_pdl(
+    bool enable_pdl,
+    dim3 grid,
+    dim3 block,
+    size_t smem,
+    cudaStream_t stream,
+    void (*fn)(Params...),
+    Args&&... args) {
+    if (enable_pdl) {
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim          = grid;
+        cfg.blockDim         = block;
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream           = stream;
+
+        cudaLaunchAttribute attr[1]{};
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs    = attr;
+        cfg.numAttrs = 1;
+
+        return cudaLaunchKernelEx(&cfg, fn, static_cast<Params>(std::forward<Args>(args))...);
+    }
+    fn<<<grid, block, smem, stream>>>(static_cast<Params>(std::forward<Args>(args))...);
+    return cudaGetLastError();
+}
+
+__device__ __forceinline__ uint4 bpw1_ld_coh_u4(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ int32_t bpw1_ld_coh_i32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    int32_t v;
+    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint8_t bpw1_ld_coh_u8(const uint8_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t v;
+    asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return static_cast<uint8_t>(v);
+#else
+    return *ptr;
+#endif
+}
 
 __device__ __forceinline__ uint32_t bpw1_ld_evict_u32(const uint32_t* ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -399,6 +480,212 @@ inline cudaError_t unpack_w1_bitplane_to_mxfp4_v10(
 }
 
 // ============================================================================
+// 2b. Contiguous Split-Plane Layout Converters (0.00 GiB Persistent Extra VRAM!)
+//     Per expert `e` (exact same `N_mid * (K_lat/2)` bytes = `N_mid * 384 B`):
+//       - First half  `[0 .. N_mid * 192 B)`: Contiguous `P01[N_mid, 192 B]`
+//           Row `r`: `[Plane 0 (96 B) | Plane 1 (96 B)]` -> 100% 128B-aligned,
+//           ZERO 192B-active/192B-skipped LPDDR5X burst breaks, ZERO Plane-2 fetch!
+//       - Second half `[N_mid * 192 B .. N_mid * 384 B)`: Contiguous `P2[N_mid, 192 B]`
+//           Row `r`: `[Plane 2 (192 B = 12 x uint4)]` -> coalesced `uint4`+`uint2` bursts!
+// ============================================================================
+
+__global__ void __launch_bounds__(128, 8) k_repack_expert_raw_to_split_v10(
+    const uint8_t* __restrict__ src_raw, // [N_mid, K_lat/2] raw MXFP4
+    uint8_t* __restrict__ dst_split,     // [2, N_mid, K_lat/4] (P01 then P2)
+    int N_mid,
+    int K_lat) {
+    const int tid  = threadIdx.x;
+    const int grp  = tid >> 3;
+    const int lane = tid & 7;
+    const int row  = static_cast<int>(blockIdx.x) * 16 + grp;
+    if (row >= N_mid) return;
+
+    const int k_half   = K_lat >> 1;
+    const int k_qtr    = K_lat >> 2;
+    const int k_blocks = K_lat >> 5;
+    const uint4* raw_u4 = reinterpret_cast<const uint4*>(src_raw + static_cast<size_t>(row) * k_half);
+    uint8_t* p01_row    = dst_split + static_cast<size_t>(row) * k_qtr;
+    uint32_t* p0_ptr    = reinterpret_cast<uint32_t*>(p01_row);
+    uint32_t* p1_ptr    = reinterpret_cast<uint32_t*>(p01_row + static_cast<size_t>(k_blocks) * 4u);
+    uint2*    p2_ptr    = reinterpret_cast<uint2*>(dst_split + static_cast<size_t>(N_mid) * k_qtr + static_cast<size_t>(row) * k_qtr);
+
+    for (int b = lane; b < k_blocks; b += 8) {
+        uint32_t p0, p1;
+        uint2 p2;
+        bpw1_pack_block32(raw_u4[b], p0, p1, p2);
+        p0_ptr[b] = p0;
+        p1_ptr[b] = p1;
+        p2_ptr[b] = p2;
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) k_convert_expert_interleaved_to_split_v10(
+    const uint8_t* __restrict__ src_interleaved, // [N_mid, K_lat/2] ([P01 | P2] per row)
+    uint8_t* __restrict__ dst_split,             // [P01[N_mid, K_lat/4] | P2[N_mid, K_lat/4]]
+    int N_mid,
+    int K_lat) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= N_mid) return;
+    const int k_half = K_lat >> 1;
+    const int k_qtr  = K_lat >> 2;
+    const int n_u4   = k_qtr >> 4;
+    const uint4* s_p01 = reinterpret_cast<const uint4*>(src_interleaved + static_cast<size_t>(row) * k_half);
+    const uint4* s_p2  = reinterpret_cast<const uint4*>(src_interleaved + static_cast<size_t>(row) * k_half + k_qtr);
+    uint4* d_p01       = reinterpret_cast<uint4*>(dst_split + static_cast<size_t>(row) * k_qtr);
+    uint4* d_p2        = reinterpret_cast<uint4*>(dst_split + static_cast<size_t>(N_mid) * k_qtr + static_cast<size_t>(row) * k_qtr);
+    for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
+        d_p01[i] = s_p01[i];
+        d_p2[i]  = s_p2[i];
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) k_unpack_expert_split_to_raw_v10(
+    const uint8_t* __restrict__ src_split, // [P01[N_mid, K_lat/4] | P2[N_mid, K_lat/4]]
+    uint8_t* __restrict__ dst_raw,         // [N_mid, K_lat/2] raw MXFP4
+    int N_mid,
+    int K_lat) {
+    const int tid  = threadIdx.x;
+    const int grp  = tid >> 3;
+    const int lane = tid & 7;
+    const int row  = static_cast<int>(blockIdx.x) * 16 + grp;
+    if (row >= N_mid) return;
+
+    const int k_half   = K_lat >> 1;
+    const int k_qtr    = K_lat >> 2;
+    const int k_blocks = K_lat >> 5;
+    const uint8_t*  p01_row = src_split + static_cast<size_t>(row) * k_qtr;
+    const uint32_t* p0_ptr  = reinterpret_cast<const uint32_t*>(p01_row);
+    const uint32_t* p1_ptr  = reinterpret_cast<const uint32_t*>(p01_row + static_cast<size_t>(k_blocks) * 4u);
+    const uint2*    p2_ptr  = reinterpret_cast<const uint2*>(src_split + static_cast<size_t>(N_mid) * k_qtr + static_cast<size_t>(row) * k_qtr);
+    uint4* raw_u4           = reinterpret_cast<uint4*>(dst_raw + static_cast<size_t>(row) * k_half);
+
+    for (int b = lane; b < k_blocks; b += 8) {
+        raw_u4[b] = bpw1_unpack_block32(p0_ptr[b], p1_ptr[b], p2_ptr[b]);
+    }
+}
+
+// Convert raw MXFP4 slab [E, N_mid, K_lat/2] -> Contiguous Split-Plane in-place (1.5 MiB transient scratch!)
+inline cudaError_t repack_w1_mxfp4_to_split_bitplane_v10(
+    uint8_t* exp_w1_slab,
+    int E,
+    int N_mid = 4096,
+    int K_lat = kBitplaneKLat,
+    cudaStream_t stream = 0) {
+    if (exp_w1_slab == nullptr || E <= 0 || N_mid <= 0 || (K_lat & 255) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t exp_bytes = static_cast<size_t>(N_mid) * static_cast<size_t>(K_lat >> 1);
+    uint8_t* tmp = nullptr;
+    cudaError_t err = cudaMalloc(&tmp, exp_bytes);
+    if (err != cudaSuccess) return err;
+    const int grid = (N_mid + 15) / 16;
+    for (int e = 0; e < E; ++e) {
+        uint8_t* e_ptr = exp_w1_slab + static_cast<size_t>(e) * exp_bytes;
+        k_repack_expert_raw_to_split_v10<<<grid, 128, 0, stream>>>(e_ptr, tmp, N_mid, K_lat);
+        err = cudaMemcpyAsync(e_ptr, tmp, exp_bytes, cudaMemcpyDeviceToDevice, stream);
+        if (err != cudaSuccess) break;
+    }
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    cudaFree(tmp);
+    return err;
+}
+
+// Convert interleaved bit-plane slab -> Contiguous Split-Plane in-place (1.5 MiB transient scratch!)
+inline cudaError_t convert_w1_bitplane_to_split_bitplane_v10(
+    uint8_t* exp_w1_slab,
+    int E,
+    int N_mid = 4096,
+    int K_lat = kBitplaneKLat,
+    cudaStream_t stream = 0) {
+    if (exp_w1_slab == nullptr || E <= 0 || N_mid <= 0 || (K_lat & 255) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t exp_bytes = static_cast<size_t>(N_mid) * static_cast<size_t>(K_lat >> 1);
+    uint8_t* tmp = nullptr;
+    cudaError_t err = cudaMalloc(&tmp, exp_bytes);
+    if (err != cudaSuccess) return err;
+    for (int e = 0; e < E; ++e) {
+        uint8_t* e_ptr = exp_w1_slab + static_cast<size_t>(e) * exp_bytes;
+        k_convert_expert_interleaved_to_split_v10<<<N_mid, 32, 0, stream>>>(e_ptr, tmp, N_mid, K_lat);
+        err = cudaMemcpyAsync(e_ptr, tmp, exp_bytes, cudaMemcpyDeviceToDevice, stream);
+        if (err != cudaSuccess) break;
+    }
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    cudaFree(tmp);
+    return err;
+}
+
+// Exact bijective inverse: Contiguous Split-Plane -> raw MXFP4 byte-for-byte!
+inline cudaError_t unpack_w1_split_bitplane_to_mxfp4_v10(
+    uint8_t* exp_w1_slab,
+    int E,
+    int N_mid = 4096,
+    int K_lat = kBitplaneKLat,
+    cudaStream_t stream = 0) {
+    if (exp_w1_slab == nullptr || E <= 0 || N_mid <= 0 || (K_lat & 255) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t exp_bytes = static_cast<size_t>(N_mid) * static_cast<size_t>(K_lat >> 1);
+    uint8_t* tmp = nullptr;
+    cudaError_t err = cudaMalloc(&tmp, exp_bytes);
+    if (err != cudaSuccess) return err;
+    const int grid = (N_mid + 15) / 16;
+    for (int e = 0; e < E; ++e) {
+        uint8_t* e_ptr = exp_w1_slab + static_cast<size_t>(e) * exp_bytes;
+        k_unpack_expert_split_to_raw_v10<<<grid, 128, 0, stream>>>(e_ptr, tmp, N_mid, K_lat);
+        err = cudaMemcpyAsync(e_ptr, tmp, exp_bytes, cudaMemcpyDeviceToDevice, stream);
+        if (err != cudaSuccess) break;
+    }
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    cudaFree(tmp);
+    return err;
+}
+
+// Compute tight per-expert `d_n_mid_alive[E]` (rounded up to multiple of 32) from `w1_alive_mask [E, N_mid/32]`
+// (ideal after `permute_moe_layer_v10` sorts dead neurons to the tail -> 0.0000 KL tail-tile truncation!)
+__global__ void __launch_bounds__(128) k_build_n_mid_alive_from_mask_v10(
+    const uint32_t* __restrict__ w1_alive_mask, // [E, N_mid/32]
+    int32_t* __restrict__ d_n_mid_alive,        // [E]
+    int E,
+    int N_mid) {
+    const int e = static_cast<int>(blockIdx.x);
+    if (e >= E) return;
+    const int n_words = N_mid >> 5;
+    const uint32_t* m = w1_alive_mask + static_cast<size_t>(e) * n_words;
+    int max_w = -1;
+    for (int w = threadIdx.x; w < n_words; w += blockDim.x) {
+        if (m[w] != 0u && w > max_w) max_w = w;
+    }
+    __shared__ int s_max[4];
+    for (int off = 16; off > 0; off >>= 1) {
+        const int o = __shfl_xor_sync(0xFFFFFFFFu, max_w, off);
+        if (o > max_w) max_w = o;
+    }
+    if ((threadIdx.x & 31) == 0) s_max[threadIdx.x >> 5] = max_w;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int best = s_max[0];
+        if (s_max[1] > best) best = s_max[1];
+        if (s_max[2] > best) best = s_max[2];
+        if (s_max[3] > best) best = s_max[3];
+        d_n_mid_alive[e] = (best < 0) ? 0 : ((best + 1) << 5);
+    }
+}
+
+inline cudaError_t build_n_mid_alive_from_mask_v10(
+    const uint32_t* w1_alive_mask,
+    int32_t* d_n_mid_alive,
+    int E,
+    int N_mid = 4096,
+    cudaStream_t stream = 0) {
+    if (w1_alive_mask == nullptr || d_n_mid_alive == nullptr || E <= 0 || N_mid <= 0 || (N_mid & 31) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    k_build_n_mid_alive_from_mask_v10<<<E, 128, 0, stream>>>(w1_alive_mask, d_n_mid_alive, E, N_mid);
+    return cudaGetLastError();
+}
+
+// ============================================================================
 // 3. Core Stage 0 / Stage 1 / Stage 2 Block Helpers (0 Register Spills!)
 // ============================================================================
 
@@ -625,9 +912,9 @@ __device__ __forceinline__ float bpw1_reduce8(float v) {
 //             100% bit-exact MXFP4 nibbles, and writing `clamped_relu2 * 0.25f`!
 //     Only 2 barriers per 128 rows | 0 DRAM re-reads of Plane 0+1 | 0 register spills!
 // ============================================================================
-template <bool ENABLE_STAGE0 = false, int TILE_R = 64>
+template <bool ENABLE_STAGE0 = false, int TILE_R = 64, bool SPLIT_PLANE = false>
 __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
-    const uint8_t* const* __restrict__ W1_ptrs,      // [E] bitplane-packed [N_mid, 384]
+    const uint8_t* const* __restrict__ W1_ptrs,      // [E] bitplane-packed [N_mid, 384] (interleaved or split-plane)
     const uint8_t* const* __restrict__ S1_ptrs,      // [E] UE8M0 fallback [N_mid, 24]
     const int32_t* __restrict__ topk_ids,            // [TOP_K]
     const __half*  __restrict__ X_lat_h,             // [768] FP16
@@ -640,12 +927,18 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
     float clamp_scale,                               // Default 16.0f
     const uint64_t* const* __restrict__ S1_s2_ptrs = nullptr,
     const uint32_t* __restrict__ w1_alive_mask     = nullptr,
-    uint64_t* __restrict__ d_skip_stats            = nullptr) { // optional [3]: alive, s0_skip, s1_skip
+    uint64_t* __restrict__ d_skip_stats            = nullptr, // optional [3]: alive, s0_skip, s1_skip
+    const int32_t* __restrict__ d_n_mid_alive      = nullptr, // optional [E] dead-tail truncation
+    uint32_t* __restrict__ d_h_nz_mask_out         = nullptr, // optional [TOP_K, N_mid/32] 1-bit W1->W2 mask
+    uint32_t pdl_mode                              = 0u) {
 
     (void)K_lat;
     static_assert(TILE_R == 64 || TILE_R == 128, "TILE_R must be 64 or 128");
     constexpr int WARP_ROWS    = TILE_R / 4;     // 16 (TILE_R=64) or 32 (TILE_R=128)
     constexpr int WARP_BATCHES = WARP_ROWS / 8;  //  2 (TILE_R=64) or  4 (TILE_R=128)
+    constexpr int TILE_KG      = TILE_R >> 5;    //  2 (TILE_R=64) or  4 (TILE_R=128)
+
+    bpw1_pdl_wait(pdl_mode);
 
     const int tid    = threadIdx.x;
     const int warp   = tid >> 5;   // 0..3
@@ -665,12 +958,14 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
     __shared__ uint4    s_p01[TILE_R][12];      // 12 KiB (64) or 24 KiB (128): Plane 0+1 for entire tile!
     __shared__ uint8_t  s_surv_loc[TILE_R];     // 64..128 B: surviving local row index in [0..TILE_R-1]
     __shared__ uint32_t s_n_surv;
+    __shared__ uint32_t s_nz_mask[TILE_KG];     // 8..16 B: 1-bit W1->W2 active mask
 
+    // Coherent X_lat_h load (mandatory after pdl_wait on sm_121a!)
     const uint4* x8 = reinterpret_cast<const uint4*>(X_lat_h);
     if (tid < 96) {
         const int blk = tid >> 2;
         const int sub = tid & 3;
-        const uint4 xv = chonk::kernels::ld_nc_u4(x8 + tid);
+        const uint4 xv = bpw1_ld_coh_u4(x8 + tid);
         sX[sub][blk] = xv;
         float asum = bpw1_sum_abs_x8(xv);
         const uint32_t m4 = 0xFu << (tid & 28);
@@ -686,6 +981,10 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
     const int b0 = lane;
     const int b1 = lane + 8;
     const int b2 = lane + 16;
+    // Phase-2 coalesced uint4 (128B) + uint2 (64B) block indices:
+    const int pb0 = lane << 1;
+    const int pb1 = pb0 + 1;
+    const int pb2 = 16 + lane;
 
     const int dr0 = (wlane     ) / 12, u0 = (wlane     ) - dr0 * 12;
     const int dr1 = (wlane + 32) / 12, u1 = (wlane + 32) - dr1 * 12;
@@ -700,34 +999,49 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
     const float base_err2 = ENABLE_STAGE0 ? (c_b_scale * sXAbsSum[b2]) : sXAbsSum[b2];
 
     const int slot      = static_cast<int>(blockIdx.y);
-    const int exp_id    = topk_ids[slot];
+    const int exp_id    = bpw1_ld_coh_i32(topk_ids + slot);
     const int n_tiles   = (N_mid + TILE_R - 1) / TILE_R;
+    const int KG        = N_mid >> 5;
     __half*   h_out     = H_mid_h + static_cast<size_t>(slot) * static_cast<size_t>(N_mid);
+    const int n_alive   = (exp_id >= 0 && d_n_mid_alive != nullptr)
+        ? min(N_mid, max(0, __ldg(d_n_mid_alive + exp_id))) : N_mid;
 
     for (int t_idx = static_cast<int>(blockIdx.x); t_idx < n_tiles; t_idx += static_cast<int>(gridDim.x)) {
         const int tile_row0 = t_idx * TILE_R;
         const int tile_end  = (tile_row0 + TILE_R < N_mid) ? (tile_row0 + TILE_R) : N_mid;
 
-        if (exp_id < 0) {
+        if (exp_id < 0 || tile_row0 >= n_alive) {
             for (int r = tile_row0 + tid; r < tile_end; r += 128) h_out[r] = __float2half_rn(0.0f);
+            if (d_h_nz_mask_out != nullptr && tid < TILE_KG) {
+                const int kg = (tile_row0 >> 5) + tid;
+                if (kg < KG) d_h_nz_mask_out[static_cast<size_t>(slot) * KG + kg] = 0u;
+            }
             continue;
         }
 
+        const int active_end = (tile_end < n_alive) ? tile_end : n_alive;
         if (tid == 0) s_n_surv = 0u;
+        if (d_h_nz_mask_out != nullptr && tid < TILE_KG) s_nz_mask[tid] = 0u;
         __syncthreads();
 
         const uint8_t*  w_base    = W1_ptrs[exp_id];
         const uint4*    w_u4_base = reinterpret_cast<const uint4*>(w_base);
+        const uint8_t*  p2_slab   = SPLIT_PLANE ? (w_base + static_cast<size_t>(N_mid) * 192u) : w_base;
         const uint8_t*  s_base    = S1_ptrs[exp_id];
         const uint64_t* s2_base   = (S1_s2_ptrs != nullptr) ? S1_s2_ptrs[exp_id] : nullptr;
         const uint32_t* alive_e   = (w1_alive_mask != nullptr)
             ? (w1_alive_mask + static_cast<size_t>(exp_id) * (N_mid >> 5)) : nullptr;
 
+        // Zero any dead tail inside a partial boundary tile
+        if (active_end < tile_end) {
+            for (int r = active_end + tid; r < tile_end; r += 128) h_out[r] = __float2half_rn(0.0f);
+        }
+
         // ---- PHASE 1: Zero-Divergence Plane 0+1 Load & Screen across ALL TILE_R rows ----
         for (int wb = 0; wb < WARP_BATCHES; ++wb) {
             const int loc_r0 = warp * WARP_ROWS + (wb << 3);
             const int w_row0 = tile_row0 + loc_r0;
-            if (w_row0 >= tile_end) break;
+            if (w_row0 >= active_end) break;
 
             uint32_t alive8 = 0xFFu;
             if (alive_e != nullptr) {
@@ -737,16 +1051,31 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
 
             if constexpr (!ENABLE_STAGE0) {
                 if (alive8 != 0u) {
-                    const uint4* w_warp_u4 = w_u4_base + static_cast<size_t>(w_row0) * 24u;
                     uint4* dst_u4 = &s_p01[loc_r0][0];
-                    if (w_row0 + 7 < tile_end) {
-                        dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + off0, l2_pol);
-                        dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + off1, l2_pol);
-                        dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + off2, l2_pol);
+                    if constexpr (SPLIT_PLANE) {
+                        // 8 rows x 192 B = 1,536 B = 3 PURE CONTIGUOUS 512B LDG.128 bursts!
+                        const uint4* w_warp_u4 = w_u4_base + static_cast<size_t>(w_row0) * 12u;
+                        if (w_row0 + 7 < active_end) {
+                            dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + wlane,      l2_pol);
+                            dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + wlane + 32, l2_pol);
+                            dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + wlane + 64, l2_pol);
+                        } else {
+                            const int max_u4 = (active_end - w_row0) * 12;
+                            if (wlane      < max_u4) dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + wlane,      l2_pol);
+                            if (wlane + 32 < max_u4) dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + wlane + 32, l2_pol);
+                            if (wlane + 64 < max_u4) dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + wlane + 64, l2_pol);
+                        }
                     } else {
-                        if (w_row0 + dr0 < tile_end) dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + off0, l2_pol);
-                        if (w_row0 + dr1 < tile_end) dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + off1, l2_pol);
-                        if (w_row0 + dr2 < tile_end) dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + off2, l2_pol);
+                        const uint4* w_warp_u4 = w_u4_base + static_cast<size_t>(w_row0) * 24u;
+                        if (w_row0 + 7 < active_end) {
+                            dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + off0, l2_pol);
+                            dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + off1, l2_pol);
+                            dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + off2, l2_pol);
+                        } else {
+                            if (w_row0 + dr0 < active_end) dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + off0, l2_pol);
+                            if (w_row0 + dr1 < active_end) dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + off1, l2_pol);
+                            if (w_row0 + dr2 < active_end) dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + off2, l2_pol);
+                        }
                     }
                 }
                 __syncwarp();
@@ -757,7 +1086,7 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
                 const int dr    = (sub << 2) + g_in_w;
                 const int loc_r = loc_r0 + dr;
                 const int row   = w_row0 + dr;
-                const bool valid = (row < tile_end);
+                const bool valid = (row < active_end);
                 const bool alive = valid && (((alive8 >> dr) & 1u) != 0u);
 
                 bool surv = false;
@@ -772,7 +1101,7 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
 
                     uint32_t p0_0, p0_1, p0_2, p1_0 = 0, p1_1 = 0, p1_2 = 0;
                     if constexpr (ENABLE_STAGE0) {
-                        const uint8_t*  w_row  = w_base + static_cast<size_t>(row) * 384u;
+                        const uint8_t*  w_row  = w_base + static_cast<size_t>(row) * (SPLIT_PLANE ? 192u : 384u);
                         const uint32_t* p0_ptr = reinterpret_cast<const uint32_t*>(w_row);
                         const uint32_t* p1_ptr = reinterpret_cast<const uint32_t*>(w_row + 96u);
                         p0_0 = bpw1_ld_evict_u32(p0_ptr + b0, l2_pol);
@@ -851,44 +1180,84 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
         __syncthreads();
         const int n_surv = static_cast<int>(s_n_surv);
 
-        // ---- PHASE 2: 100% Warp-Coherent Survivors Only (ZERO inner barriers, ZERO p0/p1 DRAM!) ----
-        for (int idx = grp; idx < n_surv; idx += 16) {
-            const int      loc_r = static_cast<int>(s_surv_loc[idx]);
-            const int      s_row = tile_row0 + loc_r;
-            const uint64_t s_s2w = (s2_base != nullptr) ? chonk::kernels::ld_nc_u64(s2_base + s_row) : (1ULL << 56);
+        // ---- PHASE 2: 2-Stage Software-Pipelined uint4 (128B) + uint2 (64B) Survivor Loads ----
+        auto p2_row_ptr = [&](int s_row) -> const uint8_t* {
+            if constexpr (SPLIT_PLANE) {
+                return p2_slab + static_cast<size_t>(s_row) * 192u;
+            } else {
+                return w_base + static_cast<size_t>(s_row) * 384u + 192u;
+            }
+        };
 
-            // Load ONLY Plane 2 (192 B = 3 x coalesced u64) from DRAM!
-            const uint2* p2_ptr = reinterpret_cast<const uint2*>(
-                w_base + static_cast<size_t>(s_row) * 384u + 192u);
-            const uint2 p2_0 = bpw1_ld_evict_u64(p2_ptr + b0, l2_pol);
-            const uint2 p2_1 = bpw1_ld_evict_u64(p2_ptr + b1, l2_pol);
-            const uint2 p2_2 = bpw1_ld_evict_u64(p2_ptr + b2, l2_pol);
+        if (grp < n_surv) {
+            int      cur_loc = static_cast<int>(s_surv_loc[grp]);
+            int      cur_row = tile_row0 + cur_loc;
+            uint64_t cur_s2w = (s2_base != nullptr) ? chonk::kernels::ld_nc_u64(s2_base + cur_row) : (1ULL << 56);
+            const uint8_t* p2r0 = p2_row_ptr(cur_row);
+            uint4 cur_p2_01 = bpw1_ld_evict_u4(reinterpret_cast<const uint4*>(p2r0) + lane, l2_pol);
+            uint2 cur_p2_2  = bpw1_ld_evict_u64(reinterpret_cast<const uint2*>(p2r0) + 16 + lane, l2_pol);
 
-            // Read Plane 0+1 straight from s_p01[loc_r] in SMEM (0 DRAM!)
-            const uint32_t* sp = reinterpret_cast<const uint32_t*>(&s_p01[loc_r][0]);
-            const uint32_t sp0_0 = sp[b0];
-            const uint32_t sp0_1 = sp[b1];
-            const uint32_t sp0_2 = sp[b2];
-            const uint32_t sp1_0 = sp[24 + b0];
-            const uint32_t sp1_1 = sp[24 + b1];
-            const uint32_t sp1_2 = sp[24 + b2];
+            for (int idx = grp; idx < n_surv; idx += 16) {
+                int      nxt_loc = 0;
+                int      nxt_row = 0;
+                uint64_t nxt_s2w = 0ULL;
+                uint4    nxt_p2_01 = make_uint4(0u, 0u, 0u, 0u);
+                uint2    nxt_p2_2  = make_uint2(0u, 0u);
+                if (idx + 16 < n_surv) {
+                    nxt_loc = static_cast<int>(s_surv_loc[idx + 16]);
+                    nxt_row = tile_row0 + nxt_loc;
+                    nxt_s2w = (s2_base != nullptr) ? chonk::kernels::ld_nc_u64(s2_base + nxt_row) : (1ULL << 56);
+                    const uint8_t* p2rn = p2_row_ptr(nxt_row);
+                    nxt_p2_01 = bpw1_ld_evict_u4(reinterpret_cast<const uint4*>(p2rn) + lane, l2_pol);
+                    nxt_p2_2  = bpw1_ld_evict_u64(reinterpret_cast<const uint2*>(p2rn) + 16 + lane, l2_pol);
+                }
 
-            const float ssc0 = chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(s_s2w, s_base, s_row, 24, b0));
-            const float ssc1 = chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(s_s2w, s_base, s_row, 24, b1));
-            const float ssc2 = chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(s_s2w, s_base, s_row, 24, b2));
+                const uint32_t* sp = reinterpret_cast<const uint32_t*>(&s_p01[cur_loc][0]);
+                const uint32_t sp0_0 = sp[pb0];
+                const uint32_t sp0_1 = sp[pb1];
+                const uint32_t sp0_2 = sp[pb2];
+                const uint32_t sp1_0 = sp[24 + pb0];
+                const uint32_t sp1_1 = sp[24 + pb1];
+                const uint32_t sp1_2 = sp[24 + pb2];
 
-            float acc = 0.0f;
-            bpw1_stage2_blk_1tok(sp0_0, sp1_0, p2_0, ssc0, sX, b0, acc);
-            bpw1_stage2_blk_1tok(sp0_1, sp1_1, p2_1, ssc1, sX, b1, acc);
-            bpw1_stage2_blk_1tok(sp0_2, sp1_2, p2_2, ssc2, sX, b2, acc);
-            acc = bpw1_reduce8(acc);
+                const float ssc0 = chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb0));
+                const float ssc1 = chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb1));
+                const float ssc2 = chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb2));
 
-            if (lane == 0) {
-                const float h = chonk::kernels::clamped_relu2(acc, clamp_scale);
-                h_out[s_row] = __float2half_rn(h * 0.25f);
+                float acc = 0.0f;
+                bpw1_stage2_blk_1tok(sp0_0, sp1_0, make_uint2(cur_p2_01.x, cur_p2_01.y), ssc0, sX, pb0, acc);
+                bpw1_stage2_blk_1tok(sp0_1, sp1_1, make_uint2(cur_p2_01.z, cur_p2_01.w), ssc1, sX, pb1, acc);
+                bpw1_stage2_blk_1tok(sp0_2, sp1_2, cur_p2_2,                           ssc2, sX, pb2, acc);
+                acc = bpw1_reduce8(acc);
+
+                if (lane == 0) {
+                    const float h = chonk::kernels::clamped_relu2(acc, clamp_scale);
+                    const __half hv = __float2half_rn(h * 0.25f);
+                    h_out[cur_row] = hv;
+                    if (d_h_nz_mask_out != nullptr) {
+                        if ((*reinterpret_cast<const uint16_t*>(&hv) & 0x7FFFu) != 0u) {
+                            atomicOr(&s_nz_mask[cur_loc >> 5], 1u << (cur_loc & 31));
+                        }
+                    }
+                }
+
+                cur_loc   = nxt_loc;
+                cur_row   = nxt_row;
+                cur_s2w   = nxt_s2w;
+                cur_p2_01 = nxt_p2_01;
+                cur_p2_2  = nxt_p2_2;
+            }
+        }
+
+        if (d_h_nz_mask_out != nullptr) {
+            __syncthreads();
+            if (tid < TILE_KG) {
+                const int kg = (tile_row0 >> 5) + tid;
+                if (kg < KG) d_h_nz_mask_out[static_cast<size_t>(slot) * KG + kg] = s_nz_mask[tid];
             }
         }
     }
+    bpw1_pdl_launch_dep(pdl_mode);
 }
 
 // ============================================================================
@@ -896,19 +1265,14 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
 //     Supports BOTH:
 //       - USE_LIST_DEDUP=false (M=1..8):  d_unique_mask (u8) + d_unique_slot [U * slot_stride]
 //       - USE_LIST_DEDUP=true  (M=1..12): d_u_cnt + d_u_toks + d_u_slots [U * slot_stride]
-//     Wave 2B-1 Architecture:
-//       - LPT expert ordering up to U <= 96 (heavy multi-token experts first!)
-//       - TRUE 2-Phase Tiled (`s_p01[TILE_R][12]` = 12 KiB for 64, 24 KiB for 128):
-//         * Phase 1: 4 warps stream TILE_R rows of Plane 0+1 via 128-bit `uint4` bursts
-//                    (ZERO `__syncthreads()` during entire Phase 1!), screen all active
-//                    tokens with unrolled fused-score Stage 1 (dedicated cnt==1 & cnt==2
-//                    fast paths), and compact ONLY 1-byte `loc_r` into `s_surv_loc`!
-//         * Phase 2: Single `__syncthreads()`, then ALL 16 groups stream continuously over
-//                    `idx = grp; idx < n_surv; idx += 16` loading ONLY Plane 2 (3 x u64),
-//                    reading Plane 0+1 from `s_p01[loc_r]` (0 DRAM!), ZERO inner barriers!
-//     Persistent 1D grid | 2 barriers/tile | 0 DRAM re-reads | 0 register spills!
+//     Wave 5A Upgrades:
+//       - Contiguous Split-Plane (`SPLIT_PLANE=true`) 3 x 512B contiguous Phase-1 bursts
+//       - 2-stage software-pipelined Phase-2 `uint4` (128B) + `uint2` (64B) loads!
+//       - Optional `d_n_mid_alive` dead-tail truncation (`0.0000 KL`!)
+//       - Optional `d_h_nz_mask_out` 1-bit `W1->W2` active mask handoff!
+//       - Real SM121 PDL (`bpw1_launch_pdl` + coherent post-`pdl_wait` loads!)
 // ============================================================================
-template <int MAX_M, bool USE_LIST_DEDUP = false, bool ENABLE_STAGE0 = false, int TILE_R = 64>
+template <int MAX_M, bool USE_LIST_DEDUP = false, bool ENABLE_STAGE0 = false, int TILE_R = 64, bool SPLIT_PLANE = false>
 __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
     const uint8_t* const* __restrict__ W1_ptrs,      // [E] bitplane-packed [N_mid, 384]
     const uint8_t* const* __restrict__ S1_ptrs,      // [E] UE8M0 fallback [N_mid, 24]
@@ -931,15 +1295,24 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
     float clamp_scale,
     const uint64_t* const* __restrict__ S1_s2_ptrs = nullptr,
     const uint32_t* __restrict__ w1_alive_mask     = nullptr,
-    uint64_t* __restrict__ d_skip_stats            = nullptr) {
+    uint64_t* __restrict__ d_skip_stats            = nullptr,
+    const int32_t* __restrict__ d_n_mid_alive      = nullptr,
+    uint32_t* __restrict__ d_h_nz_mask_out         = nullptr,
+    uint32_t pdl_mode                              = 0u) {
 
     (void)K_lat;
     static_assert(TILE_R == 64 || TILE_R == 128, "TILE_R must be 64 or 128");
     constexpr int WARP_ROWS    = TILE_R / 4;
     constexpr int WARP_BATCHES = WARP_ROWS / 8;
+    constexpr int TILE_KG      = TILE_R >> 5;
 
-    const int U = *d_num_unique;
-    if (U <= 0) return;
+    bpw1_pdl_wait(pdl_mode);
+
+    const int U = bpw1_ld_coh_i32(d_num_unique);
+    if (U <= 0) {
+        bpw1_pdl_launch_dep(pdl_mode);
+        return;
+    }
 
     const int tid    = threadIdx.x;
     const int warp   = tid >> 5;   // 0..3
@@ -962,10 +1335,10 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
         if (tid < U) {
             uint8_t c_val;
             if constexpr (USE_LIST_DEDUP) {
-                int cv = d_u_cnt[tid];
+                int cv = bpw1_ld_coh_i32(d_u_cnt + tid);
                 c_val = static_cast<uint8_t>((cv > MAX_M) ? MAX_M : ((cv < 0) ? 0 : cv));
             } else {
-                c_val = static_cast<uint8_t>(__popc(static_cast<uint32_t>(d_unique_mask[tid])));
+                c_val = static_cast<uint8_t>(__popc(static_cast<uint32_t>(bpw1_ld_coh_u8(d_unique_mask + tid))));
             }
             s_cnt_lpt[tid] = c_val;
         }
@@ -991,6 +1364,7 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
     __shared__ uint4    s_p01[TILE_R][12];      // 12 KiB (64) or 24 KiB (128): Plane 0+1 for entire tile!
     __shared__ uint8_t  s_surv_loc[TILE_R];     // 64..128 B
     __shared__ uint32_t s_n_surv;
+    __shared__ uint32_t s_nz_mask[MAX_M][TILE_KG]; // <= 96 B: 1-bit W1->W2 active mask
 
     const uint4* x8_all = reinterpret_cast<const uint4*>(X_lat_h);
     const int eff_M = (M_tokens < MAX_M) ? M_tokens : MAX_M;
@@ -999,7 +1373,7 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
         const int blk = tid >> 2;
         const int sub = tid & 3;
         for (int t = 0; t < eff_M; ++t) {
-            const uint4 xv = chonk::kernels::ld_nc_u4(x8_all + static_cast<size_t>(t) * 96u + tid);
+            const uint4 xv = bpw1_ld_coh_u4(x8_all + static_cast<size_t>(t) * 96u + tid);
             sX[t][sub][blk] = xv;
             float asum = bpw1_sum_abs_x8(xv);
             asum += __shfl_xor_sync(0xFFFFFFFFu, asum, 2, 4);
@@ -1017,19 +1391,9 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
     __syncthreads();
 
     const int n_tiles     = (N_mid + TILE_R - 1) / TILE_R;
+    const int KG          = N_mid >> 5;
     const int total_tiles = U * n_tiles;
     const uint64_t l2_pol = chonk::kernels::mxfp4_l2_evict_policy();
-
-    const int b0 = lane;
-    const int b1 = lane + 8;
-    const int b2 = lane + 16;
-
-    const int dr0 = (wlane     ) / 12, u0 = (wlane     ) - dr0 * 12;
-    const int dr1 = (wlane + 32) / 12, u1 = (wlane + 32) - dr1 * 12;
-    const int dr2 = (wlane + 64) / 12, u2 = (wlane + 64) - dr2 * 12;
-    const int off0 = dr0 * 24 + u0;
-    const int off1 = dr1 * 24 + u1;
-    const int off2 = dr2 * 24 + u2;
     const uint32_t lower_leader_mask = (1u << (tid & 24)) - 1u;
 
     int prev_u = -1;
@@ -1039,33 +1403,36 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
         const int tile_idx = tile - u_ord * n_tiles;
         const int u        = use_lpt ? static_cast<int>(s_u_order[u_ord]) : u_ord;
 
-        // CTA-uniform metadata refresh + s_n_surv reset
+        // CTA-uniform metadata refresh + s_n_surv / s_nz_mask reset
         __syncthreads();
         if (tid == 0) {
             if (u != prev_u) {
-                s_exp_id = d_unique_exp[u];
+                s_exp_id = bpw1_ld_coh_i32(d_unique_exp + u);
                 if constexpr (USE_LIST_DEDUP) {
-                    int c = d_u_cnt[u];
+                    int c = bpw1_ld_coh_i32(d_u_cnt + u);
                     if (c > MAX_M) c = MAX_M;
                     for (int i = 0; i < c; ++i) {
-                        s_act_toks[i]  = d_u_toks[u * slot_stride + i];
-                        s_act_slots[i] = d_u_slots[u * slot_stride + i];
+                        s_act_toks[i]  = bpw1_ld_coh_i32(d_u_toks  + u * slot_stride + i);
+                        s_act_slots[i] = bpw1_ld_coh_i32(d_u_slots + u * slot_stride + i);
                     }
                     s_cnt = c;
                 } else {
                     int c = 0;
-                    uint32_t mm = static_cast<uint32_t>(d_unique_mask[u]);
+                    uint32_t mm = static_cast<uint32_t>(bpw1_ld_coh_u8(d_unique_mask + u));
                     while (mm != 0u && c < MAX_M) {
                         const int t = __ffs(static_cast<int>(mm)) - 1;
                         mm &= (mm - 1u);
                         s_act_toks[c]  = t;
-                        s_act_slots[c] = d_unique_slot[u * slot_stride + t];
+                        s_act_slots[c] = bpw1_ld_coh_i32(d_unique_slot + u * slot_stride + t);
                         ++c;
                     }
                     s_cnt = c;
                 }
             }
             s_n_surv = 0u;
+        }
+        if (d_h_nz_mask_out != nullptr && tid < MAX_M * TILE_KG) {
+            s_nz_mask[tid / TILE_KG][tid % TILE_KG] = 0u;
         }
         __syncthreads();
         prev_u = u;
@@ -1076,8 +1443,33 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
         if (tile_row0 >= N_mid || exp_id < 0 || cnt <= 0) continue;
         const int tile_end  = (tile_row0 + TILE_R < N_mid) ? (tile_row0 + TILE_R) : N_mid;
 
+        const int n_alive = (d_n_mid_alive != nullptr)
+            ? min(N_mid, max(0, __ldg(d_n_mid_alive + exp_id))) : N_mid;
+
+        // Fast Dead-Neuron Tail Tile Truncation (0 weight/scale DRAM reads, 0.0000 KL!)
+        if (tile_row0 >= n_alive) {
+            for (int c = 0; c < cnt; ++c) {
+                __half* h_c = H_mid_h + static_cast<size_t>(s_act_slots[c]) * static_cast<size_t>(N_mid);
+                for (int r = tile_row0 + tid; r < tile_end; r += 128) h_c[r] = __float2half_rn(0.0f);
+            }
+            if (d_h_nz_mask_out != nullptr && tid < cnt * TILE_KG) {
+                const int c  = tid / TILE_KG;
+                const int kw = tid - c * TILE_KG;
+                const int kg = (tile_row0 >> 5) + kw;
+                if (kg < KG) d_h_nz_mask_out[static_cast<size_t>(s_act_slots[c]) * KG + kg] = 0u;
+            }
+            continue;
+        }
+
+        const int active_end = (tile_end < n_alive) ? tile_end : n_alive;
+        if (active_end < tile_end) {
+            for (int c = 0; c < cnt; ++c) {
+                __half* h_c = H_mid_h + static_cast<size_t>(s_act_slots[c]) * static_cast<size_t>(N_mid);
+                for (int r = active_end + tid; r < tile_end; r += 128) h_c[r] = __float2half_rn(0.0f);
+            }
+        }
+
         const uint8_t*  w_base    = W1_ptrs[exp_id];
-        const uint4*    w_u4_base = reinterpret_cast<const uint4*>(w_base);
         const uint8_t*  s_base    = S1_ptrs[exp_id];
         const uint64_t* s2_base   = (S1_s2_ptrs != nullptr) ? S1_s2_ptrs[exp_id] : nullptr;
         const uint32_t* alive_e   = (w1_alive_mask != nullptr)
@@ -1092,7 +1484,7 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
         for (int wb = 0; wb < WARP_BATCHES; ++wb) {
             const int loc_r0 = warp * WARP_ROWS + (wb << 3);
             const int w_row0 = tile_row0 + loc_r0;
-            if (w_row0 >= tile_end) break;
+            if (w_row0 >= active_end) break;
 
             uint32_t alive8 = 0xFFu;
             if (alive_e != nullptr) {
@@ -1102,27 +1494,49 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
 
             if constexpr (!ENABLE_STAGE0) {
                 if (alive8 != 0u) {
-                    const uint4* w_warp_u4 = w_u4_base + static_cast<size_t>(w_row0) * 24u;
+                    const uint4* w_u4_base = reinterpret_cast<const uint4*>(w_base);
                     uint4* dst_u4 = &s_p01[loc_r0][0];
-                    if (w_row0 + 7 < tile_end) {
-                        dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + off0, l2_pol);
-                        dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + off1, l2_pol);
-                        dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + off2, l2_pol);
+                    if constexpr (SPLIT_PLANE) {
+                        const uint4* w_warp_u4 = w_u4_base + static_cast<size_t>(w_row0) * 12u;
+                        if (w_row0 + 7 < active_end) {
+                            dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + wlane,      l2_pol);
+                            dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + wlane + 32, l2_pol);
+                            dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + wlane + 64, l2_pol);
+                        } else {
+                            const int max_u4 = (active_end - w_row0) * 12;
+                            if (wlane      < max_u4) dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + wlane,      l2_pol);
+                            if (wlane + 32 < max_u4) dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + wlane + 32, l2_pol);
+                            if (wlane + 64 < max_u4) dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + wlane + 64, l2_pol);
+                        }
                     } else {
-                        if (w_row0 + dr0 < tile_end) dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + off0, l2_pol);
-                        if (w_row0 + dr1 < tile_end) dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + off1, l2_pol);
-                        if (w_row0 + dr2 < tile_end) dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + off2, l2_pol);
+                        const int dr0 = (wlane     ) / 12, u0 = (wlane     ) - dr0 * 12;
+                        const int dr1 = (wlane + 32) / 12, u1 = (wlane + 32) - dr1 * 12;
+                        const int dr2 = (wlane + 64) / 12, u2 = (wlane + 64) - dr2 * 12;
+                        const uint4* w_warp_u4 = w_u4_base + static_cast<size_t>(w_row0) * 24u;
+                        if (w_row0 + 7 < active_end) {
+                            dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + dr0 * 24 + u0, l2_pol);
+                            dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + dr1 * 24 + u1, l2_pol);
+                            dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + dr2 * 24 + u2, l2_pol);
+                        } else {
+                            if (w_row0 + dr0 < active_end) dst_u4[wlane]      = bpw1_ld_evict_u4(w_warp_u4 + dr0 * 24 + u0, l2_pol);
+                            if (w_row0 + dr1 < active_end) dst_u4[wlane + 32] = bpw1_ld_evict_u4(w_warp_u4 + dr1 * 24 + u1, l2_pol);
+                            if (w_row0 + dr2 < active_end) dst_u4[wlane + 64] = bpw1_ld_evict_u4(w_warp_u4 + dr2 * 24 + u2, l2_pol);
+                        }
                     }
                 }
                 __syncwarp();
             }
+
+            const int b0 = lane;
+            const int b1 = lane + 8;
+            const int b2 = lane + 16;
 
 #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
                 const int dr    = (sub << 2) + g_in_w;
                 const int loc_r = loc_r0 + dr;
                 const int row   = w_row0 + dr;
-                const bool valid = (row < tile_end);
+                const bool valid = (row < active_end);
                 const bool alive = valid && (((alive8 >> dr) & 1u) != 0u);
 
                 bool surv = false;
@@ -1137,7 +1551,7 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
 
                     uint32_t p0_0, p0_1, p0_2, p1_0 = 0, p1_1 = 0, p1_2 = 0;
                     if constexpr (ENABLE_STAGE0) {
-                        const uint8_t*  w_row  = w_base + static_cast<size_t>(row) * 384u;
+                        const uint8_t*  w_row  = w_base + static_cast<size_t>(row) * (SPLIT_PLANE ? 192u : 384u);
                         const uint32_t* p0_ptr = reinterpret_cast<const uint32_t*>(w_row);
                         const uint32_t* p1_ptr = reinterpret_cast<const uint32_t*>(w_row + 96u);
                         p0_0 = bpw1_ld_evict_u32(p0_ptr + b0, l2_pol);
@@ -1284,91 +1698,126 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
         __syncthreads();
         const int n_surv = static_cast<int>(s_n_surv);
 
-        // ---- PHASE 2: 100% Warp-Coherent Survivors Only (ZERO inner barriers, ZERO p0/p1 DRAM!) ----
-        for (int idx = grp; idx < n_surv; idx += 16) {
-            const int      loc_r = static_cast<int>(s_surv_loc[idx]);
-            const int      s_row = tile_row0 + loc_r;
-            const uint64_t s_s2w = (s2_base != nullptr) ? chonk::kernels::ld_nc_u64(s2_base + s_row) : (1ULL << 56);
-
-            // Load ONLY Plane 2 (192 B = 3 x coalesced u64) from DRAM!
-            const uint2* p2_ptr = reinterpret_cast<const uint2*>(
-                w_base + static_cast<size_t>(s_row) * 384u + 192u);
-            const uint2 p2_0 = bpw1_ld_evict_u64(p2_ptr + b0, l2_pol);
-            const uint2 p2_1 = bpw1_ld_evict_u64(p2_ptr + b1, l2_pol);
-            const uint2 p2_2 = bpw1_ld_evict_u64(p2_ptr + b2, l2_pol);
-
-            // Read Plane 0+1 straight from s_p01[loc_r] in SMEM (0 DRAM!)
-            const uint32_t* sp = reinterpret_cast<const uint32_t*>(&s_p01[loc_r][0]);
-            const uint32_t sp0_0 = sp[b0];
-            const uint32_t sp0_1 = sp[b1];
-            const uint32_t sp0_2 = sp[b2];
-            const uint32_t sp1_0 = sp[24 + b0];
-            const uint32_t sp1_1 = sp[24 + b1];
-            const uint32_t sp1_2 = sp[24 + b2];
-
-            const float ssc0 = chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(s_s2w, s_base, s_row, 24, b0));
-            const float ssc1 = chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(s_s2w, s_base, s_row, 24, b1));
-            const float ssc2 = chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(s_s2w, s_base, s_row, 24, b2));
-
-            if (cnt == 1) {
-                float a0 = 0.0f;
-                bpw1_stage2_blk_1tok(sp0_0, sp1_0, p2_0, ssc0, sX[t0_fast], b0, a0);
-                bpw1_stage2_blk_1tok(sp0_1, sp1_1, p2_1, ssc1, sX[t0_fast], b1, a0);
-                bpw1_stage2_blk_1tok(sp0_2, sp1_2, p2_2, ssc2, sX[t0_fast], b2, a0);
-                a0 = bpw1_reduce8(a0);
-                if (lane == 0) {
-                    const float h0 = chonk::kernels::clamped_relu2(a0, clamp_scale);
-                    H_mid_h[static_cast<size_t>(s0_fast) * static_cast<size_t>(N_mid) + s_row] = __float2half_rn(h0 * 0.25f);
-                }
-            } else if (cnt == 2) {
-                float a0 = 0.0f, a1 = 0.0f;
-                bpw1_stage2_blk_2tok<MAX_M>(sp0_0, sp1_0, p2_0, ssc0, sX, b0, t0_fast, t1_fast, a0, a1);
-                bpw1_stage2_blk_2tok<MAX_M>(sp0_1, sp1_1, p2_1, ssc1, sX, b1, t0_fast, t1_fast, a0, a1);
-                bpw1_stage2_blk_2tok<MAX_M>(sp0_2, sp1_2, p2_2, ssc2, sX, b2, t0_fast, t1_fast, a0, a1);
-                a0 = bpw1_reduce8(a0);
-                a1 = bpw1_reduce8(a1);
-                if (lane == 0) {
-                    H_mid_h[static_cast<size_t>(s0_fast) * static_cast<size_t>(N_mid) + s_row] =
-                        __float2half_rn(chonk::kernels::clamped_relu2(a0, clamp_scale) * 0.25f);
-                    H_mid_h[static_cast<size_t>(s1_fast) * static_cast<size_t>(N_mid) + s_row] =
-                        __float2half_rn(chonk::kernels::clamped_relu2(a1, clamp_scale) * 0.25f);
-                }
+        // ---- PHASE 2: Zero-Spill 2-Stage Software-Pipelined uint4 (128B) + uint2 (64B) Loads ----
+        auto p2_row_ptr = [&](int s_row) -> const uint8_t* {
+            if constexpr (SPLIT_PLANE) {
+                return w_base + (static_cast<size_t>(N_mid) + static_cast<size_t>(s_row)) * 192u;
             } else {
-                for (int bi = 0; bi < cnt; bi += 2) {
-                    const int t0 = s_act_toks[bi];
-                    if (bi + 1 < cnt) {
-                        const int t1 = s_act_toks[bi + 1];
-                        float a0 = 0.0f, a1 = 0.0f;
-                        bpw1_stage2_blk_2tok<MAX_M>(sp0_0, sp1_0, p2_0, ssc0, sX, b0, t0, t1, a0, a1);
-                        bpw1_stage2_blk_2tok<MAX_M>(sp0_1, sp1_1, p2_1, ssc1, sX, b1, t0, t1, a0, a1);
-                        bpw1_stage2_blk_2tok<MAX_M>(sp0_2, sp1_2, p2_2, ssc2, sX, b2, t0, t1, a0, a1);
-                        a0 = bpw1_reduce8(a0);
-                        a1 = bpw1_reduce8(a1);
-                        if (lane == 0) {
-                            H_mid_h[static_cast<size_t>(s_act_slots[bi]) * static_cast<size_t>(N_mid) + s_row] =
-                                __float2half_rn(chonk::kernels::clamped_relu2(a0, clamp_scale) * 0.25f);
-                            H_mid_h[static_cast<size_t>(s_act_slots[bi + 1]) * static_cast<size_t>(N_mid) + s_row] =
-                                __float2half_rn(chonk::kernels::clamped_relu2(a1, clamp_scale) * 0.25f);
-                        }
-                    } else {
-                        float a0 = 0.0f;
-                        bpw1_stage2_blk_1tok(sp0_0, sp1_0, p2_0, ssc0, sX[t0], b0, a0);
-                        bpw1_stage2_blk_1tok(sp0_1, sp1_1, p2_1, ssc1, sX[t0], b1, a0);
-                        bpw1_stage2_blk_1tok(sp0_2, sp1_2, p2_2, ssc2, sX[t0], b2, a0);
-                        a0 = bpw1_reduce8(a0);
-                        if (lane == 0) {
-                            H_mid_h[static_cast<size_t>(s_act_slots[bi]) * static_cast<size_t>(N_mid) + s_row] =
-                                __float2half_rn(chonk::kernels::clamped_relu2(a0, clamp_scale) * 0.25f);
+                return w_base + static_cast<size_t>(s_row) * 384u + 192u;
+            }
+        };
+
+        auto emit_h_and_mask = [&](int c_idx, int slot_i, int s_row, int loc_r, float a_val) {
+            const __half hv = __float2half_rn(chonk::kernels::clamped_relu2(a_val, clamp_scale) * 0.25f);
+            H_mid_h[static_cast<size_t>(slot_i) * static_cast<size_t>(N_mid) + s_row] = hv;
+            if (d_h_nz_mask_out != nullptr) {
+                if ((*reinterpret_cast<const uint16_t*>(&hv) & 0x7FFFu) != 0u) {
+                    atomicOr(&s_nz_mask[c_idx][loc_r >> 5], 1u << (loc_r & 31));
+                }
+            }
+        };
+
+        if (grp < n_surv) {
+            const int pb0 = lane << 1;
+            const int pb1 = pb0 + 1;
+            const int pb2 = 16 + lane;
+
+            const uint8_t* p2r0 = p2_row_ptr(tile_row0 + static_cast<int>(s_surv_loc[grp]));
+            uint4 cur_p2_01 = bpw1_ld_evict_u4(reinterpret_cast<const uint4*>(p2r0) + lane, l2_pol);
+            uint2 cur_p2_2  = bpw1_ld_evict_u64(reinterpret_cast<const uint2*>(p2r0) + 16 + lane, l2_pol);
+
+            for (int idx = grp; idx < n_surv; idx += 16) {
+                // Issue 2-stage prefetch of NEXT survivor's Plane-2 BEFORE computing current survivor!
+                uint4 nxt_p2_01 = make_uint4(0u, 0u, 0u, 0u);
+                uint2 nxt_p2_2  = make_uint2(0u, 0u);
+                if (idx + 16 < n_surv) {
+                    const uint8_t* p2rn = p2_row_ptr(tile_row0 + static_cast<int>(s_surv_loc[idx + 16]));
+                    nxt_p2_01 = bpw1_ld_evict_u4(reinterpret_cast<const uint4*>(p2rn) + lane, l2_pol);
+                    nxt_p2_2  = bpw1_ld_evict_u64(reinterpret_cast<const uint2*>(p2rn) + 16 + lane, l2_pol);
+                }
+
+                const int cur_loc = static_cast<int>(s_surv_loc[idx]);
+                const int cur_row = tile_row0 + cur_loc;
+                const uint64_t cur_s2w = (s2_base != nullptr) ? chonk::kernels::ld_nc_u64(s2_base + cur_row) : (1ULL << 56);
+                const uint32_t* sp = reinterpret_cast<const uint32_t*>(&s_p01[cur_loc][0]);
+
+                if (cnt == 1) {
+                    float a0 = 0.0f;
+                    bpw1_stage2_blk_1tok(sp[pb0], sp[24 + pb0], make_uint2(cur_p2_01.x, cur_p2_01.y),
+                        chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb0)), sX[t0_fast], pb0, a0);
+                    bpw1_stage2_blk_1tok(sp[pb1], sp[24 + pb1], make_uint2(cur_p2_01.z, cur_p2_01.w),
+                        chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb1)), sX[t0_fast], pb1, a0);
+                    bpw1_stage2_blk_1tok(sp[pb2], sp[24 + pb2], cur_p2_2,
+                        chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb2)), sX[t0_fast], pb2, a0);
+                    a0 = bpw1_reduce8(a0);
+                    if (lane == 0) emit_h_and_mask(0, s0_fast, cur_row, cur_loc, a0);
+                } else if (cnt == 2) {
+                    float a0 = 0.0f, a1 = 0.0f;
+                    bpw1_stage2_blk_2tok<MAX_M>(sp[pb0], sp[24 + pb0], make_uint2(cur_p2_01.x, cur_p2_01.y),
+                        chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb0)), sX, pb0, t0_fast, t1_fast, a0, a1);
+                    bpw1_stage2_blk_2tok<MAX_M>(sp[pb1], sp[24 + pb1], make_uint2(cur_p2_01.z, cur_p2_01.w),
+                        chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb1)), sX, pb1, t0_fast, t1_fast, a0, a1);
+                    bpw1_stage2_blk_2tok<MAX_M>(sp[pb2], sp[24 + pb2], cur_p2_2,
+                        chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb2)), sX, pb2, t0_fast, t1_fast, a0, a1);
+                    a0 = bpw1_reduce8(a0);
+                    a1 = bpw1_reduce8(a1);
+                    if (lane == 0) {
+                        emit_h_and_mask(0, s0_fast, cur_row, cur_loc, a0);
+                        emit_h_and_mask(1, s1_fast, cur_row, cur_loc, a1);
+                    }
+                } else {
+                    for (int bi = 0; bi < cnt; bi += 2) {
+                        const int t0 = s_act_toks[bi];
+                        if (bi + 1 < cnt) {
+                            const int t1 = s_act_toks[bi + 1];
+                            float a0 = 0.0f, a1 = 0.0f;
+                            bpw1_stage2_blk_2tok<MAX_M>(sp[pb0], sp[24 + pb0], make_uint2(cur_p2_01.x, cur_p2_01.y),
+                                chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb0)), sX, pb0, t0, t1, a0, a1);
+                            bpw1_stage2_blk_2tok<MAX_M>(sp[pb1], sp[24 + pb1], make_uint2(cur_p2_01.z, cur_p2_01.w),
+                                chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb1)), sX, pb1, t0, t1, a0, a1);
+                            bpw1_stage2_blk_2tok<MAX_M>(sp[pb2], sp[24 + pb2], cur_p2_2,
+                                chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb2)), sX, pb2, t0, t1, a0, a1);
+                            a0 = bpw1_reduce8(a0);
+                            a1 = bpw1_reduce8(a1);
+                            if (lane == 0) {
+                                emit_h_and_mask(bi,     s_act_slots[bi],     cur_row, cur_loc, a0);
+                                emit_h_and_mask(bi + 1, s_act_slots[bi + 1], cur_row, cur_loc, a1);
+                            }
+                        } else {
+                            float a0 = 0.0f;
+                            bpw1_stage2_blk_1tok(sp[pb0], sp[24 + pb0], make_uint2(cur_p2_01.x, cur_p2_01.y),
+                                chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb0)), sX[t0], pb0, a0);
+                            bpw1_stage2_blk_1tok(sp[pb1], sp[24 + pb1], make_uint2(cur_p2_01.z, cur_p2_01.w),
+                                chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb1)), sX[t0], pb1, a0);
+                            bpw1_stage2_blk_1tok(sp[pb2], sp[24 + pb2], cur_p2_2,
+                                chonk::kernels::ue8m0_to_f32(chonk::kernels::decode_mxfp4_s2_w1_byte(cur_s2w, s_base, cur_row, 24, pb2)), sX[t0], pb2, a0);
+                            a0 = bpw1_reduce8(a0);
+                            if (lane == 0) emit_h_and_mask(bi, s_act_slots[bi], cur_row, cur_loc, a0);
                         }
                     }
                 }
+
+                cur_p2_01 = nxt_p2_01;
+                cur_p2_2  = nxt_p2_2;
+            }
+        }
+
+        if (d_h_nz_mask_out != nullptr) {
+            __syncthreads();
+            if (tid < cnt * TILE_KG) {
+                const int c  = tid / TILE_KG;
+                const int kw = tid - c * TILE_KG;
+                const int kg = (tile_row0 >> 5) + kw;
+                if (kg < KG) d_h_nz_mask_out[static_cast<size_t>(s_act_slots[c]) * KG + kg] = s_nz_mask[c][kw];
             }
         }
     }
+    bpw1_pdl_launch_dep(pdl_mode);
 }
 
 // ============================================================================
 // 4c. Clean CUDA-Graph-Safe Host Launchers (M = 1, M = 1..8 Mask, M = 1..12 List)
+//     100% backward-compatible! Wave 5A options appended with safe defaults.
 // ============================================================================
 
 inline cudaError_t launch_moe_w1_bitplane_v10_t1(
@@ -1377,34 +1826,43 @@ inline cudaError_t launch_moe_w1_bitplane_v10_t1(
     const int32_t*         topk_ids,
     const __half*          X_lat_h,
     __half*                H_mid_h,
-    int                    top_k          = 10,
-    int                    N_mid          = 4096,
-    int                    K_lat          = kBitplaneKLat,
-    float                  c_conf         = 0.45f,
-    float                  c_sign         = 0.0f,
-    float                  tau_z          = 0.0f,
-    float                  clamp_scale    = 16.0f,
-    const uint64_t* const* S1_s2_ptrs     = nullptr,
-    const uint32_t*        w1_alive_mask  = nullptr,
-    uint64_t*              d_skip_stats   = nullptr,
-    cudaStream_t           stream         = 0) {
+    int                    top_k              = 10,
+    int                    N_mid              = 4096,
+    int                    K_lat              = kBitplaneKLat,
+    float                  c_conf             = 0.45f,
+    float                  c_sign             = 0.0f,
+    float                  tau_z              = 0.0f,
+    float                  clamp_scale        = 16.0f,
+    const uint64_t* const* S1_s2_ptrs         = nullptr,
+    const uint32_t*        w1_alive_mask      = nullptr,
+    uint64_t*              d_skip_stats       = nullptr,
+    cudaStream_t           stream             = 0,
+    bool                   split_plane_layout = false,
+    const int32_t*         d_n_mid_alive      = nullptr,
+    uint32_t*              d_h_nz_mask_out    = nullptr,
+    bool                   enable_pdl         = false) {
 
     if (K_lat != kBitplaneKLat || N_mid <= 0 || top_k <= 0) return cudaErrorInvalidValue;
-    // TILE_R=64 (14 KiB SMEM -> 6 CTAs/SM = 288 resident CTAs) with 640 dynamic CTAs -> <7% SM tail!
     const int n_tiles = (N_mid + 63) / 64;
     const dim3 grid(static_cast<unsigned int>(n_tiles), static_cast<unsigned int>(top_k));
-    if (c_sign > 0.0f && c_sign < 1.0f) {
-        moe_w1_bitplane_v10_t1_kernel<true, 64><<<grid, 128, 0, stream>>>(
+    const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
+    const bool use_s0 = (c_sign > 0.0f && c_sign < 1.0f);
+
+    auto run_t1 = [&](auto s0_tag, auto sp_tag) -> cudaError_t {
+        constexpr bool S0 = decltype(s0_tag)::value;
+        constexpr bool SP = decltype(sp_tag)::value;
+        return bpw1_launch_pdl(
+            enable_pdl, grid, dim3(128u), 0u, stream,
+            moe_w1_bitplane_v10_t1_kernel<S0, 64, SP>,
             W1_ptrs, S1_ptrs, topk_ids, X_lat_h, H_mid_h,
-            N_mid, K_lat, c_conf, c_sign, tau_z, clamp_scale,
-            S1_s2_ptrs, w1_alive_mask, d_skip_stats);
+            N_mid, K_lat, c_conf, S0 ? c_sign : 0.0f, tau_z, clamp_scale,
+            S1_s2_ptrs, w1_alive_mask, d_skip_stats, d_n_mid_alive, d_h_nz_mask_out, pdl_mode);
+    };
+    if (split_plane_layout) {
+        return use_s0 ? run_t1(std::true_type{}, std::true_type{}) : run_t1(std::false_type{}, std::true_type{});
     } else {
-        moe_w1_bitplane_v10_t1_kernel<false, 64><<<grid, 128, 0, stream>>>(
-            W1_ptrs, S1_ptrs, topk_ids, X_lat_h, H_mid_h,
-            N_mid, K_lat, c_conf, 0.0f, tau_z, clamp_scale,
-            S1_s2_ptrs, w1_alive_mask, d_skip_stats);
+        return use_s0 ? run_t1(std::true_type{}, std::false_type{}) : run_t1(std::false_type{}, std::false_type{});
     }
-    return cudaGetLastError();
 }
 
 // Mask-dedup launcher for M = 1..8 (drop-in for build_moe_dedup_kernel<slot_stride> in model.cu!)
@@ -1418,64 +1876,53 @@ inline cudaError_t launch_moe_w1_bitplane_v10_mask(
     const __half*          X_lat_h,
     __half*                H_mid_h,
     int                    M,
-    int                    slot_stride    = 0,
-    int                    N_mid          = 4096,
-    int                    K_lat          = kBitplaneKLat,
-    float                  c_conf         = 0.45f,
-    float                  c_sign         = 0.0f,
-    float                  tau_z          = 0.0f,
-    float                  clamp_scale    = 16.0f,
-    const uint64_t* const* S1_s2_ptrs     = nullptr,
-    const uint32_t*        w1_alive_mask  = nullptr,
-    uint64_t*              d_skip_stats   = nullptr,
-    cudaStream_t           stream         = 0) {
+    int                    slot_stride        = 0,
+    int                    N_mid              = 4096,
+    int                    K_lat              = kBitplaneKLat,
+    float                  c_conf             = 0.45f,
+    float                  c_sign             = 0.0f,
+    float                  tau_z              = 0.0f,
+    float                  clamp_scale        = 16.0f,
+    const uint64_t* const* S1_s2_ptrs         = nullptr,
+    const uint32_t*        w1_alive_mask      = nullptr,
+    uint64_t*              d_skip_stats       = nullptr,
+    cudaStream_t           stream             = 0,
+    bool                   split_plane_layout = false,
+    const int32_t*         d_n_mid_alive      = nullptr,
+    uint32_t*              d_h_nz_mask_out    = nullptr,
+    bool                   enable_pdl         = false) {
 
     if (M < 1 || M > 8 || K_lat != kBitplaneKLat || N_mid <= 0) return cudaErrorInvalidValue;
-    const int eff_stride = (slot_stride > 0) ? slot_stride : M;
-    const bool use_s0    = (c_sign > 0.0f && c_sign < 1.0f);
+    const int eff_stride    = (slot_stride > 0) ? slot_stride : M;
+    const bool use_s0       = (c_sign > 0.0f && c_sign < 1.0f);
+    const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
 
-    // Exact 1-wave persistent grid matched to GB10 active CTAs/SM (TILE_R=64: 19..26 KiB SMEM!)
-    if (M <= 4) {
-        const int grid_ctas = 192; // 4 CTAs/SM x 48 SMs (19.3 KiB SMEM, <=128 regs -> exact 4 CTAs/SM!)
-        if (use_s0) {
-            moe_w1_bitplane_v10_kernel<4, false, true, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, d_unique_mask, d_unique_slot,
-                nullptr, nullptr, nullptr, X_lat_h, H_mid_h, M, eff_stride, N_mid, K_lat,
-                c_conf, c_sign, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
+    auto run_m = [&](auto m_tag, int grid_ctas, auto s0_tag, auto sp_tag) -> cudaError_t {
+        constexpr int  MM = decltype(m_tag)::value;
+        constexpr bool S0 = decltype(s0_tag)::value;
+        constexpr bool SP = decltype(sp_tag)::value;
+        return bpw1_launch_pdl(
+            enable_pdl, dim3(static_cast<unsigned int>(grid_ctas)), dim3(128u), 0u, stream,
+            moe_w1_bitplane_v10_kernel<MM, false, S0, 64, SP>,
+            W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, d_unique_mask, d_unique_slot,
+            static_cast<const int32_t*>(nullptr), static_cast<const int32_t*>(nullptr), static_cast<const int32_t*>(nullptr),
+            X_lat_h, H_mid_h, M, eff_stride, N_mid, K_lat,
+            c_conf, S0 ? c_sign : 0.0f, tau_z, clamp_scale,
+            S1_s2_ptrs, w1_alive_mask, d_skip_stats, d_n_mid_alive, d_h_nz_mask_out, pdl_mode);
+    };
+    auto dispatch_sp = [&](auto m_tag, int grid_ctas) -> cudaError_t {
+        if (split_plane_layout) {
+            return use_s0 ? run_m(m_tag, grid_ctas, std::true_type{}, std::true_type{})
+                          : run_m(m_tag, grid_ctas, std::false_type{}, std::true_type{});
         } else {
-            moe_w1_bitplane_v10_kernel<4, false, false, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, d_unique_mask, d_unique_slot,
-                nullptr, nullptr, nullptr, X_lat_h, H_mid_h, M, eff_stride, N_mid, K_lat,
-                c_conf, 0.0f, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
+            return use_s0 ? run_m(m_tag, grid_ctas, std::true_type{}, std::false_type{})
+                          : run_m(m_tag, grid_ctas, std::false_type{}, std::false_type{});
         }
-    } else if (M == 5) {
-        const int grid_ctas = 192; // 4 CTAs/SM x 48 SMs (21.0 KiB SMEM, <=128 regs -> exact 4 CTAs/SM!)
-        if (use_s0) {
-            moe_w1_bitplane_v10_kernel<5, false, true, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, d_unique_mask, d_unique_slot,
-                nullptr, nullptr, nullptr, X_lat_h, H_mid_h, M, eff_stride, N_mid, K_lat,
-                c_conf, c_sign, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
-        } else {
-            moe_w1_bitplane_v10_kernel<5, false, false, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, d_unique_mask, d_unique_slot,
-                nullptr, nullptr, nullptr, X_lat_h, H_mid_h, M, eff_stride, N_mid, K_lat,
-                c_conf, 0.0f, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
-        }
-    } else {
-        const int grid_ctas = 144; // 3 CTAs/SM x 48 SMs (26.1 KiB SMEM -> exact 3 CTAs/SM!)
-        if (use_s0) {
-            moe_w1_bitplane_v10_kernel<8, false, true, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, d_unique_mask, d_unique_slot,
-                nullptr, nullptr, nullptr, X_lat_h, H_mid_h, M, eff_stride, N_mid, K_lat,
-                c_conf, c_sign, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
-        } else {
-            moe_w1_bitplane_v10_kernel<8, false, false, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, d_unique_mask, d_unique_slot,
-                nullptr, nullptr, nullptr, X_lat_h, H_mid_h, M, eff_stride, N_mid, K_lat,
-                c_conf, 0.0f, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
-        }
-    }
-    return cudaGetLastError();
+    };
+
+    if      (M <= 4) return dispatch_sp(std::integral_constant<int, 4>{}, 192);
+    else if (M == 5) return dispatch_sp(std::integral_constant<int, 5>{}, 192);
+    else             return dispatch_sp(std::integral_constant<int, 8>{}, 144);
 }
 
 // List-dedup launcher for M = 1..12 (drop-in for build_moe_dedup_m16_kernel in model.cu!)
@@ -1490,62 +1937,53 @@ inline cudaError_t launch_moe_w1_bitplane_v10_list(
     const __half*          X_lat_h,
     __half*                H_mid_h,
     int                    M,
-    int                    max_cnt_stride = 16,
-    int                    N_mid          = 4096,
-    int                    K_lat          = kBitplaneKLat,
-    float                  c_conf         = 0.45f,
-    float                  c_sign         = 0.0f,
-    float                  tau_z          = 0.0f,
-    float                  clamp_scale    = 16.0f,
-    const uint64_t* const* S1_s2_ptrs     = nullptr,
-    const uint32_t*        w1_alive_mask  = nullptr,
-    uint64_t*              d_skip_stats   = nullptr,
-    cudaStream_t           stream         = 0) {
+    int                    max_cnt_stride     = 16,
+    int                    N_mid              = 4096,
+    int                    K_lat              = kBitplaneKLat,
+    float                  c_conf             = 0.45f,
+    float                  c_sign             = 0.0f,
+    float                  tau_z              = 0.0f,
+    float                  clamp_scale        = 16.0f,
+    const uint64_t* const* S1_s2_ptrs         = nullptr,
+    const uint32_t*        w1_alive_mask      = nullptr,
+    uint64_t*              d_skip_stats       = nullptr,
+    cudaStream_t           stream             = 0,
+    bool                   split_plane_layout = false,
+    const int32_t*         d_n_mid_alive      = nullptr,
+    uint32_t*              d_h_nz_mask_out    = nullptr,
+    bool                   enable_pdl         = false) {
 
     if (M < 1 || M > 12 || K_lat != kBitplaneKLat || N_mid <= 0) return cudaErrorInvalidValue;
-    const bool use_s0 = (c_sign > 0.0f && c_sign < 1.0f);
+    const bool use_s0       = (c_sign > 0.0f && c_sign < 1.0f);
+    const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
 
-    if (M <= 4) {
-        const int grid_ctas = 192;
-        if (use_s0) {
-            moe_w1_bitplane_v10_kernel<4, true, true, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, nullptr, nullptr,
-                d_u_cnt, d_u_toks, d_u_slots, X_lat_h, H_mid_h, M, max_cnt_stride, N_mid, K_lat,
-                c_conf, c_sign, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
+    auto run_l = [&](auto m_tag, int grid_ctas, auto s0_tag, auto sp_tag) -> cudaError_t {
+        constexpr int  MM = decltype(m_tag)::value;
+        constexpr bool S0 = decltype(s0_tag)::value;
+        constexpr bool SP = decltype(sp_tag)::value;
+        return bpw1_launch_pdl(
+            enable_pdl, dim3(static_cast<unsigned int>(grid_ctas)), dim3(128u), 0u, stream,
+            moe_w1_bitplane_v10_kernel<MM, true, S0, 64, SP>,
+            W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp,
+            static_cast<const uint8_t*>(nullptr), static_cast<const int32_t*>(nullptr),
+            d_u_cnt, d_u_toks, d_u_slots,
+            X_lat_h, H_mid_h, M, max_cnt_stride, N_mid, K_lat,
+            c_conf, S0 ? c_sign : 0.0f, tau_z, clamp_scale,
+            S1_s2_ptrs, w1_alive_mask, d_skip_stats, d_n_mid_alive, d_h_nz_mask_out, pdl_mode);
+    };
+    auto dispatch_sp = [&](auto m_tag, int grid_ctas) -> cudaError_t {
+        if (split_plane_layout) {
+            return use_s0 ? run_l(m_tag, grid_ctas, std::true_type{}, std::true_type{})
+                          : run_l(m_tag, grid_ctas, std::false_type{}, std::true_type{});
         } else {
-            moe_w1_bitplane_v10_kernel<4, true, false, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, nullptr, nullptr,
-                d_u_cnt, d_u_toks, d_u_slots, X_lat_h, H_mid_h, M, max_cnt_stride, N_mid, K_lat,
-                c_conf, 0.0f, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
+            return use_s0 ? run_l(m_tag, grid_ctas, std::true_type{}, std::false_type{})
+                          : run_l(m_tag, grid_ctas, std::false_type{}, std::false_type{});
         }
-    } else if (M <= 8) {
-        const int grid_ctas = 144;
-        if (use_s0) {
-            moe_w1_bitplane_v10_kernel<8, true, true, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, nullptr, nullptr,
-                d_u_cnt, d_u_toks, d_u_slots, X_lat_h, H_mid_h, M, max_cnt_stride, N_mid, K_lat,
-                c_conf, c_sign, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
-        } else {
-            moe_w1_bitplane_v10_kernel<8, true, false, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, nullptr, nullptr,
-                d_u_cnt, d_u_toks, d_u_slots, X_lat_h, H_mid_h, M, max_cnt_stride, N_mid, K_lat,
-                c_conf, 0.0f, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
-        }
-    } else {
-        const int grid_ctas = 144; // 3 CTAs/SM x 48 SMs (TILE_R=64 -> 32.9 KiB SMEM!)
-        if (use_s0) {
-            moe_w1_bitplane_v10_kernel<12, true, true, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, nullptr, nullptr,
-                d_u_cnt, d_u_toks, d_u_slots, X_lat_h, H_mid_h, M, max_cnt_stride, N_mid, K_lat,
-                c_conf, c_sign, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
-        } else {
-            moe_w1_bitplane_v10_kernel<12, true, false, 64><<<grid_ctas, 128, 0, stream>>>(
-                W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp, nullptr, nullptr,
-                d_u_cnt, d_u_toks, d_u_slots, X_lat_h, H_mid_h, M, max_cnt_stride, N_mid, K_lat,
-                c_conf, 0.0f, tau_z, clamp_scale, S1_s2_ptrs, w1_alive_mask, d_skip_stats);
-        }
-    }
-    return cudaGetLastError();
+    };
+
+    if      (M <= 4) return dispatch_sp(std::integral_constant<int, 4>{},  192);
+    else if (M <= 8) return dispatch_sp(std::integral_constant<int, 8>{},  144);
+    else             return dispatch_sp(std::integral_constant<int, 12>{}, 144);
 }
 
 // ============================================================================
@@ -1585,8 +2023,9 @@ struct MoeLayerPermuteDesc {
     int                           E               = 512;
     int                           N_mid           = 4096;
     int                           K_lat           = 768;
-    int                           D_model         = 3072;
-    bool                          w2_is_col_major = true;
+    int                           D_model              = 3072;
+    bool                          w2_is_col_major      = true;
+    bool                          w1_is_split_bitplane = false;
 };
 
 // Host builder: constructs descending frequency expert permutation (`perm_e`, `inv_perm_e`)
@@ -1929,9 +2368,19 @@ inline cudaError_t permute_moe_layer_v10(
         const int32_t* pkg = perm_kg_ptr(src_e);
 
         if (desc.exp_w1_slab) {
-            k_perm_rows_bytes_v10<<<N_mid, 128, 0, stream>>>(
-                desc.exp_w1_slab + static_cast<size_t>(src_e) * w1_exp_bytes,
-                dst_w1, ph, N_mid, static_cast<int>(w1_row_bytes));
+            const uint8_t* src_e_w1 = desc.exp_w1_slab + static_cast<size_t>(src_e) * w1_exp_bytes;
+            if (desc.w1_is_split_bitplane) {
+                // Permute P01 [N_mid, K_lat/4] AND P2 [N_mid, K_lat/4] independently by perm_h!
+                const size_t half_row = w1_row_bytes >> 1;
+                const size_t half_exp = w1_exp_bytes >> 1;
+                k_perm_rows_bytes_v10<<<N_mid, 64, 0, stream>>>(
+                    src_e_w1, dst_w1, ph, N_mid, static_cast<int>(half_row));
+                k_perm_rows_bytes_v10<<<N_mid, 64, 0, stream>>>(
+                    src_e_w1 + half_exp, dst_w1 + half_exp, ph, N_mid, static_cast<int>(half_row));
+            } else {
+                k_perm_rows_bytes_v10<<<N_mid, 128, 0, stream>>>(
+                    src_e_w1, dst_w1, ph, N_mid, static_cast<int>(w1_row_bytes));
+            }
         }
         if (desc.exp_s1_slab) {
             k_perm_rows_bytes_v10<<<N_mid, 32, 0, stream>>>(

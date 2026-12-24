@@ -1132,7 +1132,8 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode(
     cudaStream_t         stream = nullptr,
     int                  qkvz_stride = 18432,
     int                  ab_stride = 96,
-    bool                 fuse_onorm_gated = false)
+    bool                 fuse_onorm_gated = false,
+    bool                 skip_onorm_gated = false)
 {
     if (T <= 0) return cudaSuccess;
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
@@ -1191,6 +1192,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode(
     else if ( is_tree && !has_cache) err = dispatch(std::true_type{},  std::false_type{}, std::false_type{});
     else                             err = dispatch(std::true_type{},  std::true_type{},  std::false_type{});
     if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
 
     return launch_pdl(enable_pdl,
         dim3(detail_v8::H_HEADS, static_cast<unsigned int>((T + 3) >> 2)),
@@ -1225,7 +1227,8 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
     cudaStream_t         stream = nullptr,
     int                  qkvz_stride = 18432,
     int                  ab_stride = 96,
-    bool                 fuse_onorm_gated = false)
+    bool                 fuse_onorm_gated = false,
+    bool                 skip_onorm_gated = false)
 {
     if (T <= 0) return cudaSuccess;
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
@@ -1280,6 +1283,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_devmask(
             qkvz_stride, ab_stride, pdl_mode);
     }
     if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
 
     return launch_pdl(enable_pdl,
         dim3(detail_v8::H_HEADS, static_cast<unsigned int>((T + 3) >> 2)),
@@ -2038,7 +2042,8 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_batch(
     bool                  enable_pdl = true,
     cudaStream_t          stream = nullptr,
     int                   qkvz_stride = 18432,
-    int                   ab_stride = 96)
+    int                   ab_stride = 96,
+    bool                  skip_onorm_gated = false)
 {
     if (B <= 0 || T_per_seq <= 0) return cudaSuccess;
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
@@ -2061,6 +2066,7 @@ inline cudaError_t launch_gdp_v10_fp16_rne_decode_batch(
             y_out, d_slot_caches, T_per_seq, qkvz_stride, ab_stride, pdl_mode);
     }
     if (err != cudaSuccess) return err;
+    if (skip_onorm_gated) return cudaSuccess;
     const int M = B * T_per_seq;
     return launch_pdl(enable_pdl,
         dim3(detail_v8::H_HEADS, static_cast<unsigned int>((M + 3) >> 2)),

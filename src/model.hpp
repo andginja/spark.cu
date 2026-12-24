@@ -49,6 +49,18 @@ struct DenseW2ColFp8 {
 };
 #endif
 
+#ifndef CHONK_DENSE_W2_COL_NVFP4_DEFINED
+#define CHONK_DENSE_W2_COL_NVFP4_DEFINED
+struct DenseW2ColNvfp4 {
+    uint8_t* w_col_e2m1     = nullptr;
+    uint8_t* s_col_ue4m3    = nullptr;
+    float*   d_global_scale = nullptr;
+    float    h_global_scale = 1.0f;
+    int32_t  H              = 0;
+    int32_t  D              = 0;
+};
+#endif
+
 #ifndef CHONK_S2_COL_S2_TABLE_DEFINED
 #define CHONK_S2_COL_S2_TABLE_DEFINED
 struct S2ColS2Table {
@@ -254,6 +266,9 @@ struct EngineOptions {
     // V10-Turbo Pillar 2B: Zero-Spill 3INST QTIP-2b + Decoupled SVD-EoRA r=16 Hyb W1 Engine
     std::string qtip_eora_w1_file;   // Optional --qtip-eora-w1 <path.bin> (QTIP10V1 binary, W1-only; W2 stays native MXFP4-S2!)
     float qtip_eora_c = 0.45f;       // EoRA-First conformal early-exit mult (0.0=full, 1.0=exact Cauchy-Schwarz, 0.45=conformal)
+    // Wave 5E Zero-KL Silicon, Drafting & Concurrency flags
+    bool  v10_dyn_morph = false;     // 0-Sync CUDA 13 3-Way Dynamic Morph: {Tree-5 (M=5), Chain-4 (M=5), Chain-6 (M=7)}
+    float stoch_draft_temp_scale = 0.80f; // Decoupled draft temp T_d = scale * T for Wave 5C Block/Tree5 exact T>0 verify (0.0000 KL!)
     bool verbose = true;
 
     // Convenience preset factory: "exact" | "fp8" | "turbo" | "e32" | "ultra" | "hyper"
@@ -382,7 +397,7 @@ struct EngineOptions {
             o.moe_mass_thresh = 1.0f;
             o.moe_tail_thresh = 1.0f;
             o.mtp_moe_quant = MoeQuantMode::Mxfp4;
-            o.mtp_moe_k = 8;
+            o.mtp_moe_k = 10;
             o.mtp_fp8_kv = true;
             o.draft_head = DraftHeadMode::W2;
             o.draft_vocab_size = 65536;
@@ -551,6 +566,10 @@ struct LinearWeight {
     Nvfp4PackedWeight nvfp4;           // V6 Pre-packed Blackwell NVFP4 weight for zero-unpack dense prefill
     kernels::Wht16Nvfp4Weight wht16;   // V8 Online WHT-16 MSE-NVFP4 weight (decode + zero-dup 128x4 prefill!)
     kernels::DenseW2ColFp8 dense_w2_col_fp8; // V8 Column-major MXFP8 sparse W2 for Shared & Dense MLP!
+    kernels::DenseW2ColNvfp4 dense_w2_col_nvfp4; // Wave 5B Column-major CTA-tile-major NVFP4 sparse W2 (L01/L03 Dense!)
+    bool dense_w2_col_fp8_tilemajor = false;   // Wave 5B CTA-tile-major repacked DenseW2ColFp8
+    bool dense_w2_col_nvfp4_tilemajor = false; // Wave 5B CTA-tile-major packed DenseW2ColNvfp4
+    bool l2_persist = false;                   // Wave 5E 18 MiB L2-pinned MTP hot slab (use L2::evict_last!)
     uint8_t* w_sp24_mxfp4 = nullptr;   // V10 optional MXFP4 E2M1 row-major shadow for 2:4 OMMA.SF.SP prefill W2
     uint8_t* s_sp24_ue8m0 = nullptr;   // V10 optional UE8M0 scales for 2:4 OMMA.SF.SP prefill W2
     bool is_fp8() const { return dtype == WeightDType::FP8; }
@@ -670,10 +689,13 @@ struct ShortcutMoeWeights {
     bool has_w2_col = false;
     // Wave 2A Zero-KL Static Dead-Neuron Mask (1 bit/neuron = 512 B/expert = 256 KiB/layer)
     uint32_t* w1_alive_mask = nullptr;            // [E * (N_mid / 32)]
+    int32_t*  d_n_mid_alive = nullptr;            // Wave 5A [E] per-expert compacted alive neuron count
     // V10 Bijective MXFP4 Bit-Plane W1 (Plane 0/1/2 packed; aliases exp_w1_slab when --w1-bitplane-inplace!)
     uint8_t* exp_w1_bp_slab = nullptr;            // [E, N_mid, 384]
     const uint8_t** d_w1_bp_ptrs = nullptr;       // [E]
     bool has_w1_bitplane = false;
+    bool w1_bp_is_split_plane = false;            // Wave 5A Split-Plane [Plane0 | Plane12] layout
+    bool is_mtp_layer = false;                    // Wave 5E true for mtp_layers.0 (enables L2::evict_last!)
     // V10-Turbo Pillar 2B: 3INST QTIP-2b + Decoupled SVD-EoRA r=16 Hyb W1 (W1-only; W2 stays native MXFP4-S2!)
     QtipEoraW1LayerGpu qtip_eora;
 };
@@ -1049,6 +1071,30 @@ public:
         int32_t out_verify_toks[5],
         int32_t out_target[5]);
 
+    // Wave 5E: Zero-Sync CUDA 13 3-Way Renewal-Reward Dynamic Morph ({Tree-5 M=5, Chain-4 M=5, Chain-6 M=7})!
+    // Sets *out_mode (0=Chain-4 M=5, 1=Tree-5 M=5, 2=Chain-6 M=7) and *out_m_ver (5 or 7).
+    void step_mtp_dyn_morph_c1(
+        int slot,
+        const int32_t* sync_toks,
+        int T_sync,
+        int32_t next_tok,
+        int kv_pos,
+        int mtp_pos,
+        bool allow_shortlist,
+        int* out_mode,
+        int* out_m_ver,
+        int32_t out_verify_toks[7],
+        int32_t out_target[7]);
+
+    // Wave 5E: Pre-warm captured batch decode graphs at startup (eliminates 2.4-3.5s lazy capture storms at C16/C32!)
+    void prewarm_batch_graphs(int max_b);
+
+    // Wave 5E: Toggle 18 MiB Hardware L2 Persisting Cache pin for contiguous `mtp_hot_slab` (ON for decode, OFF for prefill!)
+    void set_mtp_l2_pin(bool enable);
+
+    // Wave 5E: Sync a batched-prefill slot's MTP DSA KV cache using packed `d_final_hidden_` + `d_eagle3_taps_`!
+    void sync_mtp_slot_from_packed_prefill(int slot, const int32_t* tokens, int len, int packed_tok_offset);
+
     // V9 Pillar 2B: Live CUDA 13 WHILE Dynamic Cumprod Drafting + Captured Verify!
     void step_mtp_while_c1(
         int slot,
@@ -1360,6 +1406,35 @@ private:
     int32_t*              d_cgb_n_steps_ = nullptr;
     uint32_t*             d_cgb_paths_ = nullptr;
     uint8_t*              d_cgb_copy_shadow_ = nullptr;
+    // Wave 5E Zero-Alloc Static GPU Tables for `commit_gdp_batch()` (eliminates 10 std::vectors + 12 async H2D copies + IMA!)
+    float**               d_cgb_all_S_live_ = nullptr;      // [kMaxMtpBatchSlots * 32]
+    float**               d_cgb_all_S_shadow_ = nullptr;
+    uint8_t**             d_cgb_all_S8_live_ = nullptr;
+    __half**              d_cgb_all_Sc_live_ = nullptr;
+    uint8_t**             d_cgb_all_S8_shadow_ = nullptr;
+    __half**              d_cgb_all_Sc_shadow_ = nullptr;
+    __half**              d_cgb_all_S16_live_ = nullptr;
+    __half**              d_cgb_all_S16_shadow_ = nullptr;
+    __nv_bfloat16**       d_cgb_all_cq_live_ = nullptr;
+    __nv_bfloat16**       d_cgb_all_ck_live_ = nullptr;
+    __nv_bfloat16**       d_cgb_all_cv_live_ = nullptr;
+    __nv_bfloat16**       d_cgb_all_cq_shadow_ = nullptr;
+    __nv_bfloat16**       d_cgb_all_ck_shadow_ = nullptr;
+    __nv_bfloat16**       d_cgb_all_cv_shadow_ = nullptr;
+    kernels::GdpDeltaCache* d_cgb_all_caches_ = nullptr;    // [kMaxMtpBatchSlots * 32]
+    int32_t*              h_cgb_meta_pinned_ = nullptr;     // [3 * kMaxMtpBatchSlots] pinned host: {slots, n_steps, copy_shadow}
+    int32_t*              d_cgb_meta_dev_ = nullptr;        // [3 * kMaxMtpBatchSlots] GPU mirror (1 single 384 B H2D!)
+    // Wave 5C In-Flight Mid-Chunk GDP Snapshot Context (0 Cold 8K split, Warm 8K hits in 5 ms / ~35 ms!)
+    struct InflightGdpSnapCtx {
+        int pslot = -1;
+        int snap_at_tok = 0; // local 1-based token count within current chunk (0 = inactive)
+    };
+    InflightGdpSnapCtx inflight_gdp_snap_;
+    // Wave 5E 18 MiB Contiguous Hardware L2-Pinned MTP Hot Slab (`mtp_linear` + `mtp.moe.{gate,down,up}`)
+    void*  d_mtp_hot_slab_ = nullptr;
+    size_t mtp_hot_slab_bytes_ = 0;
+    bool   mtp_l2_pinned_ = false;
+    void   pack_mtp_hot_slab_and_pin();
     std::vector<DsaLayerState> dsa_state_;     // 8 (global paged pools!)
     DsaLayerState mtp_dsa_state_;              // 1 (global paged pool!)
 
@@ -1526,6 +1601,23 @@ private:
     __half* d_fp8_x_h_moe_ = nullptr;          // [16 * 12288] dedicated FP16 scratch for dual-stream Shortcut-MoE (race-free!)
     float*  d_int4_gsum_moe_ = nullptr;        // [16 * 384] dedicated INT4 gsum scratch for dual-stream Shortcut-MoE (race-free!)
     float*  d_moe_w2_tmp_ = nullptr;           // [50 * 5 * 768] L2-resident zero-atomic MoE W2 scratch (750 KiB!)
+    uint32_t* d_moe_h_nz_mask_ = nullptr;      // Wave 5A [kMaxVerifySlots * 10 * 128] 1-bit W1->W2 active mask (61.4 KiB!)
+    // Wave 5C Cascade-DSA + Block-DoSA++ Prefill scratch
+    int32_t*  d_cascade_shared_pages_ = nullptr;  // [max_pages_per_seq_]
+    uint32_t* d_cascade_shared_mask_ = nullptr;   // [cascade_mask_cap_]
+    int32_t*  d_cascade_suf_indices_ = nullptr;   // [kMaxBatchSlots * 2048]
+    int32_t*  d_cascade_suf_lens_ = nullptr;      // [kMaxBatchSlots]
+    int       cascade_mask_cap_ = 0;
+    int       cascade_p_common_ = 0;
+    int32_t*  d_dosa_pf_surv_pages_ = nullptr;    // [dosa_pf_max_blocks_ * max_pages_per_seq_] (lazy)
+    int32_t*  d_dosa_pf_surv_cnt_ = nullptr;      // [dosa_pf_max_blocks_]
+    float*    d_dosa_pf_blk_ub_ = nullptr;        // [dosa_pf_max_blocks_ * max_pages_per_seq_]
+    int32_t*  d_dosa_pf_blk_ord_ = nullptr;       // [dosa_pf_max_blocks_ * max_pages_per_seq_]
+    int32_t*  d_dosa_pf_blk_seed_ = nullptr;      // [dosa_pf_max_blocks_ * 40]
+    uint32_t* d_dosa_pf_blk_tau_ = nullptr;       // [dosa_pf_max_blocks_]
+    int       dosa_pf_max_blocks_ = 0;
+    void      ensure_dosa_pf_scratch(int n_blocks);
+    void      ensure_cascade_scratch(int B, int L_common);
     __nv_bfloat16* d_mtp_h_in_ = nullptr;      // [T * 3072] fixed input buffer for captured MTP graph
     __nv_bfloat16* d_mtp_h_alt_ = nullptr;     // [3072] saved h_d0 for V4 Speculative Tree alt branch (b0->b1)
     __nv_bfloat16* d_streams_ = nullptr;       // [T, 3, 3072]
@@ -1689,6 +1781,9 @@ private:
     int g_mtp_c1_bushy_tree5_sample_gpu_key_[kMaxVerifySlots + 1] = {};
     cudaGraphExec_t g_mtp_c1_morph_[kMaxVerifySlots + 1] = {};
     int g_mtp_c1_morph_key_[kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_mtp_c1_dyn_morph_[kMaxVerifySlots + 1] = {};
+    int g_mtp_c1_dyn_morph_key_[kMaxVerifySlots + 1] = {};
+    float* d_dyn_morph_p_cum_ = nullptr;          // [1] cumulative draft prob for 3-way Dyn-Morph
     cudaGraphExec_t g_mtp_c1_while_[kMaxVerifySlots + 1] = {};
     int g_mtp_c1_while_key_[kMaxVerifySlots + 1] = {};
     cudaGraphExec_t g_peagle3_p_draft_ = nullptr;
