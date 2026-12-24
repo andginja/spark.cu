@@ -4020,7 +4020,7 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                     gs.conv_q_shadow = static_cast<__nv_bfloat16*>(gpu_alloc(24ULL * 3 * 128 * sizeof(__nv_bfloat16)));
                     gs.conv_k_shadow = static_cast<__nv_bfloat16*>(gpu_alloc(24ULL * 3 * 3 * 128 * sizeof(__nv_bfloat16)));
                     gs.conv_v_shadow = static_cast<__nv_bfloat16*>(gpu_alloc(24ULL * 3 * 3 * 64 * sizeof(__nv_bfloat16)));
-                    const size_t t_cap = static_cast<size_t>((s < 4) ? kMaxVerifySlots : (use_fp16_s ? 12 : 8));
+                    const size_t t_cap = static_cast<size_t>(gdp_rollback_capacity(s));
                     const size_t b_kpost = align256(t_cap * 24ULL * 3 * 128 * sizeof(float));
                     const size_t b_vpost = align256(t_cap * 24ULL * 3 * 64 * sizeof(__nv_bfloat16));
                     const size_t b_dec   = align256(t_cap * 24ULL * sizeof(float));
@@ -4743,11 +4743,19 @@ void NemoChonkEngine::ensure_kv_pool_vmm_committed(int pid) {
 
 int32_t NemoChonkEngine::alloc_kv_page() {
     while (free_kv_pages_.empty()) {
-        // Evict oldest prefix cache snapshot that actually holds at least one unshared (refcnt == 1) page!
-        int oldest = -1;
-        uint64_t best_tick = UINT64_MAX;
+        // Prefer evicting the oldest prefix cache snapshot that immediately frees a refcnt == 1 page.
+        // If every non-protected snapshot shares all its pages with other snapshots (refcnt >= 2),
+        // fall back to evicting the oldest non-protected snapshot so refcounts decrement and free.
+        int oldest_reclaimable = -1;
+        uint64_t best_reclaim_tick = UINT64_MAX;
+        int oldest_any = -1;
+        uint64_t best_any_tick = UINT64_MAX;
         for (int s = 0; s < kMaxPrefixSlots; ++s) {
             if (s == protected_prefix_slot_ || prefix_snap_[s].page_ids.empty()) continue;
+            if (prefix_snap_[s].last_used_tick < best_any_tick) {
+                best_any_tick = prefix_snap_[s].last_used_tick;
+                oldest_any = s;
+            }
             bool has_reclaimable = false;
             for (int32_t pid : prefix_snap_[s].page_ids) {
                 if (pid >= 0 && pid < total_kv_pages_ && kv_page_refcnt_[pid] == 1) {
@@ -4755,18 +4763,20 @@ int32_t NemoChonkEngine::alloc_kv_page() {
                     break;
                 }
             }
-            if (has_reclaimable && prefix_snap_[s].last_used_tick < best_tick) {
-                best_tick = prefix_snap_[s].last_used_tick;
-                oldest = s;
+            if (has_reclaimable && prefix_snap_[s].last_used_tick < best_reclaim_tick) {
+                best_reclaim_tick = prefix_snap_[s].last_used_tick;
+                oldest_reclaimable = s;
             }
         }
-        if (oldest < 0) {
+        const int victim = (oldest_reclaimable >= 0) ? oldest_reclaimable : oldest_any;
+        if (victim < 0) {
             throw std::runtime_error("Paged KV pool exhausted (increase --kv-tokens or reduce concurrency)");
         }
-        const bool was_non_empty = !prefix_snap_[oldest].tokens.empty();
-        release_prefix_slot_pages(oldest);
-        prefix_snap_[oldest].tokens.clear();
-        prefix_snap_[oldest].mtp_valid = false;
+        const bool was_non_empty = !prefix_snap_[victim].tokens.empty();
+        release_prefix_slot_pages(victim);
+        prefix_snap_[victim].tokens.clear();
+        prefix_snap_[victim].mtp_valid = false;
+        prefix_snap_[victim].last_used_tick = 0;
         if (was_non_empty) {
             prefix_cache_count_.fetch_sub(1, std::memory_order_relaxed);
         }
@@ -5100,7 +5110,7 @@ void NemoChonkEngine::rollback_gdp_slot(int slot_id, int accepted_idx) {
     if (slot_id < 0 || slot_id >= kMaxBatchSlots) throw std::runtime_error("Invalid sequence slot");
     if (opts_.use_gdp_v8) {
         if (slot_id >= kMaxMtpBatchSlots) return;
-        const int max_steps = (slot_id < 4) ? kMaxVerifySlots : (opts_.gdp_state_fp16 ? 12 : 8);
+        const int max_steps = gdp_rollback_capacity(slot_id);
         if (accepted_idx < 0 || accepted_idx >= max_steps) throw std::runtime_error("Invalid GDP v8 rollback slot");
         const auto& rb = gdp_rb_ptrs_[slot_id];
         if (rb.d_layer_caches != nullptr && cfg_.num_gdp_layers > 0) {
@@ -12427,7 +12437,10 @@ void NemoChonkEngine::step_trunk_verify_c1(
     float* out_cand_vals_opt) {
 
     if (slot < 0 || slot >= kMaxBatchSlots) throw std::runtime_error("Invalid slot in step_trunk_verify_c1");
-    if (M_ver < 2 || M_ver > kMaxVerifySlots) throw std::runtime_error("step_trunk_verify_c1 requires M_ver in 2..32");
+    const int max_m = gdp_rollback_capacity(slot);
+    if (M_ver < 2 || M_ver > max_m) {
+        throw std::runtime_error("step_trunk_verify_c1 M_ver exceeds slot GDP rollback capacity");
+    }
     if (kv_pos + M_ver > opts_.max_seq_len) throw std::runtime_error("Sequence length exceeds max_seq_len");
 
     ensure_slot_pages(slot, kv_pos, kv_pos + M_ver);

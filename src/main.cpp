@@ -1587,8 +1587,9 @@ public:
             const int max_rem = std::max(1, sd.sampling.max_tokens - sd.generated_tokens);
             const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
             const bool is_greedy = (sd.sampling.temperature <= 0.0f);
+            const int slot_k_cap = std::max(0, eng_.gdp_rollback_capacity(sd.slot_id) - 1);
             const int sam_hard_cap = is_greedy ? (kMaxV - 1) : 16; // K<=31 greedy, K<=16 lossless T>0 SAM!
-            const int max_k = std::min({sam_hard_cap, max_rem - 1, kv_avail});
+            const int max_k = std::min({sam_hard_cap, slot_k_cap, max_rem - 1, kv_avail});
             // Wave 5E: When EAGLE-3 MTP is active, avoid brittle 3-4 token linear SAM overrides (let EAGLE-3 Tree/Chain handle short uncertain spans; take SAM for >=5-token repeats!)
             const bool eagle_active = (ss.use_mtp && eng_.options().load_mtp && mtp_depth_ >= 3);
             const int min_match = is_greedy ? (eagle_active ? 5 : 4) : 6;

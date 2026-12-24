@@ -973,6 +973,14 @@ public:
     int try_restore_prefix_snapshot_for_slot(int slot, const std::vector<int32_t>& prompt_ids, bool* out_mtp_valid = nullptr);
     // Longest prefix shared with any cached snapshot, even where it cannot be resumed.
     int longest_shared_prefix(const std::vector<int32_t>& tokens) const;
+    // Maximum speculative verify steps (M_ver = K + 1) supported by a slot's GDP rollback cache.
+    // Single source of truth shared by allocation, step_trunk_verify_c1, rollback_gdp_slot, and SAM drafting.
+    int gdp_rollback_capacity(int slot_id) const {
+        if (slot_id < 0 || slot_id >= kMaxBatchSlots) return 0;
+        if (!opts_.use_gdp_v8) return (slot_id < kMaxMtpBatchSlots) ? kMaxVerifySlots : 1;
+        if (slot_id >= kMaxMtpBatchSlots) return 1;
+        return (slot_id < 4) ? kMaxVerifySlots : (opts_.gdp_state_fp16 ? 12 : 8);
+    }
     void compute_logits_from_slot_last_hidden(int slot, int kv_pos_full);
     // Returns true if the snapshot was saved (false = rejected: disabled, budget caps, missing pages).
     bool save_prefix_snapshot_from_slot(int slot, const std::vector<int32_t>& tokens,

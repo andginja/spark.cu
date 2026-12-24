@@ -717,6 +717,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
     };
 
     while (true) {
+      try {
         // 1. Reap any cancelled active or in-progress prefilling slots immediately
         if (!active.empty()) {
             for (auto& slot : active) {
@@ -1284,6 +1285,34 @@ void ContinuousBatchScheduler::scheduler_loop() {
             active.end());
         slots_freed_last_tick = static_cast<int32_t>(active_before_compact - active.size());
         active_slots_count_.store(active.size(), std::memory_order_relaxed);
+      } catch (const std::exception& e) {
+        const std::string emsg =
+            e.what()[0] ? std::string(e.what()) : std::string("unexpected scheduler exception");
+        std::fprintf(stderr, "[spark.cu] ERROR: caught unhandled scheduler exception: %s\n", emsg.c_str());
+        for (auto& ps : prefilling) {
+            cancel_prefilling_slot(ps, "error", false, emsg);
+        }
+        prefilling.clear();
+        prefilling_slots_count_.store(0, std::memory_order_relaxed);
+        for (auto& slot : active) {
+            fail_slot(slot, emsg);
+        }
+        active.clear();
+        active_slots_count_.store(0, std::memory_order_relaxed);
+      } catch (...) {
+        const std::string emsg = "unexpected unknown scheduler exception";
+        std::fprintf(stderr, "[spark.cu] ERROR: caught unhandled unknown scheduler exception\n");
+        for (auto& ps : prefilling) {
+            cancel_prefilling_slot(ps, "error", false, emsg);
+        }
+        prefilling.clear();
+        prefilling_slots_count_.store(0, std::memory_order_relaxed);
+        for (auto& slot : active) {
+            fail_slot(slot, emsg);
+        }
+        active.clear();
+        active_slots_count_.store(0, std::memory_order_relaxed);
+      }
     }
 }
 
