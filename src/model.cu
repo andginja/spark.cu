@@ -7196,6 +7196,7 @@ void NemoChonkEngine::run_dsa(
             }
         }
     }
+    }
 
     // 4. Single-Kernel Sparse-MQA Attention (16 Q heads sharing 1 KV head)
     if (T >= 16) {
@@ -7320,7 +7321,6 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
                         g_use_shortlist ? d_idx_blockmax_ : nullptr, bm_stride);
                 }
             }
-}
             if (st.fp8_kv) {
                 launch_dsa_sparse_mqa_union_g2_prefill(
                     d_dsa_q_ + static_cast<size_t>(T_dense) * 4096, st.kv_fp8,
