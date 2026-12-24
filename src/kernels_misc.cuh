@@ -1941,6 +1941,162 @@ __global__ void draft_extract_mod256_pass2_kernel(
     cand_ids[2 * tid + 1] = (row_to_vocab != nullptr) ? row_to_vocab[i2] : i2;
 }
 
+// Wave 7B: Fused Half-Warp (16-lane) Half2 LOP3 W2-g64 Draft LM Head + Mod-256 Top-2 Pass-1!
+//   - Caches X_h (6 KB) & X_gsum (192 B) in SMEM once per CTA (0 repeated X DRAM loads!)
+//   - Maintains per-residue (b1, i1, b2, i2) directly in registers -> ZERO d_logits_ global write/read,
+//     ZERO separate pass1 kernel launch! Drop-in input to draft_extract_mod256_batch_pass2[_oov]_kernel!
+//   - Grid = dim3(32, 32) (1024 CTAs: x=res_grp 0..31, y=cta_blk 0..31), Block = 128 threads (8 half-warps).
+__global__ void __launch_bounds__(128, 4) gemv_w2_g64_draft_lm_head_mod256_h2_kernel(
+    const uint8_t* __restrict__ W_w2,     // [V, 768] (16 B per 64 weights = 1 uint4!)
+    const __half2* __restrict__ SM_g64,   // [V, 48] (.x = scale, .y = min_val)
+    const __half* __restrict__ X_h,       // [3072] FP16 (pre-scaled by 1/16)
+    const float* __restrict__ X_gsum,     // [48] precomputed FP32 group sums
+    float* __restrict__ tmp_v1,           // [32, 256]
+    int32_t* __restrict__ tmp_i1,         // [32, 256]
+    float* __restrict__ tmp_v2,           // [32, 256]
+    int32_t* __restrict__ tmp_i2,         // [32, 256]
+    int V,
+    int K) {
+
+    constexpr int GROUP_SIZE = 16;
+    const int tid = threadIdx.x;
+    const int grp = tid >> 4;             // 0..7
+    const int lane = tid & 15;            // 0..15
+    const int res = (blockIdx.x << 3) + grp; // 0..255 exact mod-256 residue!
+    const int cta_blk = blockIdx.y;          // 0..31
+
+    __shared__ alignas(16) uint4 s_xh_u4[384]; // 384 * 8 half = 3072 half (6144 B)
+    __shared__ float s_gsum[48];               // 192 B
+    const uint4* x8_g = reinterpret_cast<const uint4*>(X_h);
+    const int n_u4 = K >> 3;                   // 384 for K=3072
+    const int k_groups = K >> 6;               // 48 for K=3072
+    for (int i = tid; i < n_u4; i += 128) s_xh_u4[i] = ld_nc_u4(x8_g + i);
+    if (tid < k_groups) s_gsum[tid] = __ldg(X_gsum + tid);
+    __syncthreads();
+
+    const __half2 k1024 = __float2half2_rn(1024.0f);
+    const size_t w_stride = static_cast<size_t>(K >> 2);
+    const int safe_init = (res < V) ? res : 0;
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int32_t i1 = safe_init, i2 = safe_init;
+
+    for (int row = (cta_blk << 8) + res; row < V; row += 8192) {
+        const uint4* w_row = reinterpret_cast<const uint4*>(W_w2 + static_cast<size_t>(row) * w_stride);
+        const __half2* sm_row = SM_g64 + static_cast<size_t>(row) * k_groups;
+
+        float acc = 0.0f;
+        for (int g = lane; g < k_groups; g += GROUP_SIZE) {
+            const uint4 wp = ld_cs_u4(w_row + g);
+            const float2 sm = __half22float2(__ldg(sm_row + g));
+            const float sc16 = sm.x * 16.0f;
+            const float mn = sm.y;
+            const uint32_t words[4] = {wp.x, wp.y, wp.z, wp.w};
+
+            __half2 bdot = __float2half2_rn(0.0f);
+            const uint4* xg = s_xh_u4 + g * 8;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t word = words[w];
+                const uint4 xv0 = xg[w * 2];
+                const uint4 xv1 = xg[w * 2 + 1];
+
+                uint32_t r0 = ((word      ) & 0x00030003u) | 0x64006400u;
+                uint32_t r1 = ((word >>  2) & 0x00030003u) | 0x64006400u;
+                uint32_t r2 = ((word >>  4) & 0x00030003u) | 0x64006400u;
+                uint32_t r3 = ((word >>  6) & 0x00030003u) | 0x64006400u;
+                uint32_t r4 = ((word >>  8) & 0x00030003u) | 0x64006400u;
+                uint32_t r5 = ((word >> 10) & 0x00030003u) | 0x64006400u;
+                uint32_t r6 = ((word >> 12) & 0x00030003u) | 0x64006400u;
+                uint32_t r7 = ((word >> 14) & 0x00030003u) | 0x64006400u;
+
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r0), k1024), *reinterpret_cast<const __half2*>(&xv0.x), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r1), k1024), *reinterpret_cast<const __half2*>(&xv0.y), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r2), k1024), *reinterpret_cast<const __half2*>(&xv0.z), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r3), k1024), *reinterpret_cast<const __half2*>(&xv0.w), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r4), k1024), *reinterpret_cast<const __half2*>(&xv1.x), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r5), k1024), *reinterpret_cast<const __half2*>(&xv1.y), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r6), k1024), *reinterpret_cast<const __half2*>(&xv1.z), bdot);
+                bdot = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&r7), k1024), *reinterpret_cast<const __half2*>(&xv1.w), bdot);
+            }
+            float2 d2 = __half22float2(bdot);
+            acc = fmaf(d2.x + d2.y, sc16, fmaf(s_gsum[g], mn, acc));
+        }
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset, GROUP_SIZE);
+        }
+        if (lane == 0) {
+            if (acc > b1) { b2 = b1; i2 = i1; b1 = acc; i1 = row; }
+            else if (acc > b2) { b2 = acc; i2 = row; }
+        }
+    }
+    if (lane == 0) {
+        const int out_idx = (cta_blk << 8) + res;
+        tmp_v1[out_idx] = b1; tmp_i1[out_idx] = i1;
+        tmp_v2[out_idx] = b2; tmp_i2[out_idx] = i2;
+    }
+}
+
+// Wave 7B: Mod-256 Pass 2 + Dynamic Context OOV Candidate Append (K_W2 shortlist top-k + K_OOV exact OOV tokens!)
+//   - Grid = (1, 1), Block = 256 threads. Writes K_W2 + K_OOV total candidates into cand_ids.
+//   - Empty OOV entries (-1) are passed through verbatim and skipped in 1 instruction by FP8 rescore (-INFINITY).
+template <int K_W2 = 64, int K_OOV = 64>
+__global__ void draft_extract_mod256_pass2_oov_kernel(
+    const float* __restrict__ tmp_v1,        // [32, 256]
+    const int32_t* __restrict__ tmp_i1,      // [32, 256]
+    const float* __restrict__ tmp_v2,        // [32, 256]
+    const int32_t* __restrict__ tmp_i2,      // [32, 256]
+    int32_t* __restrict__ cand_ids,          // [K_W2 + K_OOV]
+    const int32_t* __restrict__ row_to_vocab,// optional shortlist -> full vocab ID map
+    const int32_t* __restrict__ d_oov_toks) {// optional [K_OOV] disjoint OOV vocab IDs (-1 = empty)
+
+    static_assert(K_W2 > 0 && K_W2 <= 256 && K_OOV >= 0 && K_OOV <= 256, "Invalid K_W2/K_OOV");
+    const int tid = threadIdx.x;
+
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int i1 = tid, i2 = tid;
+    for (int cta = 0; cta < 32; ++cta) {
+        const int idx = cta * 256 + tid;
+        const float v1 = tmp_v1[idx], v2 = tmp_v2[idx];
+        const int id1 = tmp_i1[idx], id2 = tmp_i2[idx];
+        if (v1 > b1) { b2 = b1; i2 = i1; b1 = v1; i1 = id1; }
+        else if (v1 > b2 && id1 != i1) { b2 = v1; i2 = id1; }
+        if (v2 > b1) { b2 = b1; i2 = i1; b1 = v2; i1 = id2; }
+        else if (v2 > b2 && id2 != i1) { b2 = v2; i2 = id2; }
+    }
+
+    __shared__ float sv[512];
+    __shared__ int32_t si[512];
+    sv[2 * tid]     = b1;
+    si[2 * tid]     = i1;
+    sv[2 * tid + 1] = b2;
+    si[2 * tid + 1] = i2;
+    __syncthreads();
+
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int lo = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+            const int hi = lo | j;
+            const bool desc = ((lo & k) == 0);
+            const float vlo = sv[lo], vhi = sv[hi];
+            if (desc ? (vlo < vhi) : (vlo > vhi)) {
+                sv[lo] = vhi; sv[hi] = vlo;
+                const int t = si[lo]; si[lo] = si[hi]; si[hi] = t;
+            }
+            __syncthreads();
+        }
+    }
+    if (tid < K_W2) {
+        const int r = si[tid];
+        cand_ids[tid] = (row_to_vocab != nullptr) ? row_to_vocab[r] : r;
+    }
+    if constexpr (K_OOV > 0) {
+        if (tid < K_OOV) {
+            cand_ids[K_W2 + tid] = (d_oov_toks != nullptr) ? d_oov_toks[tid] : -1;
+        }
+    }
+}
+
 // Batched M-row Mod-256 Top-2 Pass 1: Grid = dim3(32, M), Block = 256 threads (1 launch for all M rows!)
 __global__ void draft_extract_mod256_batch_pass1_kernel(
     const float* __restrict__ draft_logits, // [M, stride_v]
@@ -3186,12 +3342,13 @@ struct DraftConfOut {
     float   prob;
 };
 
-// 1-CTA 256-thread Top-1 argmax + exact Top-512 softmax confidence for dynamic MTP-1..8 (< 5 us!)
+// 1-CTA 256-thread Top-1 argmax + exact Top-K (up to 512) softmax confidence (< 3 us!)
 __global__ void draft_top1_conf_kernel(
-    const int32_t* __restrict__ cand_ids,   // [512]
-    const float* __restrict__ cand_vals,    // [512] exact rescored logits
+    const int32_t* __restrict__ cand_ids,   // [num_cands] (<= 512)
+    const float* __restrict__ cand_vals,    // [num_cands] exact rescored logits
     int32_t* __restrict__ dst_tok,          // [1] optional device token target (e.g. d_token_ids_)
-    DraftConfOut* __restrict__ dst_out) {   // [1] writes {tok, p_top1}
+    DraftConfOut* __restrict__ dst_out,     // [1] writes {tok, p_top1}
+    int num_cands = 512) {
 
     const int tid = threadIdx.x; // 0..255
     const int warp = tid >> 5;
@@ -3205,10 +3362,10 @@ __global__ void draft_top1_conf_kernel(
 
     const int i0 = tid;
     const int i1 = tid + 256;
-    const float v0 = cand_vals[i0];
-    const float v1 = cand_vals[i1];
-    const int32_t id0 = cand_ids[i0];
-    const int32_t id1 = cand_ids[i1];
+    const float v0 = (i0 < num_cands) ? cand_vals[i0] : -INFINITY;
+    const float v1 = (i1 < num_cands) ? cand_vals[i1] : -INFINITY;
+    const int32_t id0 = (i0 < num_cands) ? cand_ids[i0] : 0x7FFFFFFF;
+    const int32_t id1 = (i1 < num_cands) ? cand_ids[i1] : 0x7FFFFFFF;
 
     float bv = v0;
     int32_t bid = id0;

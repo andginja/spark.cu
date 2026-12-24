@@ -285,18 +285,110 @@ static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
     return true;
 }
 
-static std::vector<int32_t> build_tiered_vocab_shortlist(const chonk::TekkenTokenizer& tok, int& out_band0_size) {
+// Wave 7B: Classify Band-0 tokens into 3 frequency tiers for FR-Spec + automatic Western-Latin expansion:
+//   0 = Tier-0 ASCII + common typographic punctuation (— – ’ “ ” … €) -> hot 32K/24K draft shortlist
+//   1 = Tier-1 Western Latin (é è ê ç à ô œ ã õ á í ó ú ñ ü ß ...) -> front-loaded right after Tier-0!
+//   2 = Tier-2 Extended Latin (0x0100..0x024F minus œ/Œ)
+//  -1 = Band-1 Non-Latin UTF-8 (CJK / Cyrillic / Arabic / Emoji)
+static int classify_band0_token(const chonk::TekkenTokenizer& tok, int32_t id) {
+    if (id < tok.num_special_tokens()) return 0;
+    std::string_view sv = tok.token_bytes(id, false);
+    const size_t n = sv.size();
+    bool has_west = false;
+    bool has_ext = false;
+    for (size_t i = 0; i < n; ) {
+        const unsigned char b0 = static_cast<unsigned char>(sv[i]);
+        if (b0 < 0x80u) {
+            ++i;
+            continue;
+        }
+        if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            if ((b1 & 0xC0u) != 0x80u) return -1;
+            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu));
+            if ((cp >= 0x0080u && cp <= 0x00FFu) || cp == 0x0152u || cp == 0x0153u) {
+                has_west = true; i += 2; continue;
+            }
+            if (cp >= 0x0100u && cp <= 0x024Fu) {
+                has_ext = true; i += 2; continue;
+            }
+            return -1;
+        }
+        if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return -1;
+            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+                                 static_cast<uint32_t>(b2 & 0x3Fu));
+            if ((cp >= 0x2000u && cp <= 0x206Fu) || cp == 0x20ACu) { i += 3; continue; }
+            return -1;
+        }
+        return -1;
+    }
+    if (has_ext) return 2;
+    if (has_west) return 1;
+    return 0;
+}
+
+static std::vector<int32_t> build_tiered_vocab_shortlist(
+    const chonk::TekkenTokenizer& tok,
+    int target_tier0_size,
+    int& out_band0_size,
+    int& out_latin_tier_size) {
+
     const int V = tok.vocab_size();
+    const int n_spec = tok.num_special_tokens();
+    std::vector<int32_t> active_spec, dead_spec, tier0_ascii, tier1_west, tier2_ext, band1_utf8;
+    active_spec.reserve(64);
+    dead_spec.reserve(static_cast<size_t>(n_spec));
+    tier0_ascii.reserve(static_cast<size_t>(V / 2));
+    tier1_west.reserve(16384);
+    tier2_ext.reserve(4096);
+    band1_utf8.reserve(static_cast<size_t>(V / 2));
+
+    for (int32_t id = 0; id < V; ++id) {
+        if (id < n_spec) {
+            std::string_view sv = tok.token_bytes(id, false);
+            if (sv.empty() || (sv.size() >= 9 && sv.substr(0, 9) == "<SPECIAL_")) {
+                dead_spec.push_back(id);
+            } else {
+                active_spec.push_back(id);
+            }
+            continue;
+        }
+        const int cls = classify_band0_token(tok, id);
+        if (cls == 0)      tier0_ascii.push_back(id);
+        else if (cls == 1) tier1_west.push_back(id);
+        else if (cls == 2) tier2_ext.push_back(id);
+        else               band1_utf8.push_back(id);
+    }
+
+    const int v_t0 = (target_tier0_size >= 16384 && target_tier0_size <= 65536) ? target_tier0_size : 32768;
+    const int n_spec_act = static_cast<int>(active_spec.size());
+    const int take_t0 = std::min(static_cast<int>(tier0_ascii.size()), std::max(0, v_t0 - n_spec_act));
+
     std::vector<int32_t> ids;
     ids.reserve(static_cast<size_t>(V));
-    std::vector<int32_t> rest;
-    rest.reserve(static_cast<size_t>(V / 2));
-    for (int32_t id = 0; id < V; ++id) {
-        if (is_ascii_token(tok, id)) ids.push_back(id);
-        else rest.push_back(id);
-    }
+    // [0 .. v_t0): 28 active specials + top pure-ASCII + typographic punct in Tekken BPE merge-rank order
+    ids.insert(ids.end(), active_spec.begin(), active_spec.end());
+    ids.insert(ids.end(), tier0_ascii.begin(), tier0_ascii.begin() + take_t0);
+    // [v_t0 .. out_latin_tier_size): ALL ~14.8K Western-Latin accented tokens + next ASCII padded to 256-aligned boundary!
+    ids.insert(ids.end(), tier1_west.begin(), tier1_west.end());
+    const int lat_target = ((static_cast<int>(ids.size()) + 1536 + 255) & ~255);
+    int take_lat_extra = std::min(static_cast<int>(tier0_ascii.size()) - take_t0,
+                                  std::max(0, lat_target - static_cast<int>(ids.size())));
+    ids.insert(ids.end(), tier0_ascii.begin() + take_t0, tier0_ascii.begin() + take_t0 + take_lat_extra);
+    out_latin_tier_size = static_cast<int>(ids.size());
+
+    // [out_latin_tier_size .. out_band0_size): remaining ASCII + Extended Latin + 972 dead <SPECIAL_xxx> placeholders
+    ids.insert(ids.end(), tier0_ascii.begin() + take_t0 + take_lat_extra, tier0_ascii.end());
+    ids.insert(ids.end(), tier2_ext.begin(), tier2_ext.end());
+    ids.insert(ids.end(), dead_spec.begin(), dead_spec.end());
     out_band0_size = static_cast<int>(ids.size());
-    ids.insert(ids.end(), rest.begin(), rest.end());
+
+    // [out_band0_size .. V): Band-1 Non-Latin UTF-8 (exact full 262K permutation -> 0.0000 trunk KL!)
+    ids.insert(ids.end(), band1_utf8.begin(), band1_utf8.end());
     return ids;
 }
 
@@ -1165,6 +1257,8 @@ public:
                     }
                     if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
                     ss.allow_shortlist = prompt_ascii;
+                    eng_.update_slot_draft_context(s, pids.data(), static_cast<int>(pids.size()));
+                    eng_.update_slot_draft_context(s, &first_tok, 1);
                     // Wave 5E (Specialist 5): Fix Prompt-Blind MTP in prefill_batch()!
                     // Sync MTP DSA KV cache over each batched prompt using packed d_final_hidden_ + d_eagle3_taps_!
                     const bool use_mtp = (load_hint_ <= max_mtp_batch_size() && mtp_depth_ >= 3 &&
@@ -1400,6 +1494,8 @@ public:
             }
             if (!is_ascii_token(tok_, first_tok)) prompt_ascii = false;
             ss.allow_shortlist = prompt_ascii;
+            eng_.update_slot_draft_context(slot_id, eff_ids.data(), static_cast<int>(eff_ids.size()));
+            eng_.update_slot_draft_context(slot_id, &first_tok, 1);
 
             ss.use_mtp = use_mtp;
             ss.processed_tokens = std::move(eff_ids);
@@ -1904,6 +2000,7 @@ public:
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
+                eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
 
@@ -2116,6 +2213,7 @@ public:
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
+                eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
 
@@ -2206,6 +2304,7 @@ public:
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
+                eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
 
@@ -2362,6 +2461,7 @@ public:
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
                     if (ss.allow_shortlist && !is_ascii_token(tok_, emitted[j])) ss.allow_shortlist = false;
                 }
+                eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
 
@@ -3122,7 +3222,8 @@ int main(int argc, char** argv) {
             std::printf("[Tekken] Loaded %s/tekken.json (vocab=%d, version=%s)\n",
                         model_dir.c_str(), tokenizer.vocab_size(), tokenizer.version().c_str());
             if (use_draft_shortlist && opts.draft_head != chonk::DraftHeadMode::None) {
-                opts.draft_shortlist_ids = build_tiered_vocab_shortlist(tokenizer, opts.draft_shortlist_band0_size);
+                opts.draft_shortlist_ids = build_tiered_vocab_shortlist(
+                    tokenizer, opts.draft_vocab_size, opts.draft_shortlist_band0_size, opts.draft_shortlist_latin_size);
             }
         } else if (serve_mode || !prompt_text.empty()) {
             throw std::runtime_error("tekken.json required for --serve / --prompt: " + tok_err);
@@ -3274,13 +3375,13 @@ int main(int argc, char** argv) {
             int bound = server.start(&serr);
             if (bound <= 0) { sched.stop(); throw std::runtime_error("HttpServer start failed: " + serr); }
             std::printf("[spark.cu v10] Serving %s on http://%s:%d\n"
-                        "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, morph=%d(tau=%.2f), while=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=K31:%d, bmtp_max=%d) | PEagle3=%d(B=%d,ar=%d) | DFlash2=%d(B=%d,%s) | DFlashV10=%d | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
+                        "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, dyn_morph=%d, morph=%d(tau=%.2f), while=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=K31:%d, bmtp_max=%d) | PEagle3=%d(B=%d,ar=%d) | DFlash2=%d(B=%d,%s) | DFlashV10=%d | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
                         "  Weights : gdp=%s(wo_fp8=%d,kl_arb=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.3f,ratio=%.3f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
                         "  V9/V10  : fitq=%d(nm=%d,w1=%d,w2=%d,c=%.2f,maxM=%d) qtip_w1=%d(c=%.2f) w1_bp_c=%.2f(cs=%.2f,inp=%d) gdp_fp16=%d sh_w2_v10=%d w2_det=%d bushy5=%d dosa10=%d sp24=%d | w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
                         "  Features: vision=%d(fp8=%d) | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
                         "  Endpoints: /v1/chat/completions, /v1/messages, /v1/models, /health, /metrics\n",
                         model_id.c_str(), host.c_str(), bound,
-                        sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), int(opts.mtp_morph), opts.mtp_morph_tau, int(opts.mtp_while), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup), opts.batch_mtp_max_b,
+                        sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), int(opts.v10_dyn_morph), int(opts.mtp_morph), opts.mtp_morph_tau, int(opts.mtp_while), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup), opts.batch_mtp_max_b,
                         int(eng.peagle3_loaded()), eng.peagle3_block_size(), int(eng.peagle3_is_ar()),
                         int(eng.dflash_loaded()), eng.dflash_block_size(), weight_dtype_str(opts.quant_dflash), int(eng.dflash_v10_loaded()),
                         opts.max_seq_len, eng.kv_pool_total_tokens(), opts.prefix_cache_slots,

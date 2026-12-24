@@ -193,9 +193,10 @@ struct EngineOptions {
     bool enable_prefix_cache = true; // 32-slot lazy Radix/GDP + shared-KV-page multi-turn prefix cache
     int prefix_cache_slots = 32;     // Max prefix snapshots (lazy-allocated, ~27 MiB/slot GDP + shared KV pages)
     DraftHeadMode draft_head = DraftHeadMode::None; // Fast quantized draft LM head for MTP steps + exact rescore
-    std::vector<int32_t> draft_shortlist_ids;       // Optional tiered vocab permutation (Band 0: ASCII+Latin+Punct, Band 1: full UTF-8)
+    std::vector<int32_t> draft_shortlist_ids;       // Optional 3-Tier FR-Spec vocab permutation (Tier0: Hot ASCII+Punct, Tier1: Western Latin, Band0: full Latin+ASCII, Band1: UTF-8)
     int draft_shortlist_band0_size = 0;             // Number of Band 0 rows (ASCII+Latin+Punct) when draft_shortlist_ids covers full 262K!
-    int draft_vocab_size = 0;        // 0 = full shortlist/262K; 32768|65536 = super-hot Tekken frequency shortlist!
+    int draft_shortlist_latin_size = 0;             // Wave 7B Tier-1 cutoff (Tier0 + ALL 14.8K Western-Latin accented tokens for FR/PT/ES/DE/IT!)
+    int draft_vocab_size = 0;        // 0 = full shortlist/262K; 24576|32768|65536 = FR-Spec hot ASCII+Punct shortlist!
     bool load_mtp = true;            // Load MTP-3 drafter weights
     int batch_mtp_depth = 2;         // MTP draft depth when concurrent batch B >= 3 (2 = optimal on 273 GB/s LPDDR5X)
     int max_seq_len = 8192;          // Max logical sequence length per request (up to 1,048,576!)
@@ -491,6 +492,8 @@ struct EngineOptions {
             o.dosa_v10 = true;
             o.prefill_sp24 = false;
             o.batch_mtp_max_b = 8;
+            o.draft_vocab_size = 32768; // Wave 7B: 3-Tier FR-Spec 32K ASCII+Punct + DynOOV-64 (+ auto 49K Western-Latin tier -> 0.0000 KL!)
+            o.v10_dyn_morph = true;     // Wave 7B: Calibrated Renewal-Reward 3-Way Morph (Tree-5 / Chain-4 / Chain-6, 0-sync, 0.0000 KL!)
         } else if (name == "v10-lossless") {
             // V10 Certified True-Lossless Frontier Champion (MeanKL <= 0.010, Top5 == 100.00%!):
             //   - Everything in v10-exact + Conformal Bijective MXFP4 Bit-Plane W1 (c=0.45, 41.7% W1 DRAM save,
@@ -898,6 +901,8 @@ public:
     void free_slot(int slot);                // Free slot & decrement ref-counts on its KV pages
     void reset_slot(int slot, bool sync = true); // Reset GDP/conv state & release KV pages for slot
     int slot_seq_len(int slot) const;
+    // Wave 7B: Feed prompt/emitted tokens into slot's 64-entry Dynamic Context OOV cache + auto Western-Latin tier detector (0.0000 KL!)
+    void update_slot_draft_context(int slot, const int32_t* tokens, int n);
     int slot_mtp_pos(int slot) const;
     int kv_pool_total_tokens() const { return total_kv_pages_ * kKvPageSize; }
     int kv_pool_used_tokens() const { return used_kv_pages_.load(std::memory_order_relaxed) * kKvPageSize; }
@@ -1852,6 +1857,7 @@ private:
     uint64_t* d_morph_packed_parents_u64_ = nullptr; // [1] widened 64-bit mirror for FP16 GDP devmask
     uint64_t* d_morph_packed_anc_masks_ = nullptr;// [1]
     int32_t*  d_morph_top4_toks_ = nullptr;       // [4]
+    void*     d_morph_top4_out_ = nullptr;        // opaque kernels::DraftTop4ConfOut* [1]
     float*    d_while_p_cum_ = nullptr;           // [1]
     int32_t*  d_while_step_idx_ = nullptr;        // [1]
     int32_t*  d_while_actual_k_ = nullptr;        // [1]
@@ -1872,7 +1878,19 @@ private:
     int g_mtp_c1_morph_key_[kMaxVerifySlots + 1] = {};
     cudaGraphExec_t g_mtp_c1_dyn_morph_[kMaxVerifySlots + 1] = {};
     int g_mtp_c1_dyn_morph_key_[kMaxVerifySlots + 1] = {};
-    float* d_dyn_morph_p_cum_ = nullptr;          // [1] cumulative draft prob for 3-way Dyn-Morph
+    float* d_dyn_morph_p_cum_ = nullptr;          // [4] cumulative draft stats {P3, E_c3, ...} for 3-way Renewal-Reward Dyn-Morph
+    // Wave 7B: 3-Tier FR-Spec + Per-Slot Dynamic Context OOV-64 Exact FP8 Rescore
+    static constexpr int kSlotOovCap = 64;
+    int draft_shortlist_latin_size_ = 0;
+    std::vector<int32_t> vocab_to_draft_pos_;     // [vocab_size] vocab_id -> shortlist row index (O(1) OOV check!)
+    int32_t* d_slot_oov_toks_ = nullptr;          // [kMaxBatchSlots * kSlotOovCap] device OOV vocab IDs (-1 = empty)
+    int32_t  h_slot_oov_toks_[kMaxBatchSlots][kSlotOovCap] = {};
+    int      slot_oov_cursor_[kMaxBatchSlots] = {};
+    bool     slot_oov_dirty_[kMaxBatchSlots] = {};
+    int      slot_oov_last_vscan_[kMaxBatchSlots] = {};
+    int      slot_latin_cnt_[kMaxBatchSlots] = {};
+    bool     slot_use_latin_tier_[kMaxBatchSlots] = {};
+    void     sync_slot_oov_to_device(int slot, int active_v_scan);
     cudaGraphExec_t g_mtp_c1_while_[kMaxVerifySlots + 1] = {};
     int g_mtp_c1_while_key_[kMaxVerifySlots + 1] = {};
     cudaGraphExec_t g_peagle3_p_draft_ = nullptr;
@@ -1930,15 +1948,20 @@ private:
         }
         return Vd;
     }
-    int mtp_w2_scan_rows(bool allow_shortlist) const {
+    int mtp_w2_scan_rows(bool allow_shortlist, int slot = -1) const {
         const int Vd = (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
         if (!allow_shortlist) return Vd;
         const int base = trunk_w2_scan_rows(true);
-        return (opts_.draft_vocab_size > 0) ? std::min(base, opts_.draft_vocab_size) : base;
+        int cut = (opts_.draft_vocab_size > 0) ? std::min(base, opts_.draft_vocab_size) : base;
+        if (slot >= 0 && slot < kMaxBatchSlots && slot_use_latin_tier_[slot] &&
+            draft_shortlist_latin_size_ > cut && draft_shortlist_latin_size_ <= base) {
+            cut = draft_shortlist_latin_size_;
+        }
+        return cut;
     }
-    void emit_draft_head_argmax_on_stream(const __nv_bfloat16* d_h_row, bool use_cs, bool allow_shortlist = true);
+    void emit_draft_head_argmax_on_stream(const __nv_bfloat16* d_h_row, bool use_cs, bool allow_shortlist = true, int slot = -1);
     void emit_draft_head_top2_on_stream(const __nv_bfloat16* d_h_row, bool allow_shortlist,
-                                        int32_t* dst_top1, int32_t* dst_top2);
+                                        int32_t* dst_top1, int32_t* dst_top2, int slot = -1);
     void emit_draft_head_sample_on_stream(const __nv_bfloat16* d_h_row, int step_idx, bool allow_shortlist,
                                           int32_t* dst_tok, int32_t* saved_ids, float* saved_probs,
                                           int32_t* dst_tok_b0 = nullptr, float* saved_probs_b0 = nullptr);
@@ -2017,7 +2040,7 @@ private:
     void emit_draft_head_batch_on_stream(const __nv_bfloat16* d_h_rows, int B, bool allow_shortlist);
     bool can_use_fast_trunk_lm_head(int M, bool allow_shortlist) const;
     void emit_draft_head_conf_on_stream(const __nv_bfloat16* d_h_row, bool allow_shortlist,
-                                        int32_t* dst_tok, void* dst_conf);
+                                        int32_t* dst_tok, void* dst_conf, int slot = -1);
     void run_trunk_packed_prefill_on_stream(int B, const int* slots, const int* lens, int T_sum,
                                             bool last_token_only_tail);
     void run_moe(const ShortcutMoeWeights& w, const __nv_bfloat16* x_routed, const __nv_bfloat16* x_shared,
