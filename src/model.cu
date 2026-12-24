@@ -51,6 +51,8 @@ namespace chonk {
 // measured faster at long context (2774 vs 2656 tok/s at 280K). SPARK_LEGACY_INDEXER=1
 // restores the row-based score+fast-select path. Exactness: tests/test_topk_equiv.cu.
 static const bool g_stream_idx = (std::getenv("SPARK_LEGACY_INDEXER") == nullptr);
+// Row-based path only: use the block-bound shortlist select instead of the fast select.
+static const bool g_use_shortlist = (std::getenv("SPARK_SHORTLIST") != nullptr);
 
 
 using namespace chonk::kernels;
@@ -7074,7 +7076,7 @@ void NemoChonkEngine::run_dsa(
                             d_idx_scores_,
                             d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk,
                             d_idx_topk_len_ + T_dense + t0, sp_pos, score_stride, cfg_.dsa.topk, bt, stream_,
-                            d_idx_blockmax_, bm_stride);
+                            g_use_shortlist ? d_idx_blockmax_ : nullptr, bm_stride);
                     }
                 }
                 if (st.fp8_kv) {
@@ -7228,7 +7230,7 @@ void NemoChonkEngine::run_dsa(
                         d_idx_scores_,
                         d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk,
                         d_idx_topk_len_ + t0, cur_pos, score_stride, cfg_.dsa.topk, bt, stream_,
-                        bt >= 16 ? d_idx_blockmax_ : nullptr, bm_stride);
+                        g_use_shortlist && bt >= 16 ? d_idx_blockmax_ : nullptr, bm_stride);
                 }
             }
         }
@@ -7354,7 +7356,7 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
                         d_idx_scores_,
                         d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk,
                         d_idx_topk_len_ + T_dense + t0, sp_pos, score_stride, cfg_.dsa.topk, bt, s,
-                        d_idx_blockmax_, bm_stride);
+                        g_use_shortlist ? d_idx_blockmax_ : nullptr, bm_stride);
                 }
             }
             if (st.fp8_kv) {
@@ -7414,7 +7416,7 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
                 d_idx_scores_,
                 d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk,
                 d_idx_topk_len_ + t0, cur_pos, score_stride, cfg_.dsa.topk, bt, s,
-                bt >= 16 ? d_idx_blockmax_ : nullptr, bm_stride);
+                g_use_shortlist && bt >= 16 ? d_idx_blockmax_ : nullptr, bm_stride);
         }
     }
     if (st.fp8_kv) {

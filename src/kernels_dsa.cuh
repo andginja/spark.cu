@@ -1209,22 +1209,6 @@ constexpr unsigned int kIdxSurvivorTarget = 4096; // 2x topk; wide band vs cap f
 // engine's allocation (model.hpp NemoChonkEngine::kIdxCandCap).
 constexpr int kIdxCandCap = 8192;
 
-// Indexer environment flags, resolved once per process so every call site sees the same
-// configuration. SPARK_SHORTLIST and SPARK_SELECT_RADIX only apply to the row-based
-// (legacy) select path.
-struct IdxSelectEnv {
-    bool use_shortlist;
-    bool use_radix;
-};
-
-inline const IdxSelectEnv& idx_select_env() {
-    static const IdxSelectEnv env = {
-        std::getenv("SPARK_SHORTLIST") != nullptr,
-        std::getenv("SPARK_SELECT_RADIX") != nullptr
-    };
-    return env;
-}
-
 __global__ void dsa_indexer_pilot_thresh_kernel(
     const float* __restrict__ pilot,   // [T, pilot_stride]
     int pilot_stride,
@@ -1358,21 +1342,18 @@ inline void launch_dsa_indexer_select_topk(
     // ~99.3rd percentile, so almost every 4096-key block's maximum exceeds it unless the
     // top-k mass is block-clustered (measured: not the case for this model's indexer).
     // Scanning unprunable blocks costs ~60x the radix path's streaming reads, so the
-    // shortlist is opt-in (SPARK_SHORTLIST=1, ignored when SPARK_SELECT_RADIX is set).
-    const IdxSelectEnv& env = idx_select_env();
-    if (env.use_shortlist && block_max != nullptr && bm_stride > 0 && pos_start + T > 8192 &&
+    // The caller opts in by passing the block maxima (the engine does so under
+    // SPARK_SHORTLIST=1).
+    if (block_max != nullptr && bm_stride > 0 && pos_start + T > 8192 &&
         topk <= 2048 && pos_start + T <= (256 * 4096)) {
         dsa_indexer_select_topk_shortlist_kernel<<<T, 256, 0, stream>>>(
             scores, block_max, bm_stride, topk_out, topk_len, pos_start, score_stride, topk, T);
     } else if (pos_start + T <= 4096) {
         dsa_indexer_select_topk_4k_kernel<<<T, 256, 0, stream>>>(
             scores, topk_out, topk_len, pos_start, score_stride, topk, T);
-    } else if (!env.use_radix) {
+    } else {
         // Default long-row path: fused single-read candidate-cache select.
         dsa_indexer_select_topk_fast_kernel<<<T, 256, 0, stream>>>(
-            scores, topk_out, topk_len, pos_start, score_stride, topk, T);
-    } else {
-        dsa_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
             scores, topk_out, topk_len, pos_start, score_stride, topk, T);
     }
 }
