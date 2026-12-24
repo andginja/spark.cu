@@ -7043,35 +7043,10 @@ void NemoChonkEngine::run_dsa(
                 }
             }
             if (T_sparse > 0) {
-                const int sp_pos_0 = kv_pos + T_dense;
-                if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr &&
-                    (sp_pos_0 + T_sparse) > 16384 && T_sparse >= 64) {
-                    // Wave 5C: Block-Level DoSA++ Exact Top-2048 Prefill Pruning (0.0000 KL!)
-                    const int n_qblk = (T_sparse + kDosaPrefillBlockQ - 1) / kDosaPrefillBlockQ;
-                    ensure_dosa_pf_scratch(n_qblk);
-                    launch_dosa_prefill_block_prune_v10(
-                        d_idx_q_fp8_ + static_cast<size_t>(T_dense) * 512,
-                        d_idx_w_tilde_ + static_cast<size_t>(T_dense) * 4,
-                        st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax,
-                        d_dosa_pf_blk_ub_, d_dosa_pf_blk_ord_, d_dosa_pf_blk_seed_,
-                        d_dosa_pf_blk_tau_, d_dosa_pf_surv_pages_, d_dosa_pf_surv_cnt_,
-                        sp_pos_0, max_pages_per_seq_, cfg_.dsa.topk, T_sparse,
-                        nullptr, nullptr, stream_);
-                    launch_dosa_prefill_block_exact_topk2048_v10(
-                        d_idx_q_fp8_ + static_cast<size_t>(T_dense) * 512,
-                        d_idx_w_tilde_ + static_cast<size_t>(T_dense) * 4,
-                        st.idx_k_fp8, st.idx_k_scale,
-                        d_dosa_pf_surv_pages_, d_dosa_pf_surv_cnt_,
-                        d_idx_topk_ + static_cast<size_t>(T_dense) * cfg_.dsa.topk,
-                        d_idx_topk_len_ + T_dense,
-                        sp_pos_0, max_pages_per_seq_, cfg_.dsa.topk, T_sparse,
-                        nullptr, stream_);
-                } else {
-                    for (int t0 = 0; t0 < T_sparse; t0 += kIdxScoreTile) {
-                        const int bt = std::min(kIdxScoreTile, T_sparse - t0);
-                        const int sp_pos = kv_pos + T_dense + t0;
-                        launch_dsa_indexer_tile(st, T_dense + t0, sp_pos, bt, nullptr, T_dense + t0, stream_);
-                    }
+                for (int t0 = 0; t0 < T_sparse; t0 += kIdxScoreTile) {
+                    const int bt = std::min(kIdxScoreTile, T_sparse - t0);
+                    const int sp_pos = kv_pos + T_dense + t0;
+                    launch_dsa_indexer_tile(st, T_dense + t0, sp_pos, bt, nullptr, T_dense + t0, stream_);
                 }
                 if (st.fp8_kv) {
                     launch_dsa_sparse_mqa_union_g2_prefill(
@@ -7139,21 +7114,6 @@ void NemoChonkEngine::run_dsa(
                     d_idx_topk_, d_idx_topk_len_,
                     kv_pos, max_pages_per_seq_, dosa_max_cands_stride_,
                     cfg_.dsa.topk, T, pt_gpu, nullptr, stream_);
-            } else if (opts_.dosa_v10 && st.dosa_page_minmax != nullptr &&
-                       max_pos_end_all > 16384 && T >= 64) {
-                // Wave 5C: Block-Level DoSA++ Exact Top-2048 Prefill Pruning (paged, 0.0000 KL!)
-                const int n_qblk = (T + kDosaPrefillBlockQ - 1) / kDosaPrefillBlockQ;
-                ensure_dosa_pf_scratch(n_qblk);
-                launch_dosa_prefill_block_prune_v10(
-                    d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax,
-                    d_dosa_pf_blk_ub_, d_dosa_pf_blk_ord_, d_dosa_pf_blk_seed_,
-                    d_dosa_pf_blk_tau_, d_dosa_pf_surv_pages_, d_dosa_pf_surv_cnt_,
-                    kv_pos, max_pages_per_seq_, cfg_.dsa.topk, T, pt_gpu, nullptr, stream_);
-                launch_dosa_prefill_block_exact_topk2048_v10(
-                    d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
-                    d_dosa_pf_surv_pages_, d_dosa_pf_surv_cnt_,
-                    d_idx_topk_, d_idx_topk_len_,
-                    kv_pos, max_pages_per_seq_, cfg_.dsa.topk, T, pt_gpu, stream_);
             } else {
                 for (int t0 = 0; t0 < T; t0 += kIdxScoreTile) {
                     const int bt = std::min(kIdxScoreTile, T - t0);
