@@ -502,8 +502,10 @@ struct EngineOptions {
             o = from_preset("v10-exact");
             o.w1_bitplane_c = 0.45f;
             o.prefill_sp24 = false;
-        } else if (name == "v10-lossless-turbo") {
-            // V10 Adaptive-Routing Turbo Tier (v10-lossless + V9EdgeProtected sched=6, k_min=6, mass=0.955, ratio=0.045, KL ~ 0.011!):
+        } else if (name == "v10-crown" || name == "v10-lossless-turbo") {
+            // V10-Crown Recommended Native 4-Bit Preset (v10-lossless + Edge-Protected Adaptive Routing:
+            //   sched=6, k_min=6, mass=0.955, ratio=0.045, MeanKL=0.0100, Top5=100%, 0 extra quant files!
+            //   "v10-lossless-turbo" retained as backward-compatible alias.)
             o = from_preset("v10-lossless");
             o.moe_k_min = 6;
             o.moe_k_schedule = 6;
