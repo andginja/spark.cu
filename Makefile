@@ -46,7 +46,8 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
                $(SRC_DIR)/kernels_bitplane_w1_v10.cuh $(SRC_DIR)/kernels_silicon_v10.cuh \
                $(SRC_DIR)/kernels_moe_v10_fast.cuh $(SRC_DIR)/kernels_gdp_proj_v10.cuh \
                $(SRC_DIR)/kernels_tree_dosa_v10.cuh $(SRC_DIR)/kernels_dflash_dspark_v10.cuh \
-               $(SRC_DIR)/v10_qtip_eora_format.hpp $(SRC_DIR)/kernels_qtip_eora_w1_v10.cuh
+               $(SRC_DIR)/v10_qtip_eora_format.hpp $(SRC_DIR)/kernels_qtip_eora_w1_v10.cuh \
+               $(SRC_DIR)/v11_fitq_eora_format.hpp $(SRC_DIR)/kernels_fitq_eora_v11.cuh
 
 .PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server \
         test_spec_tree test_suffix_automaton test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 clean

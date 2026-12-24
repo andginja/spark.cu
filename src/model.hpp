@@ -266,6 +266,13 @@ struct EngineOptions {
     // V10-Turbo Pillar 2B: Zero-Spill 3INST QTIP-2b + Decoupled SVD-EoRA r=16 Hyb W1 Engine
     std::string qtip_eora_w1_file;   // Optional --qtip-eora-w1 <path.bin> (QTIP10V1 binary, W1-only; W2 stays native MXFP4-S2!)
     float qtip_eora_c = 0.45f;       // EoRA-First conformal early-exit mult (0.0=full, 1.0=exact Cauchy-Schwarz, 0.45=conformal)
+    // V11-Turbo (`FITQ-EoRA`, FITQ11V1): Unified 3-Family Fractional Trellis + EoRA Engine
+    std::string fitq_eora_file;      // Optional --fitq-eora <path.bin> (FITQ11V1 container)
+    float fitq_eora_c = 0.45f;       // Family B MoE W1 EoRA-First Early-Exit conformal multiplier
+    bool  fitq_nonmoe = true;        // --fitq-nonmoe 0|1 (Family A Dense + Family C Shared/Dense W2)
+    bool  fitq_w1 = true;            // --fitq-w1 0|1 (Family B MoE W1)
+    bool  fitq_w2 = true;            // --fitq-w2 0|1 (Family C MoE W2)
+    int   fitq_max_m = 12;           // Max decode batch M for FITQ dispatch when native prefill weights exist (1..16)
     // Wave 5E Zero-KL Silicon, Drafting & Concurrency flags
     bool  v10_dyn_morph = false;     // 0-Sync CUDA 13 3-Way Dynamic Morph: {Tree-5 (M=5), Chain-4 (M=5), Chain-6 (M=7)}
     float stoch_draft_temp_scale = 0.80f; // Decoupled draft temp T_d = scale * T for Wave 5C Block/Tree5 exact T>0 verify (0.0000 KL!)
@@ -506,6 +513,15 @@ struct EngineOptions {
             //     exact MXFP4-S2 W2, exact k=10 routing; pair with --qtip-eora-w1 <path.bin> and optional --v10-turbo-adaptive!)
             o = from_preset("v10-lossless");
             o.qtip_eora_c = 0.45f;
+        } else if (name == "v10-fitq-turbo") {
+            // V10-FITQ-Turbo (`FITQ11V1`) Unified 3-Family Fractional Trellis + EoRA Champion:
+            //   - Inherits v10-turbo defaults + enables FITQ11V1 dispatch (pair with --fitq-eora <path.bin>,
+            //     supports --v10-turbo-adaptive, --free-mxfp4-prefill, and granular --fitq-{nonmoe,w1,w2} toggles!)
+            o = from_preset("v10-turbo");
+            o.fitq_eora_c = 0.45f;
+            o.fitq_nonmoe = true;
+            o.fitq_w1 = true;
+            o.fitq_w2 = true;
         }
         return o;
     }
@@ -547,6 +563,34 @@ struct Nvfp4PackedWeight {
 };
 #endif
 
+struct FitqDense2DGpu {
+    bool loaded = false;
+    uint8_t rate = 0;            // spark_v11::fitq_eora::V11TrellisRate
+    uint8_t codec = 0;           // spark_v11::fitq_eora::V11TrellisCodec
+    uint32_t eora_rank = 0;
+    bool project_x_perp = true;
+    bool seeded_scale3 = true;
+    bool has_sq = false;
+    void* d_slab = nullptr;
+    size_t slab_bytes = 0;
+    const __half*   sq_scale = nullptr;
+    const __half*   v_eora = nullptr;
+    const __half*   u_eora = nullptr;
+    const uint32_t* w_trellis = nullptr;
+    const uint16_t* s_g64 = nullptr;
+};
+
+struct FitqW2ColSpGpu {
+    bool loaded = false;
+    uint8_t rate = 0;            // spark_v11::fitq_eora::V11TrellisRate
+    uint8_t codec = 0;           // spark_v11::fitq_eora::V11TrellisCodec
+    bool seeded_scale3 = true;
+    void* d_slab = nullptr;
+    size_t slab_bytes = 0;
+    const uint32_t* w_col_trellis = nullptr;
+    const uint16_t* s_col_g64 = nullptr;
+};
+
 struct LinearWeight {
     int out_dim = 0;
     int in_dim = 0;
@@ -572,6 +616,8 @@ struct LinearWeight {
     bool l2_persist = false;                   // Wave 5E 18 MiB L2-pinned MTP hot slab (use L2::evict_last!)
     uint8_t* w_sp24_mxfp4 = nullptr;   // V10 optional MXFP4 E2M1 row-major shadow for 2:4 OMMA.SF.SP prefill W2
     uint8_t* s_sp24_ue8m0 = nullptr;   // V10 optional UE8M0 scales for 2:4 OMMA.SF.SP prefill W2
+    FitqDense2DGpu fitq_dense;         // V11 FITQ-EoRA Family A Dense 2D 16x16 WHT + EoRA (+ optional SmoothQuant)
+    FitqW2ColSpGpu fitq_w2_colsp;      // V11 FITQ-EoRA Family C 1D Left-WHT64 Col-Sparse (Shared/Dense W2)
     bool is_fp8() const { return dtype == WeightDType::FP8; }
     bool is_mxfp4() const { return dtype == WeightDType::MXFP4; }
     bool is_int4() const { return dtype == WeightDType::INT4; }
@@ -638,6 +684,33 @@ struct QtipEoraW1LayerGpu {
     bool project_x_perp = true;
 };
 
+struct FitqMoeW1LayerGpu {
+    bool loaded = false;
+    uint8_t rate = 0;            // Homogeneous layer V11TrellisRate (3.0b or 3.5b)
+    uint8_t codec = 0;           // V11TrellisCodec
+    bool project_x_perp = true;
+    bool seeded_scale3 = true;
+    void* d_slab = nullptr;
+    size_t slab_bytes = 0;
+    const __half*    v16_shared = nullptr;
+    const uint32_t** w_trellis_ptrs = nullptr;
+    const void**     u16_hyb_ptrs = nullptr;    // const spark_v11::fitq_eora::V11U16HybRowRaw* const*
+    const uint16_t** s_g64_ptrs = nullptr;
+    const float**    u_col_sc_ptrs = nullptr;
+};
+
+struct FitqMoeW2LayerGpu {
+    bool loaded = false;
+    uint8_t uniform_rate = 0;    // Non-zero iff all E experts share one rate; 0 => mixed per-expert d_exp_rates!
+    uint8_t codec = 0;           // V11TrellisCodec
+    bool seeded_scale3 = true;
+    void* d_slab = nullptr;
+    size_t slab_bytes = 0;
+    const uint32_t** w2_col_ptrs = nullptr;
+    const uint16_t** s2_col_ptrs = nullptr;
+    const uint8_t*   d_exp_rates = nullptr;     // [E] V11TrellisRate per expert
+};
+
 struct ShortcutMoeWeights {
     __nv_bfloat16* shortcut_read_logit = nullptr; // [3] (null for MTP)
     __nv_bfloat16* shortcut_pre_norm = nullptr;   // [3072]
@@ -698,6 +771,9 @@ struct ShortcutMoeWeights {
     bool is_mtp_layer = false;                    // Wave 5E true for mtp_layers.0 (enables L2::evict_last!)
     // V10-Turbo Pillar 2B: 3INST QTIP-2b + Decoupled SVD-EoRA r=16 Hyb W1 (W1-only; W2 stays native MXFP4-S2!)
     QtipEoraW1LayerGpu qtip_eora;
+    // V11-Turbo (`FITQ-EoRA`, FITQ11V1): Family B MoE W1 + Family C MoE W2!
+    FitqMoeW1LayerGpu fitq_w1;
+    FitqMoeW2LayerGpu fitq_w2;
 };
 
 struct MtpWeights {
@@ -1600,6 +1676,19 @@ private:
     float*  d_int4_gsum_ = nullptr;            // [T * 384] FP32 group-32 activation sums for INT4/W3 GEMV
     __half* d_fp8_x_h_moe_ = nullptr;          // [16 * 12288] dedicated FP16 scratch for dual-stream Shortcut-MoE (race-free!)
     float*  d_int4_gsum_moe_ = nullptr;        // [16 * 384] dedicated INT4 gsum scratch for dual-stream Shortcut-MoE (race-free!)
+    // V11 FITQ-EoRA dual-stream prep scratch ([0]=stream_, [1]=gdp_stream_; allocated only when --fitq-eora is set!)
+    float*  d_fitq_dense_z_[2] = {};           // [16 * 64] FP32
+    __half* d_fitq_dense_xh_[2] = {};          // [16 * 12288] FP16
+    int8_t* d_fitq_dense_xi8_[2] = {};         // [16 * 12288] INT8
+    float*  d_fitq_dense_xsc_[2] = {};         // [16 * 192] FP32
+    float*  d_fitq_dense_xsum_[2] = {};        // [16 * 192] FP32
+    float*  d_fitq_moe_z_[2] = {};             // [16 * 16] FP32
+    float*  d_fitq_moe_pnorm_[2] = {};         // [16] FP32
+    __half* d_fitq_moe_xh_[2] = {};            // [16 * 768] FP16
+    int8_t* d_fitq_moe_xi8_[2] = {};           // [16 * 768] INT8
+    float*  d_fitq_moe_xsc_[2] = {};           // [16 * 12] FP32
+    float*  d_fitq_moe_xsum_[2] = {};          // [16 * 12] FP32
+    float*  d_fitq_w2_f32_[2] = {};            // [16 * 3072] pre-zeroed FP32 rotated scratch for coalesced Split-K Shared/Dense W2
     float*  d_moe_w2_tmp_ = nullptr;           // [50 * 5 * 768] L2-resident zero-atomic MoE W2 scratch (750 KiB!)
     uint32_t* d_moe_h_nz_mask_ = nullptr;      // Wave 5A [kMaxVerifySlots * 10 * 128] 1-bit W1->W2 active mask (61.4 KiB!)
     // Wave 5C Cascade-DSA + Block-DoSA++ Prefill scratch
@@ -1874,10 +1963,12 @@ private:
     void load_moe_weights(const SafetensorsLoader& st, const std::string& prefix, bool has_wide_res,
                           ShortcutMoeWeights& w, std::vector<uint8_t>& stage_buf, bool skip_mxfp4_slabs = false,
                           const SafetensorsLoader* overlay = nullptr, int ckpt_idx = -1,
-                          bool skip_w1_bitplane = false);
+                          bool skip_w1_bitplane = false, bool skip_dead_neuron_permute = false,
+                          bool skip_shared_w2_col = false);
     void convert_moe_to_wht64_on_gpu(ShortcutMoeWeights& w, bool is_q3);
     void load_moe_wht64_file(const std::string& path);
     void load_qtip_eora_w1_file(const std::string& path);
+    void load_fitq_eora_file(const std::string& path);
     void load_nonmoe_wht64_file(const std::string& path);
     bool run_moe_wht64_experts(const ShortcutMoeWeights& w, int T, bool adaptive_moe, int moe_slot = -1, cudaStream_t s = nullptr);
     void load_dflash2(const std::string& dir);
