@@ -50,10 +50,7 @@ void RequestHandle::stream(const TokenEmitFn& emit_token, GenerationStats& stats
                        state_->finished.load(std::memory_order_acquire) ||
                        !state_->client_alive.load(std::memory_order_acquire);
             });
-            while (!state_->pending_tokens.empty()) {
-                local_batch.push_back(state_->pending_tokens.front());
-                state_->pending_tokens.pop_front();
-            }
+            local_batch.swap(state_->pending_tokens);
             done = state_->finished.load(std::memory_order_acquire);
         }
 
@@ -160,6 +157,7 @@ std::shared_ptr<RequestHandle> ContinuousBatchScheduler::submit(ScheduledRequest
     st->enqueued_us = now_steady_us();
     st->req = std::move(req);
     st->stats.prompt_tokens = static_cast<int32_t>(st->req.prompt_ids.size());
+    st->pending_tokens.reserve(16);
 
     auto handle = std::make_shared<RequestHandle>(st, [this]() { wake_loop(); });
 
@@ -226,6 +224,8 @@ SchedulerStats ContinuousBatchScheduler::stats() const {
     s.total_rep_guard_stops = total_rep_guard_stops_.load(std::memory_order_relaxed);
     s.total_prefill_chunks = total_prefill_chunks_.load(std::memory_order_relaxed);
     s.total_srpt_reorders = total_srpt_reorders_.load(std::memory_order_relaxed);
+    s.total_batch_prefills = total_batch_prefills_.load(std::memory_order_relaxed);
+    s.total_burst_coalesces = total_burst_coalesces_.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -433,6 +433,79 @@ void ContinuousBatchScheduler::scheduler_loop() {
     const bool backend_batch_pf = backend_.supports_batch_prefill();
     const int32_t chunk_sz = std::max<int32_t>(256, cfg_.prefill_chunk_tokens);
     const int32_t tick_budget = std::max<int32_t>(chunk_sz, cfg_.prefill_token_budget_per_tick);
+    int64_t last_multi_batch_us = 0;
+    int32_t slots_freed_last_tick = 0;
+
+    auto is_short_burst_candidate = [](const std::shared_ptr<RequestHandle::SharedState>& st) -> bool {
+        if (!st || !st->client_alive.load(std::memory_order_acquire)) return true;
+        const size_t plen = st->req.prompt_ids.size();
+        return st->req.images.empty() && plen > 0u && plen <= 2048u && st->req.sampling.max_tokens > 1;
+    };
+
+    // V10 Wave 2B-2: Adaptive sliding-window burst coalescer (zero busy-wait, cv.wait_until driven).
+    // Waits briefly ONLY for short generative text prompts (<= 2048 tok, max_tokens > 1) so concurrent
+    // C4/C8/C16/C32 arrivals coalesce into ONE packed prefill_batch() instead of running Request #0 solo!
+    // Adds 0.000 ms to Warm/Cold 8K (plen > 2048) and max_tokens == 1 requests.
+    auto coalesce_arrival_burst = [&](int32_t target_count, int32_t max_wait_us, bool allow_cold_probe) {
+        if (max_batch_ <= 1 || max_wait_us <= 0 || target_count <= 1) return;
+        const int32_t probe_us = std::max<int32_t>(0, std::min<int32_t>(cfg_.burst_coalesce_probe_us, max_wait_us));
+        const int32_t gap_us   = std::max<int32_t>(100, std::min<int32_t>(cfg_.burst_coalesce_gap_us, max_wait_us));
+
+        std::unique_lock<std::mutex> lk(queue_mutex_);
+        if (waiting_queue_.empty() || static_cast<int32_t>(waiting_queue_.size()) >= target_count) {
+            return;
+        }
+        for (const auto& st : waiting_queue_) {
+            if (!is_short_burst_candidate(st)) return;
+        }
+
+        const int64_t now_us = now_steady_us();
+        const bool recent_multi = (last_multi_batch_us > 0 && (now_us - last_multi_batch_us) <= 10'000'000);
+        const int32_t first_wait_us =
+            (waiting_queue_.size() >= 2u || recent_multi) ? gap_us : (allow_cold_probe ? probe_us : 0);
+        if (first_wait_us <= 0) return;
+
+        using steady_clock = std::chrono::steady_clock;
+        const auto t_start = steady_clock::now();
+        const auto hard_deadline = t_start + std::chrono::microseconds(max_wait_us);
+        auto step_deadline = std::min(hard_deadline, t_start + std::chrono::microseconds(first_wait_us));
+
+        const size_t initial_q = waiting_queue_.size();
+        while (running_.load(std::memory_order_acquire) &&
+               static_cast<int32_t>(waiting_queue_.size()) < target_count) {
+            const size_t seen_q = waiting_queue_.size();
+            queue_cv_.wait_until(lk, step_deadline, [&]() {
+                return !running_.load(std::memory_order_acquire) ||
+                       waiting_queue_.size() > seen_q;
+            });
+            if (!running_.load(std::memory_order_acquire)) break;
+            if (waiting_queue_.size() <= seen_q) {
+                // Quiet gap elapsed with no new arrival -> burst is complete!
+                break;
+            }
+            // Check newly arrived entries; bail immediately if any non-short/non-text prompt joined
+            bool all_short = true;
+            for (size_t i = seen_q; i < waiting_queue_.size(); ++i) {
+                if (!is_short_burst_candidate(waiting_queue_[i])) {
+                    all_short = false;
+                    break;
+                }
+            }
+            if (!all_short) break;
+            if (static_cast<int32_t>(waiting_queue_.size()) >= target_count) break;
+
+            const auto now_tp = steady_clock::now();
+            if (now_tp >= hard_deadline) break;
+            step_deadline = std::min(hard_deadline, now_tp + std::chrono::microseconds(gap_us));
+        }
+
+        if (waiting_queue_.size() > initial_q) {
+            total_burst_coalesces_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (waiting_queue_.size() >= 2u) {
+            last_multi_batch_us = now_steady_us();
+        }
+    };
 
     auto process_emitted_token = [&](ActiveSlot& slot, int32_t tok) -> bool {
         if (!slot.state->client_alive.load(std::memory_order_acquire)) {
@@ -480,18 +553,12 @@ void ContinuousBatchScheduler::scheduler_loop() {
                                            int32_t p_len,
                                            int32_t cached_prefix,
                                            double prefill_ms,
-                                           int32_t first_token) {
+                                           int32_t first_token,
+                                           bool update_active_atomic = true) {
         total_prompt_tokens_.fetch_add(static_cast<uint64_t>(p_len), std::memory_order_relaxed);
         total_cached_prefix_tokens_.fetch_add(
             static_cast<uint64_t>(std::max<int32_t>(0, cached_prefix)),
             std::memory_order_relaxed);
-
-        {
-            std::lock_guard<std::mutex> lk(st->mu);
-            st->stats.prompt_tokens = p_len;
-            st->stats.cached_prefix_tokens = std::max<int32_t>(0, cached_prefix);
-            st->stats.prefill_ms = prefill_ms;
-        }
 
         ActiveSlot slot;
         slot.slot_id = sid;
@@ -528,9 +595,72 @@ void ContinuousBatchScheduler::scheduler_loop() {
             }
         }
 
+        // Fast single-lock path: coalesce prompt stats + first_token emission into ONE lock when not using on_token!
+        auto& sst = slot.state;
+        const bool alive = sst->client_alive.load(std::memory_order_acquire);
+        if (!alive || first_token == eos_id) {
+            {
+                std::lock_guard<std::mutex> lk(sst->mu);
+                sst->stats.prompt_tokens = p_len;
+                sst->stats.cached_prefix_tokens = std::max<int32_t>(0, cached_prefix);
+                sst->stats.prefill_ms = prefill_ms;
+            }
+            finish_slot(slot, "stop", !alive);
+            return;
+        }
+
+        if (!sst->req.on_token) {
+            slot.desc.generated_tokens = 1;
+            slot.desc.last_token = first_token;
+            total_completion_tokens_.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(sst->mu);
+                sst->stats.prompt_tokens = p_len;
+                sst->stats.cached_prefix_tokens = std::max<int32_t>(0, cached_prefix);
+                sst->stats.prefill_ms = prefill_ms;
+                sst->pending_tokens.push_back(first_token);
+                sst->stats.completion_tokens = 1;
+            }
+            sst->cv.notify_one();
+
+            if (!sst->client_alive.load(std::memory_order_acquire)) {
+                finish_slot(slot, "stop", true);
+                return;
+            }
+            if (slot.use_think_guard) {
+                ThinkGuardAction act = slot.think_guard.on_token(first_token);
+                slot.desc.think_end_logit_bias = act.think_end_logit_bias;
+                slot.desc.force_close_think = act.force_close_think;
+                if (act.force_stop) {
+                    finish_slot(slot, "stop", false);
+                    return;
+                }
+            } else {
+                slot.desc.think_end_logit_bias = 0.0f;
+                slot.desc.force_close_think = false;
+            }
+            if (slot.desc.generated_tokens >= slot.desc.sampling.max_tokens) {
+                finish_slot(slot, "length", false);
+                return;
+            }
+            active.push_back(std::move(slot));
+            if (update_active_atomic) {
+                active_slots_count_.store(active.size(), std::memory_order_relaxed);
+            }
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(sst->mu);
+            sst->stats.prompt_tokens = p_len;
+            sst->stats.cached_prefix_tokens = std::max<int32_t>(0, cached_prefix);
+            sst->stats.prefill_ms = prefill_ms;
+        }
         if (process_emitted_token(slot, first_token)) {
             active.push_back(std::move(slot));
-            active_slots_count_.store(active.size(), std::memory_order_relaxed);
+            if (update_active_atomic) {
+                active_slots_count_.store(active.size(), std::memory_order_relaxed);
+            }
         }
     };
 
@@ -613,7 +743,26 @@ void ContinuousBatchScheduler::scheduler_loop() {
             prefilling_slots_count_.store(prefilling.size(), std::memory_order_relaxed);
         }
 
-        // 2. SRPT Admission + Non-Blocking Chunked Prefill Interleaving + V9 Short-Prompt Packed Batch Prefill
+        // 2. SRPT Admission + Non-Blocking Chunked Prefill Interleaving + V9/V10 Packed Batch Prefill
+        //    First: if starting a fresh wave from idle (active & prefilling empty) or right after
+        //    a multi-slot completion, coalesce simultaneous HTTP burst arrivals so Request #0 NEVER
+        //    runs prefill_slot() alone while #1..#31 arrive 1-3 ms later!
+        if (running_.load(std::memory_order_acquire) && prefilling.empty()) {
+            const int32_t w_now = static_cast<int32_t>(waiting_count_.load(std::memory_order_relaxed));
+            if (active.empty() && w_now > 0) {
+                coalesce_arrival_burst(max_batch_, cfg_.burst_coalesce_max_us, /*allow_cold_probe=*/true);
+            } else if (!active.empty() && slots_freed_last_tick >= 2 && w_now >= 1) {
+                const int32_t free_slots_now = max_batch_ - static_cast<int32_t>(active.size());
+                const int32_t cur_load_now = static_cast<int32_t>(active.size()) + w_now;
+                if (backend_batch_pf && free_slots_now >= 2 && cur_load_now >= 2 && w_now < slots_freed_last_tick) {
+                    const int32_t target = std::min(free_slots_now, slots_freed_last_tick);
+                    const int32_t cap_us = std::min<int32_t>(cfg_.burst_coalesce_max_us, 3000);
+                    coalesce_arrival_burst(target, cap_us, /*allow_cold_probe=*/false);
+                }
+            }
+        }
+        slots_freed_last_tick = 0;
+
         //    Token-budgeted: while active decode slots exist, cap total prefill work per tick
         //    to `tick_budget` (default 4096 tokens) so active C1..C64 decode streams NEVER stall
         //    behind a 32K/128K prefill or a burst of long prompts!
@@ -633,12 +782,11 @@ void ContinuousBatchScheduler::scheduler_loop() {
             const int32_t cur_total_load = static_cast<int32_t>(active.size() + prefilling.size()) + cur_waiting;
             backend_.set_scheduler_load_hint(cur_total_load);
 
-            // V9 Packed Batch Prefill (evaluated on EVERY admission iteration!):
-            //   When total_load >= 9 (C16/C32/C64 where MTP is off) and >= 2 short text-only prompts are waiting
-            //   with free slots available, pack up to T_sum <= 4096 tokens into ONE shared trunk pass
-            //   (16-32x fewer MoE weight reads -> cuts C32 burst TTFT from 3.36s down to ~0.35s!).
-            //   Keep C1..C8 on prefill_slot() so 3-Tap Batched MTP stays 100% seeded!
-            if (backend_batch_pf && prefilling.empty() && cur_total_load >= 9 && cur_waiting >= 2) {
+            // V10 Wave 2C Packed Batch Prefill (evaluated on EVERY admission iteration!):
+            //   When total_load >= 2 (C4/C8/C16/C32/C64) and >= 2 short text-only prompts (<= 2048 tok)
+            //   are waiting with free slots available, pack up to T_sum <= 4096 tokens into ONE shared trunk pass
+            //   with full 3-Tap EAGLE-3 seeding for C4/C8/C16 Batched MTP!
+            if (backend_batch_pf && prefilling.empty() && cur_total_load >= 2 && cur_waiting >= 2) {
                 const int32_t free_slots = max_batch_ - static_cast<int32_t>(active.size() + prefilling.size());
                 if (free_slots >= 2) {
                     std::vector<std::shared_ptr<RequestHandle::SharedState>> batch_states;
@@ -654,7 +802,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                                 const auto& st = waiting_queue_[i];
                                 const int32_t plen = static_cast<int32_t>(st->req.prompt_ids.size());
                                 if (!st->client_alive.load(std::memory_order_acquire)) continue;
-                                if (!st->req.images.empty() || plen <= 0 || plen > 1024 || st->req.sampling.max_tokens <= 0) continue;
+                                if (!st->req.images.empty() || plen <= 0 || plen > 2048 || st->req.sampling.max_tokens <= 0) continue;
                                 if (t_sum + plen > max_pack_tokens) continue;
                                 const double sc = cfg_.enable_srpt
                                     ? srpt_priority_score(plen, st->enqueued_us, now_us)
@@ -707,6 +855,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                         const int64_t tb1 = now_steady_us();
                         const double wall_ms = static_cast<double>(std::max<int64_t>(0, tb1 - tb0)) / 1000.0;
                         total_prefill_chunks_.fetch_add(1, std::memory_order_relaxed);
+                        total_batch_prefills_.fetch_add(1, std::memory_order_relaxed);
 
                         for (size_t i = 0; i < items.size(); ++i) {
                             auto& st = batch_states[i];
@@ -739,9 +888,11 @@ void ContinuousBatchScheduler::scheduler_loop() {
                                 total_failed_.fetch_add(1, std::memory_order_relaxed);
                             } else {
                                 promote_prefilled_to_active(
-                                    sid, std::move(st), p_len, pr.cached_prefix_tokens, pms, pr.first_token);
+                                    sid, std::move(st), p_len, pr.cached_prefix_tokens, pms, pr.first_token,
+                                    /*update_active_atomic=*/false);
                             }
                         }
+                        active_slots_count_.store(active.size(), std::memory_order_relaxed);
                         prefill_tokens_spent += std::max<int32_t>(1, t_sum);
                         continue;
                     } else if (batch_states.size() == 1u) {
@@ -950,13 +1101,28 @@ void ContinuousBatchScheduler::scheduler_loop() {
             break;
         }
 
-        // 4. Build batched decode descriptors for all B active slots (B = 1..max_batch_, dynamically sized!)
-        batch_descs.clear();
-        for (const auto& slot : active) {
-            batch_descs.push_back(slot.desc);
+        // 4. Build batched decode descriptors in-place (avoids per-step SamplingParams heap copies!)
+        const size_t n_act = active.size();
+        batch_descs.resize(n_act);
+        for (size_t i = 0; i < n_act; ++i) {
+            const SlotDescriptor& src = active[i].desc;
+            SlotDescriptor& dst = batch_descs[i];
+            if (dst.request_seq != src.request_seq) {
+                dst = src;
+            } else {
+                dst.slot_id = src.slot_id;
+                dst.last_token = src.last_token;
+                dst.kv_pos = src.kv_pos;
+                dst.generated_tokens = src.generated_tokens;
+                dst.think_end_logit_bias = src.think_end_logit_bias;
+                dst.force_close_think = src.force_close_think;
+            }
         }
 
-        const uint64_t cur_b = static_cast<uint64_t>(batch_descs.size());
+        const uint64_t cur_b = static_cast<uint64_t>(n_act);
+        if (cur_b >= 2u) {
+            last_multi_batch_us = now_steady_us();
+        }
         uint64_t prev_max = max_concurrent_batch_.load(std::memory_order_relaxed);
         while (cur_b > prev_max &&
                !max_concurrent_batch_.compare_exchange_weak(prev_max, cur_b, std::memory_order_relaxed)) {
@@ -1111,10 +1277,12 @@ void ContinuousBatchScheduler::scheduler_loop() {
         }
 
         // 7. Compact finished slots immediately so freed slots admit queued requests on next iteration
+        const size_t active_before_compact = active.size();
         active.erase(
             std::remove_if(active.begin(), active.end(),
                            [](const ActiveSlot& s) { return s.finished; }),
             active.end());
+        slots_freed_last_tick = static_cast<int32_t>(active_before_compact - active.size());
         active_slots_count_.store(active.size(), std::memory_order_relaxed);
     }
 }
