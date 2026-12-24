@@ -819,6 +819,91 @@ __device__ __forceinline__ void bitonic_sort_u64(uint64_t* a, int n, Cmp cmp, in
     }
 }
 
+// Exact top-k of n distinct packed (key<<32 | idx) pairs under (key desc, idx asc).
+// The flipped domain p ^ 0xFFFFFFFF orders exactly that way, so a histogram-only
+// radix SELECT (no scatter, therefore no stability requirement) finds the exact
+// k-th value; one compaction scan collects the >= k-th set (exactly topk entries,
+// distinct values) and the caller's layout sort orders them. Faster and simpler
+// than a full sort of the candidate arena.
+__device__ __forceinline__ void select_topk_pairs_desc(
+    const uint64_t* __restrict__ a, int n, int32_t* out_row, int topk,
+    int tid, int nthreads, uint32_t* hist, uint64_t* sel) {
+
+    const uint64_t kFlip = 0xFFFFFFFFull;
+
+    // 1. Radix-select the k-th largest flipped value (8 histogram-only passes).
+    //    prefix/remaining are cross-thread state and must be __shared__.
+    __shared__ uint64_t sh_prefix;
+    __shared__ int sh_remaining;
+    if (tid == 0) { sh_prefix = 0ull; sh_remaining = topk; }
+    __syncthreads();
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += nthreads) hist[i] = 0u;
+        __syncthreads();
+        const uint64_t pfx = sh_prefix;
+        const uint64_t pfx_mask = (shift == 56) ? 0ull : (~((1ull << (shift + 8)) - 1ull));
+        for (int i = tid; i < n; i += nthreads) {
+            const uint64_t fv = a[i] ^ kFlip;
+            if ((fv & pfx_mask) == pfx) atomicAdd(&hist[(fv >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rem = sh_remaining;
+            for (int b = 255; b >= 0; --b) {
+                int c = (int)hist[b];
+                if (rem <= c) { sh_prefix |= ((uint64_t)b << shift); sh_remaining = rem; break; }
+                rem -= c;
+            }
+        }
+        __syncthreads();
+    }
+    const uint64_t thresh_f = sh_prefix; // flipped domain: the k-th largest under (key desc, idx asc)
+
+    // 2. Collect the top-k set: every pair with flipped value >= thresh_f (exactly
+    //    topk of them since all packed values are distinct). Batched appends.
+    __shared__ int sel_n;
+    if (tid == 0) sel_n = 0;
+    __syncthreads();
+    {
+        uint64_t buf[8];
+        int nb = 0;
+        auto flush = [&]() {
+            if (nb == 0) return;
+            const int base = atomicAdd(&sel_n, nb);
+            for (int i = 0; i < nb; ++i) sel[base + i] = buf[i];
+            nb = 0;
+        };
+        for (int i = tid; i < n; i += nthreads) {
+            if ((a[i] ^ kFlip) >= thresh_f) {
+                buf[nb++] = a[i];
+                if (nb == 8) flush();
+            }
+        }
+        flush();
+        if (tid == 0 && sel_n > topk) sel_n = topk; // exact path writes exactly topk
+    }
+    __syncthreads();
+
+    // 3. Emit in the radix selector's layout: [key > thresh by idx asc] ++
+    //    [key == thresh by idx asc], via (group, idx) sort over the selected set.
+    const uint32_t thresh_key = (uint32_t)(thresh_f >> 32); // flip leaves the key field intact
+    for (int i = tid; i < 2048; i += nthreads) {
+        if (i < topk) {
+            const uint64_t p = sel[i];
+            const uint32_t gg = (tp_key(p) == thresh_key) ? 1u : 0u;
+            sel[i] = ((uint64_t)gg << 32) | tp_idx(p);
+        } else {
+            sel[i] = ((uint64_t)1u << 32) | 0xffffffffu;
+        }
+    }
+    __syncthreads();
+    bitonic_sort_u64(sel, 2048, U64Asc{}, tid, nthreads);
+    __syncthreads();
+    for (int i = tid; i < topk; i += nthreads) out_row[i] = (int32_t)tp_idx(sel[i]);
+    __syncthreads();
+}
+
+
 __global__ void __launch_bounds__(256) dsa_indexer_select_topk_shortlist_kernel(
     const float* __restrict__ scores,     // [T, score_stride]
     const float* __restrict__ block_max,  // [T, bm_stride] per-4096-key score maxima
@@ -1065,32 +1150,10 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
     const bool fast = (overflow == 0) && (cand_n >= topk) && (cn >= topk);
 
     if (fast) {
-        // Top-k of the cache under (key desc, idx asc); pads sort last.
-        for (int i = tid; i < kCacheCap; i += blockDim.x) {
-            if (i >= cn) cand[i] = tp_pack(0u, 0xffffffffu);
-        }
-        __syncthreads();
-        bitonic_sort_u64(cand, kCacheCap, TpDesc{}, tid, blockDim.x);
-        __syncthreads();
-        // Layout: [key > thresh by idx asc] ++ [key == thresh by idx asc].
-        // thresh must be shared + synced BEFORE the pack overwrites cand[] in place:
-        // per-thread reads race with other threads' pack writes.
-        if (tid == 0) shared_thresh = tp_key(cand[topk - 1]);
-        __syncthreads();
-        const uint32_t thresh = shared_thresh;
-        for (int i = tid; i < 2048; i += blockDim.x) {
-            if (i < topk) {
-                const uint64_t p = cand[i];
-                const uint32_t g = (tp_key(p) == thresh) ? 1u : 0u;
-                cand[i] = (static_cast<uint64_t>(g) << 32) | tp_idx(p);
-            } else {
-                cand[i] = (static_cast<uint64_t>(1u) << 32) | 0xffffffffu;
-            }
-        }
-        __syncthreads();
-        bitonic_sort_u64(cand, 2048, U64Asc{}, tid, blockDim.x);
-        __syncthreads();
-        for (int i = tid; i < topk; i += blockDim.x) out_row[i] = static_cast<int32_t>(tp_idx(cand[i]));
+        // Exact top-k of the cache under (key desc, idx asc) + radix layout.
+        __shared__ uint32_t rhist[256];
+        __shared__ uint64_t sel[2048];
+        select_topk_pairs_desc(cand, cn, out_row, topk, tid, blockDim.x, rhist, sel);
         if (tid == 0) topk_len[t] = topk;
         return;
     }
@@ -1120,7 +1183,7 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
 //   missed is below tau <= the stored k-th. Rows failing certification are
 //   flagged for the exact repair pass (row recompute + proven row selector).
 // ============================================================================
-constexpr unsigned int kIdxSurvivorTarget = 4096; // ~2x topk expected survivors
+constexpr unsigned int kIdxSurvivorTarget = 4096; // 2x topk; wide band vs cap for pilot noise
 
 __global__ void dsa_indexer_pilot_thresh_kernel(
     const float* __restrict__ pilot,   // [T, pilot_stride]
@@ -1206,7 +1269,8 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
     }
 
     const unsigned int n_raw = cand_cnt[t];
-    const bool certified = (n_raw >= (unsigned int)topk) && (n_raw <= (unsigned int)cand_stride);
+    // Candidate cap 8192; rows outside the band are exact-repaired via the row path.
+    const bool certified = (n_raw >= (unsigned int)topk) && (n_raw <= 8192u);
     if (!certified) {
         // Underflow (fewer than topk keys >= tau) or overflow (arena full):
         // exact repair pass recomputes the row and uses the row-based selector.
@@ -1215,39 +1279,16 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
     }
 
     __shared__ uint64_t s[8192];
+    __shared__ uint64_t sel[2048];
+    __shared__ uint32_t rhist[256];
     const int n = (int)n_raw;
-    int n_sort = 2048;
-    while (n_sort < n && n_sort < 8192) n_sort <<= 1;
-    for (int i = tid; i < 8192; i += blockDim.x) {
-        s[i] = (i < n) ? cand[static_cast<size_t>(t) * cand_stride + i]
-                       : tp_pack(0u, 0xffffffffu);
+    for (int i = tid; i < n; i += blockDim.x) {
+        s[i] = cand[static_cast<size_t>(t) * cand_stride + i];
     }
-    __syncthreads();
-    bitonic_sort_u64(s, n_sort, TpDesc{}, tid, blockDim.x);
     __syncthreads();
     if (tid == 0) repair[t] = 0;
-    // Layout: [key > thresh by idx asc] ++ [key == thresh by idx asc].
-    // Broadcast thresh through shared state BEFORE the pack overwrites s[] in place.
-    {
-        __shared__ uint32_t sh_thresh;
-        if (tid == 0) sh_thresh = tp_key(s[topk - 1]);
-        __syncthreads();
-        const uint32_t thresh = sh_thresh;
-        for (int i = tid; i < 2048; i += blockDim.x) {
-            if (i < topk) {
-                const uint64_t p = s[i];
-                const uint32_t gg = (tp_key(p) == thresh) ? 1u : 0u;
-                s[i] = ((uint64_t)gg << 32) | tp_idx(p);
-            } else {
-                s[i] = ((uint64_t)1u << 32) | 0xffffffffu;
-            }
-        }
-        __syncthreads();
-        bitonic_sort_u64(s, 2048, U64Asc{}, tid, blockDim.x);
-        __syncthreads();
-        for (int i = tid; i < topk; i += blockDim.x) out_row[i] = (int32_t)tp_idx(s[i]);
-        if (tid == 0) topk_len[t] = topk;
-    }
+    select_topk_pairs_desc(s, n, out_row, topk, tid, blockDim.x, rhist, sel);
+    if (tid == 0) topk_len[t] = topk;
 }
 
 inline void launch_dsa_indexer_select_topk(

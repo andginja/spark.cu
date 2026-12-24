@@ -135,6 +135,12 @@ $(BUILD_DIR)/test_prefill_v8: $(TEST_DIR)/test_prefill_v8.cu $(KERNEL_HDRS) | $(
 test_topk_equiv: $(BUILD_DIR)/test_topk_equiv
 	./$(BUILD_DIR)/test_topk_equiv
 
+bench_indexer: $(BUILD_DIR)/bench_indexer
+	./$(BUILD_DIR)/bench_indexer
+
+$(BUILD_DIR)/bench_indexer: $(TEST_DIR)/bench_indexer.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
 $(BUILD_DIR)/test_topk_equiv: $(TEST_DIR)/test_topk_equiv.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 

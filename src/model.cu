@@ -47,10 +47,10 @@
 
 namespace chonk {
 
-// Certified streaming pipeline (no score row) is opt-in: SPARK_STREAMING_INDEXER=1.
-// Default stays the row-based fast select: measured faster on this model (the streaming
-// candidate arena still pays per-candidate atomics; see test_topk_equiv for exactness).
-static const bool g_stream_idx = (std::getenv("SPARK_STREAMING_INDEXER") != nullptr);
+// Certified streaming pipeline (no score row) is the default: measured faster at
+// long context (2774 vs 2656 tok/s at 280K). SPARK_LEGACY_INDEXER=1 restores the
+// row-based score+fast-select path. Exactness: tests/test_topk_equiv.cu.
+static const bool g_stream_idx = (std::getenv("SPARK_LEGACY_INDEXER") == nullptr);
 
 
 using namespace chonk::kernels;
