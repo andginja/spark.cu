@@ -7029,23 +7029,6 @@ void NemoChonkEngine::run_dsa(
                         sp_pos_0, max_pages_per_seq_, cfg_.dsa.topk, T_sparse,
                         nullptr, stream_);
                 } else {
-                    for (int t0 = 0; t0 < T_sparse; t0 += kIdxScoreTile) {
-                        const int bt = std::min(kIdxScoreTile, T_sparse - t0);
-                        const int sp_pos = kv_pos + T_dense + t0;
-                        const int max_pos_end = sp_pos + bt;
-                        const int score_stride = std::min(opts_.max_seq_len, (max_pos_end + 15) & ~15);
-                        dim3 sgrid((max_pos_end + 63) / 64, (bt + 15) / 16);
-                        dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128, 0, stream_>>>(
-                            d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512,
-                            d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
-                            st.idx_k_fp8, st.idx_k_scale,
-                            d_idx_scores_,
-                            sp_pos, score_stride, bt);
-                        launch_dsa_indexer_select_topk(
-                            d_idx_scores_,
-                            d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk,
-                            d_idx_topk_len_ + T_dense + t0, sp_pos, score_stride, cfg_.dsa.topk, bt, stream_);
-                    }
                 const int bm_stride = (opts_.max_seq_len + 4095) >> 12;
                 for (int t0 = 0; t0 < T_sparse; t0 += kIdxScoreTile) {
                     const int bt = std::min(kIdxScoreTile, T_sparse - t0);
@@ -7079,6 +7062,7 @@ void NemoChonkEngine::run_dsa(
                             g_use_shortlist ? d_idx_blockmax_ : nullptr, bm_stride);
                     }
                 }
+}
                 if (st.fp8_kv) {
                     launch_dsa_sparse_mqa_union_g2_prefill(
                         q_ptr + static_cast<size_t>(T_dense) * 4096, st.kv_fp8,
@@ -7161,29 +7145,6 @@ void NemoChonkEngine::run_dsa(
                     d_idx_topk_, d_idx_topk_len_,
                     kv_pos, max_pages_per_seq_, cfg_.dsa.topk, T, pt_gpu, stream_);
             } else {
-                for (int t0 = 0; t0 < T; t0 += kIdxScoreTile) {
-                    const int bt = std::min(kIdxScoreTile, T - t0);
-                    const int cur_pos = kv_pos + t0;
-                    const int cur_end = cur_pos + bt;
-                    const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
-                    if (max_pos_end_all > cfg_.dsa.topk) {
-                        if (bt >= 16) {
-                            // TC indexer works on paged KV too: resolve pages while staging the K tile.
-                            dim3 sgrid((cur_end + 63) / 64, (bt + 15) / 16);
-                            dsa_indexer_score_tc_prefill_kernel<<<sgrid, 128, 0, stream_>>>(
-                                d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
-                                d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
-                                st.idx_k_fp8, st.idx_k_scale,
-                                d_idx_scores_, cur_pos, score_stride, bt,
-                                identity_paged ? nullptr : pt_gpu);
-                        } else {
-                            dim3 sgrid((cur_end + 127) / 128, bt);
-                            dsa_indexer_score_kernel<<<sgrid, 128, 0, stream_>>>(
-                                d_idx_q_fp8_ + static_cast<size_t>(t0) * 512,
-                                d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
-                                st.idx_k_fp8, st.idx_k_scale,
-                                d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
-                        }
             const int bm_stride = (opts_.max_seq_len + 4095) >> 12;
             for (int t0 = 0; t0 < T; t0 += kIdxScoreTile) {
                 const int bt = std::min(kIdxScoreTile, T - t0);
@@ -7359,6 +7320,7 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
                         g_use_shortlist ? d_idx_blockmax_ : nullptr, bm_stride);
                 }
             }
+}
             if (st.fp8_kv) {
                 launch_dsa_sparse_mqa_union_g2_prefill(
                     d_dsa_q_ + static_cast<size_t>(T_dense) * 4096, st.kv_fp8,
