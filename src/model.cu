@@ -47,6 +47,12 @@
 
 namespace chonk {
 
+// Certified streaming pipeline (no score row) is opt-in: SPARK_STREAMING_INDEXER=1.
+// Default stays the row-based fast select: measured faster on this model (the streaming
+// candidate arena still pays per-candidate atomics; see test_topk_equiv for exactness).
+static const bool g_stream_idx = (std::getenv("SPARK_STREAMING_INDEXER") != nullptr);
+
+
 using namespace chonk::kernels;
 
 #define CHONK_CUDA_CHECK(call)                                                           \
@@ -1360,6 +1366,7 @@ void NemoChonkEngine::free_scratch() {
     f(d_dsa_qkv_); f(d_dsa_q_); f(d_dsa_k_); f(d_dsa_v_); f(d_dsa_o_);
     f(d_idx_qin_); f(d_idx_q_); f(d_idx_k_raw_); f(d_idx_k_); f(d_idx_w_);
     f(d_idx_q_fp8_); f(d_idx_w_tilde_); f(d_idx_scores_); f(d_idx_blockmax_); f(d_idx_topk_); f(d_idx_topk_len_);
+    f(d_idx_pilot_); f(d_idx_tau_ord_); f(d_idx_repair_); f(d_idx_cand_); f(d_idx_cand_cnt_);
     f(d_router_logits_); f(d_topk_ids_); f(d_topk_w_);
     f(d_lat_in_bf16_); f(d_lat_in_f32_); f(d_lat_in_h_); f(d_moe_h_mid_); f(d_moe_h_mid_h_);
     f(d_lat_out_f32_); f(d_lat_out_bf16_); f(d_lat_normed_);
@@ -4597,6 +4604,11 @@ void NemoChonkEngine::ensure_scratch(int T) {
     alloc_t(d_idx_w_tilde_, B * 4);
     alloc_t(d_idx_scores_, std::min<size_t>(B, kIdxScoreTile) * static_cast<size_t>(opts_.max_seq_len));
     alloc_t(d_idx_blockmax_, std::min<size_t>(B, kIdxScoreTile) * static_cast<size_t>((opts_.max_seq_len + 4095) >> 12));
+    alloc_t(d_idx_pilot_, std::min<size_t>(B, kIdxScoreTile) * kIdxPilotStride);
+    alloc_t(d_idx_tau_ord_, std::min<size_t>(B, kIdxScoreTile));
+    alloc_t(d_idx_repair_, std::min<size_t>(B, kIdxScoreTile));
+    alloc_t(d_idx_cand_, std::min<size_t>(B, kIdxScoreTile) * kIdxCandCap); // uint64_t (key, idx) pairs
+    alloc_t(d_idx_cand_cnt_, std::min<size_t>(B, kIdxScoreTile));
     alloc_t(d_idx_topk_, B * 2048);
     alloc_t(d_idx_topk_len_, B);
 
@@ -7041,19 +7053,29 @@ void NemoChonkEngine::run_dsa(
                     dim3 sgrid((max_pos_end + 63) / 64, (bt + 63) / 64);
                     // Floor must be a true -FLT_MAX: a higher floor overestimates negative
                     // blocks and defeats the shortlist pruning.
-                    launch_dsa_fill_float(d_idx_blockmax_, bt * bm_stride, -3.402823466e+38f, stream_);
-                    dsa_indexer_score_tc_prefill_kernel<64><<<sgrid, 512, 0, stream_>>>(
-                        d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512,
-                        d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
-                        st.idx_k_fp8, st.idx_k_scale,
-                        d_idx_scores_,
-                        sp_pos, score_stride, bt,
-                        nullptr, d_idx_blockmax_, bm_stride);
-                    launch_dsa_indexer_select_topk(
-                        d_idx_scores_,
-                        d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk,
-                        d_idx_topk_len_ + T_dense + t0, sp_pos, score_stride, cfg_.dsa.topk, bt, stream_,
-                        d_idx_blockmax_, bm_stride);
+                    if (g_stream_idx) {
+                        launch_indexer_streaming_select(
+                            d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512, d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
+                            st.idx_k_fp8, st.idx_k_scale,
+                            d_idx_scores_, score_stride, sp_pos, bt, cfg_.dsa.topk,
+                            nullptr,
+                            IdxStreamSelBufs{d_idx_pilot_, kIdxPilotStride, d_idx_tau_ord_, d_idx_repair_, d_idx_cand_, kIdxCandCap, d_idx_cand_cnt_},
+                            d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk, d_idx_topk_len_ + T_dense + t0, 0, stream_);
+                    } else {
+                        launch_dsa_fill_float(d_idx_blockmax_, bt * bm_stride, -3.402823466e+38f, stream_);
+                        dsa_indexer_score_tc_prefill_kernel<64><<<sgrid, 512, 0, stream_>>>(
+                            d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512,
+                            d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
+                            st.idx_k_fp8, st.idx_k_scale,
+                            d_idx_scores_,
+                            sp_pos, score_stride, bt,
+                            nullptr, d_idx_blockmax_, bm_stride);
+                        launch_dsa_indexer_select_topk(
+                            d_idx_scores_,
+                            d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk,
+                            d_idx_topk_len_ + T_dense + t0, sp_pos, score_stride, cfg_.dsa.topk, bt, stream_,
+                            d_idx_blockmax_, bm_stride);
+                    }
                 }
                 if (st.fp8_kv) {
                     launch_dsa_sparse_mqa_union_g2_prefill(
@@ -7166,8 +7188,19 @@ void NemoChonkEngine::run_dsa(
                 const int cur_pos = kv_pos + t0;
                 const int cur_end = cur_pos + bt;
                 const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
+                bool streamed = false;
                 if (max_pos_end_all > cfg_.dsa.topk) {
-                    if (bt >= 16) {
+                    if (bt >= 16 && g_stream_idx) {
+                        // Certified streaming top-2048: no score row in the common path.
+                        launch_indexer_streaming_select(
+                            d_idx_q_fp8_ + static_cast<size_t>(t0) * 512, d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
+                            st.idx_k_fp8, st.idx_k_scale,
+                            d_idx_scores_, score_stride, cur_pos, bt, cfg_.dsa.topk,
+                            identity_paged ? nullptr : pt_gpu,
+                            IdxStreamSelBufs{d_idx_pilot_, kIdxPilotStride, d_idx_tau_ord_, d_idx_repair_, d_idx_cand_, kIdxCandCap, d_idx_cand_cnt_},
+                            d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk, d_idx_topk_len_ + t0, 0, stream_);
+                        streamed = true;
+                    } else if (bt >= 16) {
                         // TC indexer works on paged KV too: resolve pages while staging the K tile.
                         dim3 sgrid((cur_end + 63) / 64, (bt + 63) / 64);
                         launch_dsa_fill_float(d_idx_blockmax_, bt * bm_stride, -3.402823466e+38f, stream_);
@@ -7190,11 +7223,13 @@ void NemoChonkEngine::run_dsa(
                         d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk,
                         d_idx_topk_len_ + t0, cur_pos, score_stride, cfg_.dsa.topk, bt);
                 }
-                launch_dsa_indexer_select_topk(
-                    d_idx_scores_,
-                    d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk,
-                    d_idx_topk_len_ + t0, cur_pos, score_stride, cfg_.dsa.topk, bt, stream_,
-                    bt >= 16 ? d_idx_blockmax_ : nullptr, bm_stride);
+                if (!streamed) {
+                    launch_dsa_indexer_select_topk(
+                        d_idx_scores_,
+                        d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk,
+                        d_idx_topk_len_ + t0, cur_pos, score_stride, cfg_.dsa.topk, bt, stream_,
+                        bt >= 16 ? d_idx_blockmax_ : nullptr, bm_stride);
+                }
             }
         }
     }
@@ -7298,19 +7333,29 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
                 const int sp_pos = kv_pos + T_dense + t0;
                 const int max_pos_end = sp_pos + bt;
                 const int score_stride = std::min(opts_.max_seq_len, (max_pos_end + 15) & ~15);
-                dim3 sgrid((max_pos_end + 63) / 64, (bt + 63) / 64);
-                launch_dsa_fill_float(d_idx_blockmax_, bt * bm_stride, -3.402823466e+38f, s);
-                dsa_indexer_score_tc_prefill_kernel<64><<<sgrid, 512, 0, s>>>(
-                    d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512,
-                    d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
-                    st.idx_k_fp8, st.idx_k_scale,
-                    d_idx_scores_, sp_pos, score_stride, bt,
-                    nullptr, d_idx_blockmax_, bm_stride);
-                launch_dsa_indexer_select_topk(
-                    d_idx_scores_,
-                    d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk,
-                    d_idx_topk_len_ + T_dense + t0, sp_pos, score_stride, cfg_.dsa.topk, bt, s,
-                    d_idx_blockmax_, bm_stride);
+                if (g_stream_idx) {
+                    launch_indexer_streaming_select(
+                        d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512, d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
+                        st.idx_k_fp8, st.idx_k_scale,
+                        d_idx_scores_, score_stride, sp_pos, bt, cfg_.dsa.topk,
+                        nullptr,
+                        IdxStreamSelBufs{d_idx_pilot_, kIdxPilotStride, d_idx_tau_ord_, d_idx_repair_, d_idx_cand_, kIdxCandCap, d_idx_cand_cnt_},
+                        d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk, d_idx_topk_len_ + T_dense + t0, 0, s);
+                } else {
+                    dim3 sgrid((max_pos_end + 63) / 64, (bt + 63) / 64);
+                    launch_dsa_fill_float(d_idx_blockmax_, bt * bm_stride, -3.402823466e+38f, s);
+                    dsa_indexer_score_tc_prefill_kernel<64><<<sgrid, 512, 0, s>>>(
+                        d_idx_q_fp8_ + static_cast<size_t>(T_dense + t0) * 512,
+                        d_idx_w_tilde_ + static_cast<size_t>(T_dense + t0) * 4,
+                        st.idx_k_fp8, st.idx_k_scale,
+                        d_idx_scores_, sp_pos, score_stride, bt,
+                        nullptr, d_idx_blockmax_, bm_stride);
+                    launch_dsa_indexer_select_topk(
+                        d_idx_scores_,
+                        d_idx_topk_ + static_cast<size_t>(T_dense + t0) * cfg_.dsa.topk,
+                        d_idx_topk_len_ + T_dense + t0, sp_pos, score_stride, cfg_.dsa.topk, bt, s,
+                        d_idx_blockmax_, bm_stride);
+                }
             }
             if (st.fp8_kv) {
                 launch_dsa_sparse_mqa_union_g2_prefill(
@@ -7335,8 +7380,18 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
         const int cur_pos = kv_pos + t0;
         const int cur_end = cur_pos + bt;
         const int score_stride = std::min(opts_.max_seq_len, (cur_end + 15) & ~15);
+        bool streamed = false;
         if (max_pos_end_all > cfg_.dsa.topk) {
-            if (bt >= 16) {
+            if (bt >= 16 && g_stream_idx) {
+                launch_indexer_streaming_select(
+                    d_idx_q_fp8_ + static_cast<size_t>(t0) * 512, d_idx_w_tilde_ + static_cast<size_t>(t0) * 4,
+                    st.idx_k_fp8, st.idx_k_scale,
+                    d_idx_scores_, score_stride, cur_pos, bt, cfg_.dsa.topk,
+                    pt_gpu,
+                    IdxStreamSelBufs{d_idx_pilot_, kIdxPilotStride, d_idx_tau_ord_, d_idx_repair_, d_idx_cand_, kIdxCandCap, d_idx_cand_cnt_},
+                    d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk, d_idx_topk_len_ + t0, 0, s);
+                streamed = true;
+            } else if (bt >= 16) {
                 dim3 sgrid((cur_end + 63) / 64, (bt + 63) / 64);
                 launch_dsa_fill_float(d_idx_blockmax_, bt * bm_stride, -3.402823466e+38f, s);
                 dsa_indexer_score_tc_prefill_kernel<64><<<sgrid, 512, 0, s>>>(
@@ -7354,11 +7409,13 @@ void NemoChonkEngine::run_dsa_prefill_attn_on_stream(
                     d_idx_scores_, cur_pos, score_stride, bt, pt_gpu);
             }
         }
-        launch_dsa_indexer_select_topk(
-            d_idx_scores_,
-            d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk,
-            d_idx_topk_len_ + t0, cur_pos, score_stride, cfg_.dsa.topk, bt, s,
-            bt >= 16 ? d_idx_blockmax_ : nullptr, bm_stride);
+        if (!streamed) {
+            launch_dsa_indexer_select_topk(
+                d_idx_scores_,
+                d_idx_topk_ + static_cast<size_t>(t0) * cfg_.dsa.topk,
+                d_idx_topk_len_ + t0, cur_pos, score_stride, cfg_.dsa.topk, bt, s,
+                bt >= 16 ? d_idx_blockmax_ : nullptr, bm_stride);
+        }
     }
     if (st.fp8_kv) {
         launch_dsa_sparse_mqa_union_g2_prefill(

@@ -250,6 +250,100 @@ void run_score_case(int bt, int pos_start, bool paged, Rng& rng) {
     std::printf("[PASS] score bt=%d pos_start=%d paged=%d\n", bt, pos_start, (int)paged);
 }
 
+// Full certified-streaming pipeline (pilot -> tau -> compact -> repair) vs the
+// legacy row path (score kernel + radix selector), bitwise. force_mode drives
+// the fault-injection thresholds (1: underflow, 2: overflow) to exercise repair.
+void run_pipeline_case(int bt, int pos_start, bool paged, int force_mode, Rng& rng) {
+    const int cur_end = pos_start + bt;
+    const int stride = (cur_end + 15) & ~15;
+    const int bm_stride = (cur_end + kBlockKeys - 1) / kBlockKeys;
+    constexpr int kRows = 256;
+    constexpr int kCandCap = 8192;
+    constexpr int kPilotStride = 3328;
+
+    std::vector<uint8_t> h_q(static_cast<size_t>(bt) * 512);
+    std::vector<float> h_w(static_cast<size_t>(bt) * 4);
+    std::vector<uint8_t> h_k(static_cast<size_t>(cur_end) * 128);
+    std::vector<float> h_ks(cur_end);
+    for (auto& b : h_q) b = static_cast<uint8_t>(rng.uni_int(0, 254));
+    for (auto& b : h_k) b = static_cast<uint8_t>(rng.uni_int(0, 254));
+    for (auto& f : h_w) f = rng.uni(-1.0f, 1.0f);
+    for (auto& f : h_ks) f = rng.uni(0.01f, 1.0f);
+    std::vector<int32_t> h_pt;
+    if (paged) {
+        h_pt.assign((cur_end + 63) / 64, 0);
+        for (size_t i = 0; i < h_pt.size(); ++i) h_pt[i] = static_cast<int>(i * 2 + 1);
+        h_k.resize(static_cast<size_t>(h_pt.back() + 1) * 64 * 128);
+        for (auto& b : h_k) b = static_cast<uint8_t>(rng.uni_int(0, 254));
+        h_ks.resize(static_cast<size_t>(h_pt.back() + 1) * 64);
+        for (auto& f : h_ks) f = rng.uni(0.01f, 1.0f);
+    }
+
+    uint8_t *d_q = nullptr, *d_k = nullptr;
+    float *d_w = nullptr, *d_ks = nullptr, *d_scores = nullptr;
+    int32_t* d_pt = nullptr;
+    int32_t *d_out_old = nullptr, *d_out_new = nullptr, *d_len_old = nullptr, *d_len_new = nullptr;
+    float *d_pilot = nullptr;
+    uint32_t* d_tau = nullptr;
+    unsigned char* d_repair = nullptr;
+    uint64_t* d_cand = nullptr;
+    unsigned int* d_cnt = nullptr;
+    auto alloc = [](void** p, size_t n) { CHECK(cudaMalloc(p, n) == cudaSuccess); };
+    alloc(reinterpret_cast<void**>(&d_q), h_q.size());
+    alloc(reinterpret_cast<void**>(&d_w), h_w.size() * 4);
+    alloc(reinterpret_cast<void**>(&d_k), h_k.size());
+    alloc(reinterpret_cast<void**>(&d_ks), h_ks.size() * 4);
+    alloc(reinterpret_cast<void**>(&d_scores), (size_t)bt * stride * 4);
+    alloc(reinterpret_cast<void**>(&d_out_old), (size_t)bt * kTopk * 4);
+    alloc(reinterpret_cast<void**>(&d_out_new), (size_t)bt * kTopk * 4);
+    alloc(reinterpret_cast<void**>(&d_len_old), (size_t)bt * 4);
+    alloc(reinterpret_cast<void**>(&d_len_new), (size_t)bt * 4);
+    alloc(reinterpret_cast<void**>(&d_pilot), (size_t)bt * kPilotStride * 4);
+    alloc(reinterpret_cast<void**>(&d_tau), (size_t)bt * 4);
+    alloc(reinterpret_cast<void**>(&d_repair), (size_t)bt);
+    alloc(reinterpret_cast<void**>(&d_cand), (size_t)bt * kCandCap * 8);
+    alloc(reinterpret_cast<void**>(&d_cnt), (size_t)bt * 4);
+    if (paged) alloc(reinterpret_cast<void**>(&d_pt), h_pt.size() * 4);
+    CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_ks, h_ks.data(), h_ks.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+    if (paged) CHECK(cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemset(d_out_old, 0xFF, (size_t)bt * kTopk * 4) == cudaSuccess);
+    CHECK(cudaMemset(d_out_new, 0xFF, (size_t)bt * kTopk * 4) == cudaSuccess);
+
+    // Reference: legacy row path (score kernel <64> + radix select).
+    dim3 g64((cur_end + 63) / 64, (bt + 63) / 64);
+    dsa_indexer_score_tc_prefill_kernel<64><<<g64, 512>>>(
+        d_q, d_w, d_k, d_ks, d_scores, pos_start, stride, bt, d_pt, nullptr, 0);
+    dsa_indexer_select_topk_kernel<<<bt, 256>>>(
+        d_scores, d_out_old, d_len_old, pos_start, stride, kTopk, bt);
+
+    // Candidate: certified streaming pipeline.
+    launch_indexer_streaming_select(
+        d_q, d_w, d_k, d_ks, d_scores, stride, pos_start, bt, kTopk, d_pt,
+        IdxStreamSelBufs{d_pilot, kPilotStride, d_tau, d_repair, d_cand, kCandCap, d_cnt},
+        d_out_new, d_len_new, force_mode, nullptr);
+
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<int32_t> out_old((size_t)bt * kTopk), out_new = out_old;
+    std::vector<int32_t> len_old(bt), len_new(bt);
+    CHECK(cudaMemcpy(out_old.data(), d_out_old, out_old.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(out_new.data(), d_out_new, out_new.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(len_old.data(), d_len_old, (size_t)bt * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(len_new.data(), d_len_new, (size_t)bt * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(std::memcmp(len_old.data(), len_new.data(), (size_t)bt * 4) == 0);
+    if (std::memcmp(out_old.data(), out_new.data(), out_old.size() * 4) != 0) {
+        std::fprintf(stderr, "PIPE bt=%d pos=%d paged=%d force=%d MISMATCH\n", bt, pos_start, (int)paged, force_mode);
+    }
+    CHECK(std::memcmp(out_old.data(), out_new.data(), out_old.size() * 4) == 0);
+
+    cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_ks); cudaFree(d_scores);
+    cudaFree(d_pt); cudaFree(d_out_old); cudaFree(d_out_new); cudaFree(d_len_old); cudaFree(d_len_new);
+    cudaFree(d_pilot); cudaFree(d_tau); cudaFree(d_repair); cudaFree(d_cand); cudaFree(d_cnt);
+    std::printf("[PASS] pipeline bt=%d pos_start=%d paged=%d force=%d\n", bt, pos_start, (int)paged, force_mode);
+}
+
 } // namespace
 
 int main() {
@@ -267,6 +361,13 @@ int main() {
         run_score_case(bt, 0, false, rng);
         run_score_case(bt, 1000, true, rng);
         run_score_case(bt, 50000, true, rng);
+    }
+    for (int force : {0, 1, 2}) {
+        run_pipeline_case(32, 0, false, force, rng);
+        run_pipeline_case(32, 8188, false, force, rng);      // rows over the topk boundary
+        run_pipeline_case(48, 20000, true, force, rng);      // mid-prompt, paged
+        run_pipeline_case(64, 100000, true, force, rng);     // long rows -> pilot + compact
+        run_pipeline_case(256, 30000, false, force, rng);    // full tile
     }
     std::printf("ALL TOPK/SCORE EQUIVALENCE TESTS PASSED!\n");
     return 0;

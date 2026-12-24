@@ -1594,6 +1594,8 @@ private:
     // keeps Blackwell NVFP4/FP8 GEMMs in their peak tile sweet spot while tiling d_idx_scores_ in 256-row slabs!)
     static constexpr int kPrefillChunkSize = 8192;
     static constexpr int kIdxScoreTile = 256;
+    static constexpr int kIdxCandCap = 8192;   // candidate arena per row (certified when cnt fits)
+    static constexpr int kIdxPilotStride = 3328; // round_up_64(max(256, 1048576/160))
     int effective_prefill_chunk() const {
         return opts_.use_prefill_v8 ? 8192 : 4096;
     }
@@ -1752,6 +1754,12 @@ private:
     float* d_idx_w_tilde_ = nullptr;           // [T, 4]
     float* d_idx_scores_ = nullptr;            // [T, max_seq_len]
     float* d_idx_blockmax_ = nullptr;          // [T, (max_seq_len+4095)/4096] per-block score maxima (top-k shortlist)
+    // Certified streaming top-2048 pipeline (no score row in the common path).
+    float* d_idx_pilot_ = nullptr;             // [T, kIdxPilotStride]
+    uint32_t* d_idx_tau_ord_ = nullptr;        // [T]
+    unsigned char* d_idx_repair_ = nullptr;    // [T]
+    uint64_t* d_idx_cand_ = nullptr;           // [T, kIdxCandCap]
+    unsigned int* d_idx_cand_cnt_ = nullptr;   // [T]
     int32_t* d_idx_topk_ = nullptr;            // [T, 2048]
     int32_t* d_idx_topk_len_ = nullptr;        // [T]
     // MoE scratch
