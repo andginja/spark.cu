@@ -825,10 +825,15 @@ __device__ __forceinline__ void bitonic_sort_u64(uint64_t* a, int n, Cmp cmp, in
 // k-th value; one compaction scan collects the >= k-th set (exactly topk entries,
 // distinct values) and the caller's layout sort orders them. Faster and simpler
 // than a full sort of the candidate arena.
-__device__ __forceinline__ void select_topk_pairs_desc(
+// Returns false without touching out_row if the input violates the distinct-index
+// contract (or n/topk are out of range), so callers can take their exact fallback
+// instead of silently truncating an over-full selection.
+__device__ __forceinline__ bool select_topk_pairs_desc(
     const uint64_t* __restrict__ a, int n, int32_t* out_row, int topk,
     int tid, int nthreads, uint32_t* hist, uint64_t* sel) {
 
+    constexpr int kSelCap = 2048;
+    if (topk <= 0 || topk > kSelCap || n < topk) return false;
     const uint64_t kFlip = 0xFFFFFFFFull;
 
     // 1. Radix-select the k-th largest flipped value (8 histogram-only passes).
@@ -859,10 +864,11 @@ __device__ __forceinline__ void select_topk_pairs_desc(
     }
     const uint64_t thresh_f = sh_prefix; // flipped domain: the k-th largest under (key desc, idx asc)
 
-    // 2. Collect the top-k set: every pair with flipped value >= thresh_f (exactly
-    //    topk of them since all packed values are distinct). Batched appends.
-    __shared__ int sel_n;
-    if (tid == 0) sel_n = 0;
+    // 2. Collect the top-k set: every pair with flipped value >= thresh_f should be
+    //    exactly topk of them because all packed values are distinct. Guard the
+    //    destination and reject any over/under-full result instead of truncating it.
+    __shared__ int sel_n, sel_over;
+    if (tid == 0) { sel_n = 0; sel_over = 0; }
     __syncthreads();
     {
         uint64_t buf[8];
@@ -870,7 +876,10 @@ __device__ __forceinline__ void select_topk_pairs_desc(
         auto flush = [&]() {
             if (nb == 0) return;
             const int base = atomicAdd(&sel_n, nb);
-            for (int i = 0; i < nb; ++i) sel[base + i] = buf[i];
+            for (int i = 0; i < nb; ++i) {
+                if (base + i < topk) sel[base + i] = buf[i];
+                else sel_over = 1; // benign same-value shared write; read after sync
+            }
             nb = 0;
         };
         for (int i = tid; i < n; i += nthreads) {
@@ -880,14 +889,14 @@ __device__ __forceinline__ void select_topk_pairs_desc(
             }
         }
         flush();
-        if (tid == 0 && sel_n > topk) sel_n = topk; // exact path writes exactly topk
     }
     __syncthreads();
+    if (sel_n != topk || sel_over) return false;
 
     // 3. Emit in the radix selector's layout: [key > thresh by idx asc] ++
     //    [key == thresh by idx asc], via (group, idx) sort over the selected set.
     const uint32_t thresh_key = (uint32_t)(thresh_f >> 32); // flip leaves the key field intact
-    for (int i = tid; i < 2048; i += nthreads) {
+    for (int i = tid; i < kSelCap; i += nthreads) {
         if (i < topk) {
             const uint64_t p = sel[i];
             const uint32_t gg = (tp_key(p) == thresh_key) ? 1u : 0u;
@@ -897,10 +906,11 @@ __device__ __forceinline__ void select_topk_pairs_desc(
         }
     }
     __syncthreads();
-    bitonic_sort_u64(sel, 2048, U64Asc{}, tid, nthreads);
+    bitonic_sort_u64(sel, kSelCap, U64Asc{}, tid, nthreads);
     __syncthreads();
     for (int i = tid; i < topk; i += nthreads) out_row[i] = (int32_t)tp_idx(sel[i]);
     __syncthreads();
+    return true;
 }
 
 
@@ -1077,8 +1087,7 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t warp_sums[8];
     __shared__ int warp_cnt[2][8];
-    __shared__ int cand_n, overflow, n_take;
-    __shared__ uint32_t shared_thresh;
+    __shared__ int cand_n, overflow;
     __shared__ uint32_t floor_key;
 
     const float* srow = scores + static_cast<size_t>(t) * score_stride;
@@ -1153,9 +1162,11 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
         // Exact top-k of the cache under (key desc, idx asc) + radix layout.
         __shared__ uint32_t rhist[256];
         __shared__ uint64_t sel[2048];
-        select_topk_pairs_desc(cand, cn, out_row, topk, tid, blockDim.x, rhist, sel);
-        if (tid == 0) topk_len[t] = topk;
-        return;
+        if (select_topk_pairs_desc(cand, cn, out_row, topk, tid, blockDim.x, rhist, sel)) {
+            if (tid == 0) topk_len[t] = topk;
+            return;
+        }
+        // Non-distinct cache (should be impossible): use the proven row selector.
     }
 
     // ---- Fallback: proven 3-pass radix select over the full row (cand -> s_keys).
@@ -1207,7 +1218,7 @@ __global__ void dsa_indexer_pilot_thresh_kernel(
 
     // Valid samples: ordinal m covers key m*step; only keys <= pos_start + q count.
     int s_valid = 0;
-    for (int m = 0; m < S; ++m) if (m * sample_step <= pos_start + q) ++s_valid;
+    if (sample_step > 0) s_valid = min(S, (pos_start + q) / sample_step + 1);
     int rank_r = (int)(((int64_t)kIdxSurvivorTarget * s_valid) / max(1, n_keys));
     if (rank_r < 1) rank_r = 1;
     if (rank_r > s_valid) rank_r = s_valid;
@@ -1287,7 +1298,10 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
     }
     __syncthreads();
     if (tid == 0) repair[t] = 0;
-    select_topk_pairs_desc(s, n, out_row, topk, tid, blockDim.x, rhist, sel);
+    if (!select_topk_pairs_desc(s, n, out_row, topk, tid, blockDim.x, rhist, sel)) {
+        if (tid == 0) repair[t] = 1;
+        return;
+    }
     if (tid == 0) topk_len[t] = topk;
 }
 
@@ -1311,7 +1325,8 @@ inline void launch_dsa_indexer_select_topk(
     // shortlist is opt-in (SPARK_SHORTLIST=1).
     static const int kUseShortlist = (std::getenv("SPARK_SHORTLIST") != nullptr) ? 1 : 0;
     static const int kRadixOnly = (std::getenv("SPARK_SELECT_RADIX") != nullptr) ? 1 : 0;
-    if (kUseShortlist && block_max != nullptr && bm_stride > 0 && pos_start + T > 8192) {
+    if (kUseShortlist && block_max != nullptr && bm_stride > 0 && pos_start + T > 8192 &&
+        topk <= 2048 && pos_start + T <= (256 * 4096)) {
         dsa_indexer_select_topk_shortlist_kernel<<<T, 256, 0, stream>>>(
             scores, block_max, bm_stride, topk_out, topk_len, pos_start, score_stride, topk, T);
     } else if (pos_start + T <= 4096) {

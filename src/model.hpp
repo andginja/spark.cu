@@ -1595,7 +1595,7 @@ private:
     static constexpr int kPrefillChunkSize = 8192;
     static constexpr int kIdxScoreTile = 256;
     static constexpr int kIdxCandCap = 8192;   // candidate arena per row (certified when cnt fits)
-    static constexpr int kIdxPilotStride = 3328; // round_up_64(max(256, 1048576/160))
+    static constexpr int kIdxPilotStride = 3328; // round_up_64(max(256, 524288/160))
     int effective_prefill_chunk() const {
         return opts_.use_prefill_v8 ? 8192 : 4096;
     }

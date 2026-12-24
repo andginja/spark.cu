@@ -3076,12 +3076,14 @@ __global__ void __launch_bounds__(QTILE * 8) dsa_indexer_score_tc_phase_kernel(
                         (k1 <= pos_start + gt1) ? v3 * sKs[c1] : -3.402823466e+38f;
                 }
             } else {
-                auto emit = [&](int ridx, float sv, int kk, int cc) {
+                auto emit = [&](int ridx, float sv, int kk) {
                     if (ridx >= T) return;
                     if (kk > pos_start + ridx) return;
-                    if (row_mode != nullptr && row_mode[ridx]) {
-                        // Repair mode: materialize the row for the proven row-based selector.
-                        scores_out[static_cast<size_t>(ridx) * score_stride + kk] = sv;
+                    if (row_mode != nullptr) {
+                        // Repair mode: materialize only flagged rows for the row-based
+                        // selector; unflagged rows in a mixed CTA must not touch the arena.
+                        if (row_mode[ridx] && kk < score_stride)
+                            scores_out[static_cast<size_t>(ridx) * score_stride + kk] = sv;
                         return;
                     }
                     const uint32_t key = float_to_ordered_u32(sv);
@@ -3090,10 +3092,10 @@ __global__ void __launch_bounds__(QTILE * 8) dsa_indexer_score_tc_phase_kernel(
                     if (slot < static_cast<unsigned int>(cand_stride))
                         cand[static_cast<size_t>(ridx) * cand_stride + slot] = tp_pack(key, static_cast<uint32_t>(kk));
                 };
-                emit(gt0, v0 * sKs[c0], k0, c0);
-                emit(gt0, v1 * sKs[c1], k1, c1);
-                emit(gt1, v2 * sKs[c0], k0, c0);
-                emit(gt1, v3 * sKs[c1], k1, c1);
+                emit(gt0, v0 * sKs[c0], k0);
+                emit(gt0, v1 * sKs[c1], k1);
+                emit(gt1, v2 * sKs[c0], k0);
+                emit(gt1, v3 * sKs[c1], k1);
             }
         }
     }

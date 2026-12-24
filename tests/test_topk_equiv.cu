@@ -44,7 +44,14 @@ void fill_row_distribution(std::vector<float>& row, int seq_len, int kind, Rng& 
         case 1: v = (rng.uni(0.0f, 1.0f) < 0.7f) ? 0.0f : rng.uni(0.0f, 8.0f); break; // relu-like
         case 2: v = 1.0f; break;                                    // all equal
         case 3: v = (s % 3 == 0) ? 0.5f : 0.0f; break;              // heavy ties at threshold
-        default: v = (rng.uni(0.0f, 1.0f) < 0.5f) ? -rng.uni(0.0f, 1.0f) : rng.uni(0.0f, 1.0f); break;
+        case 4: v = (rng.uni(0.0f, 1.0f) < 0.5f) ? -rng.uni(0.0f, 1.0f) : rng.uni(0.0f, 1.0f); break;
+        default: {
+            // Ordered-domain edge cases: signed zeros, negative/positive extremes.
+            static const float edge[6] = {
+                0.0f, -0.0f, 1.0f, -1.0f, 3.402823466e+38f, -3.402823466e+38f};
+            v = edge[s % 6];
+            break;
+        }
         }
         row[static_cast<size_t>(s)] = v;
     }
@@ -348,7 +355,7 @@ void run_pipeline_case(int bt, int pos_start, bool paged, int force_mode, Rng& r
 
 int main() {
     Rng rng(20261223u);
-    for (int kind = 0; kind < 5; ++kind) {
+    for (int kind = 0; kind < 6; ++kind) {
         run_select_case(100, 0, 2, kind, rng);              // seq_len <= topk short-circuit
         run_select_case(8192, 8188, 4, kind, rng);          // radix SMEM path boundary
         run_select_case(8193, 8190, 3, kind, rng);          // first shortlist-eligible rows
