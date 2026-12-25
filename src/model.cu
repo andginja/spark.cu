@@ -8117,7 +8117,7 @@ void NemoChonkEngine::run_moe(
 
     // Resolve optional V10 Bijective Bit-Plane W1 OR V9 Spectral Conformal W1
     const bool bp_w1_inplace = use_bp_w1 && (w.exp_w1_bp_slab == w.exp_w1_slab);
-    if (bp_w1_inplace && T > 16 && T <= 64 && strm == stream_) {
+    if (bp_w1_inplace && T > 16 && T <= 64) {
         for (int off = 0; off < T; off += 16) {
             const int sub_T = std::min(16, T - off);
             run_moe(w,
