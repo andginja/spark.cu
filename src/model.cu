@@ -6356,6 +6356,12 @@ void NemoChonkEngine::run_linear_f32(const LinearWeight& lw, const __nv_bfloat16
 }
 
 void NemoChonkEngine::run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, bool save_ckpts) {
+    if (save_ckpts && opts_.use_gdp_v8 && seq_slot >= 0 && seq_slot < kMaxMtpBatchSlots) {
+        const int cap = gdp_rollback_capacity(seq_slot);
+        if (T > cap) {
+            throw std::runtime_error("GDP v8 delta cache overflow: T exceeds slot rollback capacity");
+        }
+    }
     const auto& w = gdp_w_[layer_slot];
     auto& st = gdp_slots_[seq_slot][layer_slot];
     const bool use_fp16_s = opts_.use_gdp_v8 && opts_.gdp_state_fp16 && (gdp_fp16_live_[seq_slot].s_fp16 != nullptr);
