@@ -933,7 +933,7 @@ __global__ void __launch_bounds__(128, 6) moe_w1_bitplane_v10_t1_kernel(
     uint32_t pdl_mode                              = 0u) {
 
     (void)K_lat;
-    static_assert(TILE_R == 64 || TILE_R == 128, "TILE_R must be 64 or 128");
+    static_assert(TILE_R == 32 || TILE_R == 64 || TILE_R == 128, "TILE_R must be 32, 64, or 128");
     constexpr int WARP_ROWS    = TILE_R / 4;     // 16 (TILE_R=64) or 32 (TILE_R=128)
     constexpr int WARP_BATCHES = WARP_ROWS / 8;  //  2 (TILE_R=64) or  4 (TILE_R=128)
     constexpr int TILE_KG      = TILE_R >> 5;    //  2 (TILE_R=64) or  4 (TILE_R=128)
@@ -1301,7 +1301,7 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
     uint32_t pdl_mode                              = 0u) {
 
     (void)K_lat;
-    static_assert(TILE_R == 64 || TILE_R == 128, "TILE_R must be 64 or 128");
+    static_assert(TILE_R == 32 || TILE_R == 64 || TILE_R == 128, "TILE_R must be 32, 64, or 128");
     constexpr int WARP_ROWS    = TILE_R / 4;
     constexpr int WARP_BATCHES = WARP_ROWS / 8;
     constexpr int TILE_KG      = TILE_R >> 5;
@@ -1327,20 +1327,30 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
     const float c_e_scale = 0.625f * c_eff;
     const float c_b_scale = 0.75f  * c_eff;
 
-    // LPT ordering up to U <= 96 (heavy multi-token experts dispatched first!)
-    __shared__ uint8_t s_cnt_lpt[96];
-    __shared__ uint8_t s_u_order[96];
-    const bool use_lpt = (U <= 96);
+    // Preload all M_tokens of X_lat_h ONCE into bank-conflict-free SMEM + precompute block |X| sums!
+    // NOTE: Step-0 LPT `s_cnt_lpt[160]` aliases `s_p01` (unused until Phase 1 after __syncthreads())
+    //       saving 160 B so MAX_M=16, TILE_R=32 stays <= 33 KiB (32.89 KiB -> 3 CTAs/SM = 144 CTAs!).
+    __shared__ uint4    sX[MAX_M][4][25];
+    __shared__ float    sXAbsSum[MAX_M][24];
+    __shared__ uint4    s_p01[TILE_R][12];      // 6 KiB (32), 12 KiB (64), or 24 KiB (128): Plane 0+1 for entire tile!
+    __shared__ uint8_t  s_u_order[160];         // LPT ordering up to U <= 160 (M <= 16, top_k = 10!)
+    __shared__ uint8_t  s_surv_loc[TILE_R];     // 32..128 B
+    __shared__ uint32_t s_n_surv;
+    __shared__ uint32_t s_nz_mask[MAX_M][TILE_KG]; // <= 128 B: 1-bit W1->W2 active mask
+
+    // LPT ordering up to U <= 160 (heavy multi-token experts dispatched first!)
+    const bool use_lpt = (U <= 160);
     if (use_lpt) {
-        if (tid < U) {
+        uint8_t* s_cnt_lpt = reinterpret_cast<uint8_t*>(&s_p01[0][0]);
+        for (int u = tid; u < U; u += 128) {
             uint8_t c_val;
             if constexpr (USE_LIST_DEDUP) {
-                int cv = bpw1_ld_coh_i32(d_u_cnt + tid);
+                int cv = bpw1_ld_coh_i32(d_u_cnt + u);
                 c_val = static_cast<uint8_t>((cv > MAX_M) ? MAX_M : ((cv < 0) ? 0 : cv));
             } else {
-                c_val = static_cast<uint8_t>(__popc(static_cast<uint32_t>(bpw1_ld_coh_u8(d_unique_mask + tid))));
+                c_val = static_cast<uint8_t>(__popc(static_cast<uint32_t>(bpw1_ld_coh_u8(d_unique_mask + u))));
             }
-            s_cnt_lpt[tid] = c_val;
+            s_cnt_lpt[u] = c_val;
         }
         __syncthreads();
         if (tid == 0) {
@@ -1357,14 +1367,6 @@ __global__ void __launch_bounds__(128, 4) moe_w1_bitplane_v10_kernel(
             }
         }
     }
-
-    // Preload all M_tokens of X_lat_h ONCE into bank-conflict-free SMEM + precompute block |X| sums!
-    __shared__ uint4    sX[MAX_M][4][25];
-    __shared__ float    sXAbsSum[MAX_M][24];
-    __shared__ uint4    s_p01[TILE_R][12];      // 12 KiB (64) or 24 KiB (128): Plane 0+1 for entire tile!
-    __shared__ uint8_t  s_surv_loc[TILE_R];     // 64..128 B
-    __shared__ uint32_t s_n_surv;
-    __shared__ uint32_t s_nz_mask[MAX_M][TILE_KG]; // <= 96 B: 1-bit W1->W2 active mask
 
     const uint4* x8_all = reinterpret_cast<const uint4*>(X_lat_h);
     const int eff_M = (M_tokens < MAX_M) ? M_tokens : MAX_M;
@@ -1925,7 +1927,7 @@ inline cudaError_t launch_moe_w1_bitplane_v10_mask(
     else             return dispatch_sp(std::integral_constant<int, 8>{}, 144);
 }
 
-// List-dedup launcher for M = 1..12 (drop-in for build_moe_dedup_m16_kernel in model.cu!)
+// List-dedup launcher for M = 1..16 (drop-in for build_moe_dedup_m16_kernel in model.cu!)
 inline cudaError_t launch_moe_w1_bitplane_v10_list(
     const uint8_t* const*  W1_ptrs,
     const uint8_t* const*  S1_ptrs,
@@ -1953,17 +1955,18 @@ inline cudaError_t launch_moe_w1_bitplane_v10_list(
     uint32_t*              d_h_nz_mask_out    = nullptr,
     bool                   enable_pdl         = false) {
 
-    if (M < 1 || M > 12 || K_lat != kBitplaneKLat || N_mid <= 0) return cudaErrorInvalidValue;
+    if (M < 1 || M > 16 || K_lat != kBitplaneKLat || N_mid <= 0) return cudaErrorInvalidValue;
     const bool use_s0       = (c_sign > 0.0f && c_sign < 1.0f);
     const uint32_t pdl_mode = enable_pdl ? 1u : 0u;
 
-    auto run_l = [&](auto m_tag, int grid_ctas, auto s0_tag, auto sp_tag) -> cudaError_t {
+    auto run_l = [&](auto m_tag, auto tr_tag, int grid_ctas, auto s0_tag, auto sp_tag) -> cudaError_t {
         constexpr int  MM = decltype(m_tag)::value;
+        constexpr int  TR = decltype(tr_tag)::value;
         constexpr bool S0 = decltype(s0_tag)::value;
         constexpr bool SP = decltype(sp_tag)::value;
         return bpw1_launch_pdl(
             enable_pdl, dim3(static_cast<unsigned int>(grid_ctas)), dim3(128u), 0u, stream,
-            moe_w1_bitplane_v10_kernel<MM, true, S0, 64, SP>,
+            moe_w1_bitplane_v10_kernel<MM, true, S0, TR, SP>,
             W1_ptrs, S1_ptrs, d_num_unique, d_unique_exp,
             static_cast<const uint8_t*>(nullptr), static_cast<const int32_t*>(nullptr),
             d_u_cnt, d_u_toks, d_u_slots,
@@ -1971,19 +1974,20 @@ inline cudaError_t launch_moe_w1_bitplane_v10_list(
             c_conf, S0 ? c_sign : 0.0f, tau_z, clamp_scale,
             S1_s2_ptrs, w1_alive_mask, d_skip_stats, d_n_mid_alive, d_h_nz_mask_out, pdl_mode);
     };
-    auto dispatch_sp = [&](auto m_tag, int grid_ctas) -> cudaError_t {
+    auto dispatch_sp = [&](auto m_tag, auto tr_tag, int grid_ctas) -> cudaError_t {
         if (split_plane_layout) {
-            return use_s0 ? run_l(m_tag, grid_ctas, std::true_type{}, std::true_type{})
-                          : run_l(m_tag, grid_ctas, std::false_type{}, std::true_type{});
+            return use_s0 ? run_l(m_tag, tr_tag, grid_ctas, std::true_type{}, std::true_type{})
+                          : run_l(m_tag, tr_tag, grid_ctas, std::false_type{}, std::true_type{});
         } else {
-            return use_s0 ? run_l(m_tag, grid_ctas, std::true_type{}, std::false_type{})
-                          : run_l(m_tag, grid_ctas, std::false_type{}, std::false_type{});
+            return use_s0 ? run_l(m_tag, tr_tag, grid_ctas, std::true_type{}, std::false_type{})
+                          : run_l(m_tag, tr_tag, grid_ctas, std::false_type{}, std::false_type{});
         }
     };
 
-    if      (M <= 4) return dispatch_sp(std::integral_constant<int, 4>{},  192);
-    else if (M <= 8) return dispatch_sp(std::integral_constant<int, 8>{},  144);
-    else             return dispatch_sp(std::integral_constant<int, 12>{}, 144);
+    if      (M <= 4)  return dispatch_sp(std::integral_constant<int, 4>{},  std::integral_constant<int, 64>{}, 192);
+    else if (M <= 8)  return dispatch_sp(std::integral_constant<int, 8>{},  std::integral_constant<int, 64>{}, 144);
+    else if (M <= 12) return dispatch_sp(std::integral_constant<int, 12>{}, std::integral_constant<int, 64>{}, 144);
+    else              return dispatch_sp(std::integral_constant<int, 16>{}, std::integral_constant<int, 32>{}, 144);
 }
 
 // ============================================================================

@@ -687,9 +687,9 @@ void ContinuousBatchScheduler::scheduler_loop() {
 
     auto step_one_prefill_chunk = [&](PrefillingSlot& ps) -> int32_t {
         const int32_t rem = ps.prompt_tokens - ps.chunk_offset;
-        // Interleave at fine `chunk_sz` (e.g. 2048 tok ~0.3s) whenever decode streams are active;
-        // run full 8192-tok chunks when solo so cold prefill pays zero chunking tax!
-        const int32_t eff_chunk_sz = active.empty() ? std::max<int32_t>(chunk_sz, 8192) : chunk_sz;
+        // Interleave at fine `chunk_sz` (e.g. 4096 tok ~0.55s) whenever decode streams are active;
+        // run full 16384-tok chunks when solo so cold prefill amortizes the 45.1 GB MoE weight stream 2x!
+        const int32_t eff_chunk_sz = active.empty() ? std::max<int32_t>(chunk_sz, 16384) : chunk_sz;
         const int32_t this_len = std::min(rem, eff_chunk_sz);
         const bool is_final = (ps.chunk_offset + this_len >= ps.prompt_tokens);
 
@@ -1036,12 +1036,12 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 total_admitted_.fetch_add(1, std::memory_order_relaxed);
 
                 // Chunk long prompts whenever backend supports chunking:
-                // - When active decode streams exist (or waiting peers): chunk anything > chunk_sz (2048) to keep decode gaps <0.4s.
-                // - When solo idle: only chunk prompts > 8192 so Cold 8K stays single-shot!
+                // - When active decode streams exist (or waiting peers): chunk anything > chunk_sz (4096) to keep decode gaps <=0.75s.
+                // - When solo idle: only chunk prompts > 16384 so Cold 8K/16K stays single-shot!
                 const int32_t prompt_len = static_cast<int32_t>(next_st->req.prompt_ids.size());
                 const int32_t admit_thresh =
                     (active.empty() && prefilling.empty() && waiting_count_.load(std::memory_order_relaxed) == 0)
-                        ? std::max<int32_t>(chunk_sz, 8192)
+                        ? std::max<int32_t>(chunk_sz, 16384)
                         : chunk_sz;
                 if (backend_chunked && prompt_len > admit_thresh && next_st->req.images.empty()) {
                     PrefillingSlot ps;
