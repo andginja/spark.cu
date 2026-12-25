@@ -76,7 +76,6 @@ int main() {
     CK(cudaMalloc(&d_cnt, (size_t)rows * 4));
 
     const int gk64 = (cur_end + 63) / 64;
-    const int gk16 = gk64;
 
     float t64 = bench([&](cudaStream_t s) {
         dim3 g(gk64, (rows + 63) / 64);
@@ -84,7 +83,7 @@ int main() {
             d_q, d_w, d_k, d_ks, d_scores, pos_start, stride, rows, nullptr, d_bm, bm_stride);
     });
     float t32 = bench([&](cudaStream_t s) {
-        dim3 g(gk16, (rows + 31) / 32);
+        dim3 g(gk64, (rows + 31) / 32);
         dsa_indexer_score_tc_prefill_kernel<32><<<g, 256, 0, s>>>(
             d_q, d_w, d_k, d_ks, d_scores, pos_start, stride, rows, nullptr, d_bm, bm_stride);
     });

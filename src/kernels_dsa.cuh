@@ -1088,6 +1088,7 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
 
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
+    if (t >= T) return;
     // One block per row: every thread in the block sees the same flag, so this early
     // return is block-uniform and cannot skip a __syncthreads() for only part of the block.
     if (only_rows != nullptr && !only_rows[t]) return; // repair pass: touch flagged rows only
@@ -1178,7 +1179,7 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_topk_fast_kernel(
     if (fast) {
         // Exact top-k of the cache under (key desc, idx asc) + radix layout.
         __shared__ uint32_t rhist[256];
-        __shared__ uint64_t sel[2048];
+        __shared__ uint64_t sel[kIdxTopkMax];
         if (select_topk_pairs_desc(cand, cn, out_row, topk, tid, blockDim.x, rhist, sel)) {
             if (tid == 0) topk_len[t] = topk;
             return;
@@ -1316,13 +1317,9 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_compact_kernel(
     // CUDA 13 allows static >48 KiB only on architecture-specific 'a' targets
     // (sm_90a/100a/103a/110a/120a/121a); generic sm_75..sm_110 targets fail ptxas.
     __shared__ uint64_t s[kCandCap];
-    __shared__ uint64_t sel[2048];
+    __shared__ uint64_t sel[kIdxTopkMax];
     __shared__ uint32_t rhist[256];
     const int n = (int)n_raw;
-    if (n > kCandCap) {
-        if (tid == 0) repair[t] = 1;
-        return;
-    }
     for (int i = tid; i < n; i += blockDim.x) {
         s[i] = cand[static_cast<size_t>(t) * cand_stride + i];
     }

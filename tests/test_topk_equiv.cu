@@ -11,6 +11,8 @@
 //      2048/4096/8192/16384 candidate-arena strides.
 #include "kernels_sm121_prefill.cuh"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -217,10 +219,6 @@ void run_score_case(int bt, int pos_start, bool paged, Rng& rng) {
     CHECK(cudaMemcpy(d_ks, h_ks.data(), h_ks.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
     if (paged) CHECK(cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
 
-    auto run = [&](int dummy) {
-        (void)dummy;
-    };
-    (void)run;
     CHECK(cudaMemset(d_s16, 0x7b, h_scores.size() * 4) == cudaSuccess);
     CHECK(cudaMemset(d_s32, 0x7b, h_scores.size() * 4) == cudaSuccess);
     CHECK(cudaMemset(d_bm16, 0x80, h_bm.size() * 4) == cudaSuccess);
@@ -270,7 +268,6 @@ void run_pipeline_case(int bt, int pos_start, bool paged, int force_mode, Rng& r
     const int cur_end = pos_start + bt;
     const int stride = (cur_end + 15) & ~15;
     const int bm_stride = (cur_end + kBlockKeys - 1) / kBlockKeys;
-    constexpr int kRows = 256;
     constexpr int kPilotStride = 3328;
 
     std::vector<uint8_t> h_q(static_cast<size_t>(bt) * 512);

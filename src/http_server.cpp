@@ -1078,6 +1078,10 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             } else {
                 req.format_opts.tools_json = to_json_string(*tools);
             }
+        } else if (tool_choice_named) {
+            send_json_error(fd, 400, "Bad Request", "invalid_request_error",
+                            "tool_choice names an unknown function: " + tool_choice_name);
+            return;
         }
     }
     if (const auto* rf = root.get("response_format"); rf && rf->is_object()) {
@@ -1382,6 +1386,10 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                                      "tool_choice names an unknown tool: " + tool_choice_name);
                 return;
             }
+        } else if (tool_choice_named) {
+            send_anthropic_error(fd, 400, "Bad Request", "invalid_request_error",
+                                 "tool_choice names an unknown tool: " + tool_choice_name);
+            return;
         }
     }
 

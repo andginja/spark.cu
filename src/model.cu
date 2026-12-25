@@ -54,7 +54,6 @@ static const bool g_stream_idx = (std::getenv("SPARK_LEGACY_INDEXER") == nullptr
 // Row-based path only: use the block-bound shortlist select instead of the fast select.
 static const bool g_use_shortlist = (std::getenv("SPARK_SHORTLIST") != nullptr);
 
-
 using namespace chonk::kernels;
 
 #define CHONK_CUDA_CHECK(call)                                                           \
@@ -7121,7 +7120,7 @@ void NemoChonkEngine::run_dsa(
                                             identity_paged ? nullptr : pt_gpu, t0, stream_);
                 }
             }
-    }
+        }
     }
 
     // 4. Single-Kernel Sparse-MQA Attention (16 Q heads sharing 1 KV head)
