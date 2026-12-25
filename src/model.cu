@@ -7960,7 +7960,8 @@ void NemoChonkEngine::run_moe(
                     d_tiles, d_moe_pf_num_tiles_v8_, T, TOP_K, E, 128, strm);
             }
 
-            const bool use_2term = (T < 1024) && (d_moe_a_fp4_lo_ != nullptr) && (d_moe_sa_lo_ != nullptr);
+            const bool use_2term = (T < 1024 || (moe_slot >= 0 && (moe_slot < 10 || moe_slot >= 22))) &&
+                                   (d_moe_a_fp4_lo_ != nullptr) && (d_moe_sa_lo_ != nullptr);
             if (use_2term) {
                 launch_quant_bf16_to_mxfp4_2term_v8(
                     d_lat_in_bf16_, d_moe_a_fp8_, d_moe_sa_, d_moe_a_fp4_lo_, d_moe_sa_lo_, T, K_lat, strm);
@@ -9747,7 +9748,7 @@ void NemoChonkEngine::compute_prompt_logprobs_slot(
 
     reset_slot(slot);
     ensure_slot_pages(slot, 0, T);
-    const int chunk_cap = std::min(effective_prefill_chunk(), 2048);
+    const int chunk_cap = std::min(effective_prefill_chunk(), 4096);
     ensure_hidden_capacity(std::min(T, chunk_cap));
     ensure_scratch(std::min(T, chunk_cap));
 
@@ -12141,8 +12142,10 @@ void NemoChonkEngine::step_mtp_batch(
     if (B < 1 || B > kMaxMtpBatchSlots) throw std::runtime_error("step_mtp_batch requires B in 1..32");
 
     // V8: B=1..4 supports up to k_draft=3 (M_ver<=16); B=5..32 uses k_draft=1 (B=8 -> M_ver=16, B=9..32 -> M_ver<=64 on persistent sparse W2!)
-    const int k_draft = (B >= 5) ? 1 : ((B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3)
-                            ? opts_.batch_mtp_depth : 3);
+    const int k_draft = (B >= 5) ? 1
+                      : ((B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3)
+                             ? opts_.batch_mtp_depth
+                             : ((B == 4) ? 2 : 3));
     const int V_per = k_draft + 1;
     const int sync_stride = (B >= 5) ? 2 : ((B >= 3 && k_draft < 3) ? (k_draft + 1) : 4);
     const int M_ver = B * V_per;

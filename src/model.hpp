@@ -1978,17 +1978,16 @@ private:
     bool draft_has_full_vocab() const {
         return d_draft_row_to_vocab_ == nullptr || draft_vocab_size_ >= cfg_.vocab_size;
     }
-    int trunk_w2_scan_rows(bool allow_shortlist) const {
-        const int Vd = (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
-        if (allow_shortlist && draft_shortlist_band0_size_ > 0 && draft_shortlist_band0_size_ < Vd) {
-            return draft_shortlist_band0_size_;
-        }
-        return Vd;
+    int trunk_w2_scan_rows(bool /*allow_shortlist*/) const {
+        // Trunk verification must NEVER drop Band-1 (Korean/CJK/Cyrillic/Arabic/Emoji) tokens,
+        // even when the prompt itself is pure ASCII or contains JSON \uXXXX escapes!
+        return (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
     }
     int mtp_w2_scan_rows(bool allow_shortlist, int slot = -1) const {
         const int Vd = (draft_vocab_size_ > 0) ? draft_vocab_size_ : cfg_.vocab_size;
         if (!allow_shortlist) return Vd;
-        const int base = trunk_w2_scan_rows(true);
+        const int base = (draft_shortlist_band0_size_ > 0 && draft_shortlist_band0_size_ < Vd)
+                             ? draft_shortlist_band0_size_ : Vd;
         int cut = (opts_.draft_vocab_size > 0) ? std::min(base, opts_.draft_vocab_size) : base;
         if (slot >= 0 && slot < kMaxBatchSlots && slot_use_latin_tier_[slot] &&
             draft_shortlist_latin_size_ > cut && draft_shortlist_latin_size_ <= base) {
