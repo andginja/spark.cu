@@ -566,7 +566,9 @@ __device__ __forceinline__ void cp_async_ca_4(void* dst, const void* src, int sz
 }
 
 __device__ __forceinline__ void cp_async_ca_16_hint(void* dst, const void* src, int sz, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    // Guard cp.async.*.L2::cache_hint on CUDA < 13.4 to avoid sm_121a ptxas odd desc[URx] bug.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
     const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
                  :: "r"(s), "l"(src), "r"(sz), "l"(pol) : "memory");
@@ -577,7 +579,8 @@ __device__ __forceinline__ void cp_async_ca_16_hint(void* dst, const void* src, 
 }
 
 __device__ __forceinline__ void cp_async_ca_4_hint(void* dst, const void* src, int sz, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
     const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 4, %2, %3;\n"
                  :: "r"(s), "l"(src), "r"(sz), "l"(pol) : "memory");

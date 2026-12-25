@@ -480,7 +480,11 @@ __device__ __forceinline__ void cp_async_ca_16(void* smem_dst, const void* gmem_
 
 __device__ __forceinline__ void cp_async_cg_16_hint(void* smem_dst, const void* gmem_src, int src_size, uint64_t l2_pol) {
     const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-#if CHONK_V8_HAS_L2_CACHE_HINT
+    // Guard cp.async.*.L2::cache_hint on CUDA < 13.4: CUDA 13.0 ptxas on sm_121a can assign
+    // an odd uniform register (e.g. `LDGSTS ... desc[UR1]`) to the 64-bit cache policy descriptor,
+    // triggering CUDA_ERROR_ILLEGAL_INSTRUCTION (715) on Blackwell (observed in k_gdp_wy_rec_v8).
+#if CHONK_V8_HAS_L2_CACHE_HINT && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
                  :: "r"(saddr), "l"(gmem_src), "r"(src_size), "l"(l2_pol) : "memory");
 #else
