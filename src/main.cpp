@@ -5,6 +5,7 @@
 #include "http_server.hpp"
 #include "scheduler.hpp"
 #include "suffix_automaton.hpp"
+#include "batched_suffix.hpp"
 #include "vision.hpp"
 #include "prefix_plan.hpp"
 #include "cpu_affinity.hpp"
@@ -2895,8 +2896,8 @@ public:
         for (int b = 0; b < B; ++b) {
             if (active_slots[b].kv_pos > max_batch_kv_pos) max_batch_kv_pos = active_slots[b].kv_pos;
         }
-        const int k_draft = eng_.batch_mtp_k_draft(B, max_batch_kv_pos);
-        const int sync_stride = eng_.batch_mtp_sync_stride(B, k_draft);
+        const int base_k_draft = eng_.batch_mtp_k_draft(B, max_batch_kv_pos);
+        const int base_sync_stride = eng_.batch_mtp_sync_stride(B, base_k_draft);
         const int max_mtp_b = std::max(1, std::min(eng_.options().batch_mtp_max_b, kMaxMtpB));
         // Wave 5E / V10.4: Dynamic Tail MTP Re-Promotion (also promotes slots that started C1 under DFlash2 when B grows to >= 2!)
         if (B <= max_mtp_b && mtp_depth_ >= 3 && eng_.options().load_mtp) {
@@ -2905,7 +2906,7 @@ public:
                 auto& ss = slots_[sd.slot_id];
                 if (!ss.use_mtp && sd.slot_id < kMaxMtpB &&
                     (sd.sampling.max_tokens - sd.generated_tokens) >= 8 &&
-                    sd.kv_pos + k_draft + 1 < eng_.options().max_seq_len) {
+                    sd.kv_pos + base_k_draft + 1 < eng_.options().max_seq_len) {
                     ss.use_mtp = true;
                     ss.dflash_pending_ingest = 0;
                     ss.mtp_pos = 0;
@@ -2919,7 +2920,7 @@ public:
             const auto& sd = active_slots[b];
             // V9 Wave A3: Keep force_close_think per-slot WITHOUT kicking the entire batch out of step_mtp_batch!
             if (!slots_[sd.slot_id].use_mtp ||
-                sd.kv_pos + k_draft + 1 >= eng_.options().max_seq_len) {
+                sd.kv_pos + base_k_draft + 1 >= eng_.options().max_seq_len) {
                 all_mtp = false;
             }
         }
@@ -2998,6 +2999,40 @@ public:
             return results;
         }
 
+        // Per-slot suffix drafting for batched decode: mix suffix drafts with MTP drafts and
+        // truncate all active slots to the uniform minimum draft length k.
+        int k_draft = base_k_draft;
+        int sync_stride = base_sync_stride;
+        int suffix_len[kMaxB] = {};
+        int32_t suffix_toks[kMaxB][chonk::kMaxBatchedDraftTokens] = {};
+        chonk::BatchedSuffixPlan suffix_plan{};
+        if (B > 1 && eng_.options().enable_prompt_lookup) {
+            for (int b = 0; b < B; ++b) {
+                const auto& sd = active_slots[b];
+                auto& ss = slots_[sd.slot_id];
+                if (sd.slot_id >= kMaxMtpB || sd.force_close_think || sd.think_end_logit_bias > 0.0f) continue;
+                if (ss.sam.slot_sam().size() < 6) continue;
+                const int max_rem = effective_max_emit_tokens(sd);
+                const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
+                const int max_k = std::min({base_k_draft, std::max(0, max_rem - 1),
+                                            std::max(0, kv_avail), chonk::kMaxBatchedDraftTokens});
+                if (max_k <= 0) continue;
+                const bool is_greedy = (sd.sampling.temperature <= 0.0f);
+                const bool eagle_active = (ss.use_mtp && eng_.options().load_mtp && mtp_depth_ >= 3);
+                const int min_match = is_greedy ? (eagle_active ? 5 : 4) : 6;
+                const chonk::SamDraft sdraft = ss.sam.propose(max_k, min_match);
+                if (sdraft.match_len < min_match || sdraft.len <= 0) continue;
+                const int len = std::min(sdraft.len, max_k);
+                suffix_len[b] = len;
+                for (int k = 0; k < len; ++k) suffix_toks[b][k] = sdraft.tokens[k];
+            }
+            suffix_plan = chonk::plan_batched_suffix_drafts(suffix_len, B, base_k_draft);
+            if (suffix_plan.any_suffix && suffix_plan.uniform_k >= 1) {
+                k_draft = suffix_plan.uniform_k;
+                sync_stride = eng_.batch_mtp_sync_stride(B, k_draft);
+            }
+        }
+
         // Fast Path 3: 1-Graph Fused Batched MTP across all B=1..8 concurrent slots!
         int slot_arr[kMaxMtpB] = {};
         chonk::BatchStepIn bin[kMaxMtpB];
@@ -3025,13 +3060,19 @@ public:
             bin[b].allow_shortlist = ss.allow_shortlist;
             bin[b].bias_token_id = (sd.think_end_logit_bias > 0.0f) ? sd.think_end_token_id : -1;
             bin[b].bias_value = sd.think_end_logit_bias;
+            bin[b].n_draft_override = 0;
+            if (suffix_len[b] > 0) {
+                std::memset(bin[b].draft_override, 0, sizeof(bin[b].draft_override));
+                bin[b].n_draft_override = chonk::fill_batched_suffix_override(
+                    bin[b].draft_override, suffix_toks[b], suffix_len[b], k_draft);
+            }
             if (sd.sampling.temperature > 0.0f) {
                 bout[b].out_cand_ids = cand_ids[b];
                 bout[b].out_cand_vals = cand_vals[b];
             }
         }
 
-        eng_.step_mtp_batch(B, slot_arr, bin, bout);
+        eng_.step_mtp_batch(B, slot_arr, bin, bout, suffix_plan.any_suffix ? k_draft : 0);
 
         int cgb_acc[kMaxMtpB] = {};
         int cgb_mver[kMaxMtpB] = {};

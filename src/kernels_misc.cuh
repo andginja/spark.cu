@@ -6238,6 +6238,19 @@ __global__ void batch_mtp_commit_draft_kernel(
     d_batch_verify_toks[b * 4 + dst_k] = tok;
 }
 
+// Apply caller-provided per-slot draft tokens over MTP-generated drafts for suffix/mixed drafting.
+__global__ void batch_mtp_apply_external_draft_kernel(
+    const int32_t* __restrict__ d_ext_toks,       // [B * 4] indexed by verify slot k
+    const int32_t* __restrict__ d_ext_n,          // [B] override count per slot
+    int32_t* __restrict__ d_batch_verify_toks,    // [B * 4]
+    int B, int dst_k) {
+    const int b = threadIdx.x;
+    if (b >= B) return;
+    if (dst_k >= 1 && dst_k <= d_ext_n[b]) {
+        d_batch_verify_toks[b * 4 + dst_k] = d_ext_toks[b * 4 + dst_k];
+    }
+}
+
 // Gather d_batch_verify_toks[b*4 + src_k] -> d_token_ids[b] for batched MTP step s!
 __global__ void batch_gather_draft_tok_kernel(
     const int32_t* __restrict__ d_batch_verify_toks, // [B * 4]

@@ -550,6 +550,8 @@ struct BatchStepIn {
     bool allow_shortlist = true;
     int32_t bias_token_id = -1; // Optional Think-Guard logit bias token ID (e.g. [/THINK])
     float bias_value = 0.0f;    // Additive logit bias applied before argmax / Top-512
+    int n_draft_override = 0;   // 0 = use MTP drafts; >0 = caller-provided draft tokens (e.g. per-slot suffix)
+    int32_t draft_override[4] = {}; // indexed by verify slot k (k=1..3), token for that position
 };
 
 struct BatchStepOut {
@@ -1042,7 +1044,7 @@ public:
         (void)B;
         return std::max(2, std::min(4, k_draft + 1));
     }
-    void step_mtp_batch(int B, const int* slots, const BatchStepIn* in, BatchStepOut* out);
+    void step_mtp_batch(int B, const int* slots, const BatchStepIn* in, BatchStepOut* out, int k_draft_override = 0);
 
     // Continuous-Batched M=1-per-slot non-MTP step for B = 1..16 concurrent sequences!
     void step_m1_batch(
@@ -1875,6 +1877,8 @@ private:
     int32_t* d_batch_sync_toks_ = nullptr;     // [16] (B<=4: 4*B, B=5..8: 2*B)
     int32_t* d_batch_verify_toks_ = nullptr;   // [kMaxMtpBatchSlots * 4]
     int32_t* d_batch_target_toks_ = nullptr;   // [16]
+    int32_t* d_batch_ext_draft_toks_ = nullptr; // [kMaxMtpBatchSlots * 4] caller draft override tokens
+    int32_t* d_batch_ext_draft_n_ = nullptr;    // [kMaxMtpBatchSlots] per-slot override count
     int32_t* d_batch_bias_tok_ = nullptr;      // [kMaxBatchSlots]
     float*   d_batch_bias_val_ = nullptr;      // [kMaxBatchSlots]
     int32_t* d_img_positions_ = nullptr;       // [8192] temp device buffer for vision [IMG] positions
