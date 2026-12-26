@@ -135,9 +135,9 @@ inline void launch_dflash_pack_tap_ring_bf16(
 //    Uses 128-bit `uint4` (8 BF16) loads/stores and caches `x` in registers -> 0 re-reads!
 // ---------------------------------------------------------------------------
 __global__ void dflash_rmsnorm_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* x,
     const __nv_bfloat16* __restrict__ w,
-    __nv_bfloat16* __restrict__ out,
+    __nv_bfloat16* out,
     int T, int D, float eps) {
 
     const int t = static_cast<int>(blockIdx.x);

@@ -23,7 +23,8 @@ LDFLAGS   := -pthread
 EXACT ?= 0
 
 ARCH_NUM    := $(patsubst sm_%,%,$(ARCH))
-NVCC_COMMON := -gencode arch=compute_$(ARCH_NUM),code=$(ARCH) -O3 -std=c++17 -I$(SRC_DIR) -Xcompiler -Wall,-Wextra,-pthread
+CUDA_INC    ?= $(abspath $(dir $(NVCC))/../include)
+NVCC_COMMON := -gencode arch=compute_$(ARCH_NUM),code=$(ARCH) -O3 -std=c++17 -I$(SRC_DIR) -Xcompiler -Wall,-Wextra,-pthread -Xcompiler -isystem,$(CUDA_INC)
 NVCC_FAST   := $(NVCC_COMMON)
 NVCC_EXACT  := $(NVCC_COMMON) -DCHONK_EXACT_MATH=1 --fmad=false
 

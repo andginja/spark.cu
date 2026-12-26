@@ -4218,8 +4218,8 @@ __global__ void moe_router_topk10_score_space_kernel(
 // 7. Standalone Clamped Squared-ReLU + Plain Residual Add + MTP Concat Norm
 // ============================================================================
 __global__ void clamped_relu2_bf16_kernel(
-    const __nv_bfloat16* __restrict__ X,
-    __nv_bfloat16* __restrict__ Y,
+    const __nv_bfloat16* X,
+    __nv_bfloat16* Y,
     size_t numel,
     float clamp_scale = 16.0f) {
 

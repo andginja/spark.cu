@@ -1966,7 +1966,6 @@ __global__ void __launch_bounds__(128, 4) moe_w1_fitq_eora_v11_kernel(
     constexpr int TILE_R  = 128;
     constexpr int TILE_U4 = (TILE_R * 24) / 16; // 192 uint4 = 3,072 B
     constexpr int ROW_W   = kV11MoeG64 * B_WORDS;
-    constexpr int ROW_U4  = ROW_W >> 2;         // 12 / 15 / 18 / 21 uint4 per row!
     constexpr float kSyAvBias = (B_WORDS == 7) ? 0.0f : kSyAvSignedBiasF32;
 
     const bool is_t1_direct = (d_num_unique == nullptr);
