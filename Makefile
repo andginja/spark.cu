@@ -1,5 +1,10 @@
 # spark.cu Makefile — Bare-Metal C++17 + CUDA 13 (sm_121a, Grace ARMv9 aarch64)
 
+# Runtime + build config (shell env / make CLI args take precedence)
+-include .env.local
+-include .env
+-include .env.example
+
 CXX      ?= g++
 NVCC     ?= $(shell command -v nvcc 2>/dev/null || echo /usr/local/cuda/bin/nvcc)
 ARCH     ?= sm_121a
