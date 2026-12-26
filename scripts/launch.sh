@@ -2,8 +2,14 @@
 # spark.cu — Bare-Metal C++17 / CUDA 13 Launcher for Mistral 5 Nano (95B-A7B) on 1x DGX Spark
 #
 # Usage:
-#   MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview EAGLE3_FILE=/path/to/eagle3_v10_crown.safetensors ./scripts/launch.sh [profile] [port]
-#   MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview EAGLE3_FILE=/path/to/eagle3_v10_crown.safetensors QTIP_W1_FILE=/path/to/v10_turbo_qtip2b_eora16_6lprot.bin ./scripts/launch.sh v10-turbo 8080
+#   ./scripts/launch.sh [profile] [port]          # reads .env / .env.example for all settings
+#   MODEL_DIR=/other/model ./scripts/launch.sh    # shell env overrides .env
+#
+# Configuration:
+#   cp .env.example .env                         # optional: local config (gitignored)
+#   SPARK_ENV_FILE=/path/to/custom.env ./scripts/launch.sh
+#   SPARK_PROFILE / SPARK_PORT / SPARK_EXTRA_FLAGS control profile, port, extra flags.
+#   Precedence: shell env > SPARK_ENV_FILE > .env.local > .env > .env.example > built-ins.
 #
 # Flagship v10.0 Profiles:
 #   v10-crown    (RECOMMENDED DEFAULT)      : Native 4-bit MXFP4 + Edge-Protected Adaptive Routing + Bit-Plane W1 + 3-Tier FR-Spec + Renewal-Reward Morph + FP16 GDP + DoSA++ + Vision
@@ -17,27 +23,82 @@
 # Legacy Profiles:
 #   v9-lossless / v9-lossless-turbo / v9-exact / v7-lossless / v7-turbo / v6-crown / v6-lossless / v6-turbo
 #
-# Optional env vars:
+# Optional env vars / .env keys:
 #   SPARK_HOST=0.0.0.0 SPARK_MAX_SEQ=65536 SPARK_KV_TOKENS=1048576 SPARK_MAX_BATCH=32 SPARK_BATCH_MTP=8 SPARK_NO_VISION=0 SPARK_BITPLANE_INPLACE=0
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-BIN="${SPARK_BIN:-$ROOT_DIR/build/spark-cu}"
-MODEL_DIR="${MODEL_DIR:-}"
-QTIP_W1_FILE="${QTIP_W1_FILE:-}"
-LDLQ_FILE="${LDLQ_FILE:-}"
-EAGLE3_FILE="${EAGLE3_FILE:-}"
-SPECTRAL_HFILE="${SPECTRAL_HFILE:-}"
+
+# Load simple KEY=value / KEY?=value files without executing shell code.
+# Files are passed highest-to-lowest precedence; first definition of a key wins,
+# and exported shell env always wins over all files.
+load_env_files() {
+  local -A seen=()
+  local file line key value
+  for file in "$@"; do
+    [ -f "$file" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      [[ -z "$line" || "$line" == \#* ]] && continue
+      line="${line#export }"
+      line="${line%%[[:space:]]\#*}"
+      [[ "$line" == *=* ]] || continue
+      key="${line%%=*}"
+      key="${key%\?}"
+      key="${key#"${key%%[![:space:]]*}"}"
+      key="${key%"${key##*[![:space:]]}"}"
+      value="${line#*=}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      if [[ "$value" == \"*\" && "$value" == *\" ]]; then
+        value="${value:1:${#value}-2}"
+      elif [[ "$value" == \'*\' && "$value" == *\' ]]; then
+        value="${value:1:${#value}-2}"
+      fi
+      [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+      [[ -n "${seen[$key]+x}" ]] && continue
+      seen[$key]=1
+      if [ -z "${!key+x}" ]; then
+        export "$key=$value"
+      fi
+    done < "$file"
+  done
+}
+
+# Precedence: exported shell env > SPARK_ENV_FILE > .env.local > .env > .env.example > built-in defaults.
+load_env_files "${SPARK_ENV_FILE:-}" "$ROOT_DIR/.env.local" "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
+
+# Resolve relative paths against the current dir, or repo root if launched elsewhere.
+resolve_path() {
+  local p="$1"
+  case "$p" in
+    ""|/*) printf '%s' "$p" ;;
+    *) if [ -e "$p" ]; then
+         printf '%s' "$p"
+       elif [ -e "$ROOT_DIR/$p" ]; then
+         printf '%s' "$ROOT_DIR/$p"
+       else
+         printf '%s' "$p"
+       fi ;;
+  esac
+}
+
+BIN="$(resolve_path "${SPARK_BIN:-$ROOT_DIR/build/spark-cu}")"
+MODEL_DIR="$(resolve_path "${MODEL_DIR:-}")"
+QTIP_W1_FILE="$(resolve_path "${QTIP_W1_FILE:-}")"
+LDLQ_FILE="$(resolve_path "${LDLQ_FILE:-}")"
+EAGLE3_FILE="$(resolve_path "${EAGLE3_FILE:-}")"
+SPECTRAL_HFILE="$(resolve_path "${SPECTRAL_HFILE:-}")"
 
 if [ -z "$MODEL_DIR" ]; then
-  echo "ERROR: Set MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview" >&2
+  echo "ERROR: Set MODEL_DIR in .env (or shell env) to NemoChonk-Nano-95B-A7B-Preview (see .env.example)" >&2
   exit 1
 fi
 
-DEFAULT_MODE="v10-crown"
-MODE="${1:-$DEFAULT_MODE}"
-PORT="${2:-8080}"
+MODE="${1:-${SPARK_PROFILE:-v10-crown}}"
+PORT="${2:-${SPARK_PORT:-8080}}"
 HOST="${SPARK_HOST:-0.0.0.0}"
 MAX_SEQ="${SPARK_MAX_SEQ:-65536}"
 KV_TOKENS="${SPARK_KV_TOKENS:-1048576}"
@@ -137,6 +198,10 @@ if [ "${SPARK_FREE_MXFP4_PREFILL:-0}" = "1" ]; then
 fi
 if [ "${SPARK_BITPLANE_INPLACE:-0}" = "1" ]; then
   EXTRA+=(--w1-bitplane-inplace)
+fi
+if [ -n "${SPARK_EXTRA_FLAGS:-}" ]; then
+  read -r -a CUSTOM_FLAGS <<< "$SPARK_EXTRA_FLAGS"
+  EXTRA+=("${CUSTOM_FLAGS[@]}")
 fi
 
 exec "$BIN" \

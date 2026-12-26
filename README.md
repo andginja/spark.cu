@@ -86,7 +86,26 @@ The DSA indexer now uses the **certified streaming top-2048** pipeline by defaul
 - The streaming, fast and compact selectors use 49-81 KiB of static shared memory (the default fast selector is ~61 KiB). With CUDA 13 this requires an architecture-specific `a` target (`sm_90a`, `sm_100a/103a/110a`, `sm_120a`, `sm_121a`); the project's supported builds are the Blackwell `sm_120a` (RTX 50 / RTX PRO) and `sm_121a` (DGX Spark GB10) targets.
 - Equivalence and pipeline fault-injection tests: `make test_topk_equiv`; stage microbenchmark: `make bench_indexer`.
 
-### 2. Run
+### 2. Configure (`.env`)
+
+All build and runtime configuration is documented in [`.env.example`](.env.example) (loaded by both `Makefile` and `scripts/launch.sh`). Copy it once and edit paths for your machine, or rely on the template's defaults directly:
+
+```bash
+cp .env.example .env     # .env and .env.local are gitignored
+```
+
+| Key | Meaning |
+|---|---|
+| `SPARK_PROFILE`, `SPARK_PORT`, `SPARK_HOST` | Launch profile (default `v10-crown`), port, bind address |
+| `MODEL_DIR`, `EAGLE3_FILE`, `QTIP_W1_FILE`, `LDLQ_FILE`, `SPECTRAL_HFILE` | Checkpoint and auxiliary weight paths (absolute or repo-root relative) |
+| `SPARK_MAX_BATCH`, `SPARK_BATCH_MTP`, `SPARK_MAX_SEQ`, `SPARK_KV_TOKENS` | Batch / context / KV pool |
+| `SPARK_NO_VISION`, `SPARK_FREE_MXFP4_PREFILL`, `SPARK_BITPLANE_INPLACE`, `SPARK_LEGACY_INDEXER`, `SPARK_SHORTLIST` | Feature toggles (`0/1`) |
+| `SPARK_EXTRA_FLAGS` | Extra flags passed verbatim to `build/spark-cu` (e.g. `--gdp-state-fp32`) |
+| `ARCH`, `EXACT` | Make build arch (`sm_121a`) and strict non-FMA verification build |
+
+Precedence: exported shell env > `SPARK_ENV_FILE` > `.env.local` (gitignored local overrides) > `.env` (gitignored) > `.env.example` (tracked defaults) > built-in defaults. Positional `[profile] [port]` args still override `SPARK_PROFILE` / `SPARK_PORT`.
+
+### 3. Run
 
 #### Recommended Default — `v10-crown` (`137.6 C1`, `373.8 C32`, `0.010 KL`, `79.47%` 962-Cert, 0 Extra Quant Files)
 
@@ -96,31 +115,25 @@ hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./models/NemoCh
 hf download andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap \
   eagle3_v10_crown.safetensors --local-dir ./models
 
-MODEL_DIR=./models/NemoChonk-Nano-95B-A7B-Preview \
-EAGLE3_FILE=./models/eagle3_v10_crown.safetensors \
-  ./scripts/launch.sh v10-crown 8080
+./scripts/launch.sh          # uses SPARK_PROFILE=v10-crown and SPARK_PORT=8080 from .env / .env.example
 ```
 
 #### Strict Exact `k=10` Lossless — `v10-lossless` (`131.1 C1`, `373.8 C32`, `0.0089 KL`, `100%` Top-5, 0 Extra Quant Files)
 ```bash
-MODEL_DIR=./models/NemoChonk-Nano-95B-A7B-Preview \
-EAGLE3_FILE=./models/eagle3_v10_crown.safetensors \
-  ./scripts/launch.sh v10-lossless 8080
+./scripts/launch.sh v10-lossless
 ```
 
-> **Tip (Lower VRAM Mode):** Pass `SPARK_BITPLANE_INPLACE=1` to pack Bit-Plane W1 in-place (`~55 GiB` VRAM instead of `75.4 GiB`).
+> **Tip (Lower VRAM Mode):** Set `SPARK_BITPLANE_INPLACE=1` in `.env` to pack Bit-Plane W1 in-place (`~55 GiB` VRAM instead of `75.4 GiB`).
 
 #### Max Speed + 962-Problem Certified — `v10-turbo` (`144.1 C1`, `292.0 C16`, `373.5 C32`, `80.64%` Adaptive / `79.12%` Exact)
 ```bash
 hf download andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap \
   eagle3_v10_crown.safetensors v10_turbo_qtip2b_eora16_6lprot.bin --local-dir ./models
 
-MODEL_DIR=./models/NemoChonk-Nano-95B-A7B-Preview \
-EAGLE3_FILE=./models/eagle3_v10_crown.safetensors \
-QTIP_W1_FILE=./models/v10_turbo_qtip2b_eora16_6lprot.bin \
-  ./scripts/launch.sh v10-turbo 8080
+# In .env: QTIP_W1_FILE=./models/v10_turbo_qtip2b_eora16_6lprot.bin
+./scripts/launch.sh v10-turbo-adaptive
 ```
-*(Use `v10-turbo-adaptive` for the `80.64%` 962-problem certified adaptive routing mode.)*
+*(Use `v10-turbo-adaptive` for the `80.64%` 962-problem certified adaptive routing mode; see the preset notes in `.env.example`.)*
 
 #### Uncensored (`Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked`)
 Point `MODEL_DIR` at `NemoChonk-Nano-95B-A7B-Blackfrost-Derisked` with `v10-crown` or `v10-lossless` (and `eagle3_v10_crown.safetensors` or `eagle3_v8_blackfrost_wild10k.safetensors`).
