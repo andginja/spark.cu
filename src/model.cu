@@ -16095,6 +16095,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
             const bool use_qtip_eora_w1 = (!prof_use_fitq_w1 && mw.qtip_eora.loaded && mw.qtip_eora.w_qtip_ptrs != nullptr &&
                                            mw.qtip_eora.u16_hyb_ptrs != nullptr && mw.qtip_eora.v16_shared != nullptr);
             const bool use_bp_w1 = (!prof_use_fitq_w1 && !use_qtip_eora_w1 && opts_.w1_bitplane_c > 0.0f && mw.has_w1_bitplane && mw.d_w1_bp_ptrs != nullptr);
+            const bool prof_bp_w1_inplace = use_bp_w1 && (mw.exp_w1_bp_slab == mw.exp_w1_slab);
             const spark_v9::spectral_w1::SpectralW1Layer* sw1_layer = nullptr;
             spark_v9::spectral_w1::SpectralW1Scratch* sw1_scratch = nullptr;
             if (!prof_use_fitq_w1 && !use_bp_w1 && opts_.w1_spectral_c > 0.0f && spectral_w1_state_ != nullptr && moe_slot >= 0) {
@@ -16546,7 +16547,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                                 opts_.qtip_eora_c, 0.0f, cfg_.squared_relu_tanh_clamp_scale,
                                 mw.qtip_eora.s_g64_ptrs, mw.qtip_eora.u_col_sc_ptrs,
                                 mw.w1_alive_mask, nullptr, mw.qtip_eora.project_x_perp, stream_));
-                        } else if (use_bp_w1 && T <= 8) {
+                        } else if (use_bp_w1 && (T <= 8 || prof_bp_w1_inplace)) {
                             CHONK_CUDA_CHECK(spark_v10::bitplane_w1::launch_moe_w1_bitplane_v10_list(
                                 mw.d_w1_bp_ptrs, mw.d_s1_ptrs,
                                 d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,
