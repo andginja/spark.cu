@@ -1673,6 +1673,8 @@ private:
     uint32_t* d_moe_pf_k128_mask_ = nullptr;    // [max_tiles]
     uint8_t* d_moe_a_fp4_lo_ = nullptr;         // [B * 384] 2-term residual A_lo
     uint8_t* d_moe_sa_lo_ = nullptr;            // [B * 24]  2-term residual SA_lo
+    uint8_t* d_moe_w1_prefill_raw_[2] = {nullptr, nullptr};   // [E*N_mid*(K_lat/2)] per-stream raw MXFP4 W1 for bit-plane-inplace prefill (no repack)
+    size_t   d_moe_w1_prefill_raw_bytes_[2] = {0, 0};
     uint8_t* d_prefill_s2_col_tmp_ = nullptr;   // [512 * 128 * 768] lazy 48 MiB unpacked s2_col for prefill (lets us free 1.43 GiB exp_s2_slab!)
     uint8_t* d_qmma_x_e4m3_ = nullptr;          // [B * 12288] MXFP8 QMMA X_e4m3
     uint32_t* d_qmma_x_sf_T_ = nullptr;         // [(12288/128) * B] MXFP8 QMMA X_sf_T

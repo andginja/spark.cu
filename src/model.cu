@@ -1390,6 +1390,9 @@ void NemoChonkEngine::free_scratch() {
     f(d_moe_pf_num_tiles_v8_); f(d_moe_pf_k128_mask_);
     f(d_moe_a_fp4_lo_); f(d_moe_sa_lo_);
     f(d_qmma_x_e4m3_); f(d_qmma_x_sf_T_); f(d_qmma_w_sf_T_); f(d_wr_wht16_amax_);
+    for (int _i = 0; _i < 2; ++_i) {
+        if (d_moe_w1_prefill_raw_[_i]) { cudaFree(d_moe_w1_prefill_raw_[_i]); d_moe_w1_prefill_raw_[_i] = nullptr; d_moe_w1_prefill_raw_bytes_[_i] = 0; }
+    }
     f(d_x_wht_bf16_); f(d_ffn_out_f32_);
     f(d_dsa_seq_lens_); f(d_dsa_row_slots_);
     if (d_leviathan_res_) { cudaFree(d_leviathan_res_); d_leviathan_res_ = nullptr; }
@@ -8117,7 +8120,7 @@ void NemoChonkEngine::run_moe(
 
     // Resolve optional V10 Bijective Bit-Plane W1 OR V9 Spectral Conformal W1
     const bool bp_w1_inplace = use_bp_w1 && (w.exp_w1_bp_slab == w.exp_w1_slab);
-    if (bp_w1_inplace && T > 16 && T <= 64 && strm == stream_) {
+    if (bp_w1_inplace && T > 16 && T <= 64) {
         for (int off = 0; off < T; off += 16) {
             const int sub_T = std::min(16, T - off);
             run_moe(w,
@@ -8558,7 +8561,7 @@ void NemoChonkEngine::run_moe(
                     opts_.qtip_eora_c, 0.0f, cfg_.squared_relu_tanh_clamp_scale,
                     w.qtip_eora.s_g64_ptrs, w.qtip_eora.u_col_sc_ptrs,
                     w.w1_alive_mask, nullptr, w.qtip_eora.project_x_perp, strm));
-            } else if (use_bp_w1 && T <= 8) {
+            } else if (use_bp_w1 && (T <= 8 || bp_w1_inplace)) {
                 CHONK_CUDA_CHECK(spark_v10::bitplane_w1::launch_moe_w1_bitplane_v10_list(
                     w.d_w1_bp_ptrs, w.d_s1_ptrs,
                     d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,
@@ -8796,10 +8799,21 @@ void NemoChonkEngine::run_moe_prefill_experts_on_stream(
     if (d_moe_pf_k128_mask_ != nullptr) {
         CHONK_CUDA_CHECK(cudaMemsetAsync(d_moe_pf_k128_mask_, 0, static_cast<size_t>(max_tiles) * sizeof(uint32_t), strm));
     }
+    uint8_t* pf_w1_slab = w.exp_w1_slab;
+    bool bp_w1_prefill_out = false;
     if (bp_w1_inplace) {
         if (w.w1_bp_is_split_plane) {
-            CHONK_CUDA_CHECK(spark_v10::bitplane_w1::unpack_w1_split_bitplane_to_mxfp4_v10(
-                w.exp_w1_slab, E, N_mid, K_lat, strm));
+            const int sidx = (strm == stream_) ? 0 : 1;
+            const size_t need_bytes = static_cast<size_t>(E) * static_cast<size_t>(N_mid) * static_cast<size_t>(K_lat >> 1);
+            if (d_moe_w1_prefill_raw_bytes_[sidx] < need_bytes) {
+                if (d_moe_w1_prefill_raw_[sidx]) cudaFree(d_moe_w1_prefill_raw_[sidx]);
+                CHONK_CUDA_CHECK(cudaMalloc(&d_moe_w1_prefill_raw_[sidx], need_bytes));
+                d_moe_w1_prefill_raw_bytes_[sidx] = need_bytes;
+            }
+            CHONK_CUDA_CHECK(spark_v10::bitplane_w1::unpack_w1_split_bitplane_to_mxfp4_out_v10(
+                w.exp_w1_slab, d_moe_w1_prefill_raw_[sidx], E, N_mid, K_lat, strm));
+            pf_w1_slab = d_moe_w1_prefill_raw_[sidx];
+            bp_w1_prefill_out = true;
         } else {
             CHONK_CUDA_CHECK(spark_v10::bitplane_w1::unpack_w1_bitplane_to_mxfp4_v10(
                 w.exp_w1_slab, E, N_mid, K_lat, strm));
@@ -8816,7 +8830,7 @@ void NemoChonkEngine::run_moe_prefill_experts_on_stream(
 
     if (use_ws_pf) {
         launch_moe_prefill_w1_omma_ws_v10(
-            w.exp_w1_slab, w.s1_s2_slab, w.exp_s1_slab, d_tiles, d_moe_pf_num_tiles_v8_,
+            pf_w1_slab, w.s1_s2_slab, w.exp_s1_slab, d_tiles, d_moe_pf_num_tiles_v8_,
             d_moe_pf_toks_, d_moe_pf_weights_,
             d_moe_a_fp8_, d_moe_sa_,
             use_2term ? d_moe_a_fp4_lo_ : nullptr,
@@ -8835,7 +8849,7 @@ void NemoChonkEngine::run_moe_prefill_experts_on_stream(
     } else {
         if (w.s1_s2_slab != nullptr) {
             launch_moe_prefill_w1_omma_v9_s2(
-                w.exp_w1_slab, w.s1_s2_slab, w.exp_s1_slab, d_tiles, d_moe_pf_num_tiles_v8_,
+                pf_w1_slab, w.s1_s2_slab, w.exp_s1_slab, d_tiles, d_moe_pf_num_tiles_v8_,
                 d_moe_pf_toks_, d_moe_pf_weights_,
                 d_moe_a_fp8_, d_moe_sa_,
                 use_2term ? d_moe_a_fp4_lo_ : nullptr,
@@ -8844,7 +8858,7 @@ void NemoChonkEngine::run_moe_prefill_experts_on_stream(
                 E, N_mid, K_lat, max_tiles, cfg_.squared_relu_tanh_clamp_scale, false, strm);
         } else {
             launch_moe_prefill_w1_omma_v8(
-                w.exp_w1_slab, w.exp_s1_slab, d_tiles, d_moe_pf_num_tiles_v8_,
+                pf_w1_slab, w.exp_s1_slab, d_tiles, d_moe_pf_num_tiles_v8_,
                 d_moe_pf_toks_, d_moe_pf_weights_,
                 d_moe_a_fp8_, d_moe_sa_,
                 use_2term ? d_moe_a_fp4_lo_ : nullptr,
@@ -8859,7 +8873,7 @@ void NemoChonkEngine::run_moe_prefill_experts_on_stream(
             d_lat_out_f32_, E, K_lat, N_mid, max_tiles, strm);
     }
 
-    if (bp_w1_inplace) {
+    if (bp_w1_inplace && !bp_w1_prefill_out) {
         if (w.w1_bp_is_split_plane) {
             CHONK_CUDA_CHECK(spark_v10::bitplane_w1::repack_w1_mxfp4_to_split_bitplane_v10(
                 w.exp_w1_slab, E, N_mid, K_lat, strm));
@@ -16081,6 +16095,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
             const bool use_qtip_eora_w1 = (!prof_use_fitq_w1 && mw.qtip_eora.loaded && mw.qtip_eora.w_qtip_ptrs != nullptr &&
                                            mw.qtip_eora.u16_hyb_ptrs != nullptr && mw.qtip_eora.v16_shared != nullptr);
             const bool use_bp_w1 = (!prof_use_fitq_w1 && !use_qtip_eora_w1 && opts_.w1_bitplane_c > 0.0f && mw.has_w1_bitplane && mw.d_w1_bp_ptrs != nullptr);
+            const bool prof_bp_w1_inplace = use_bp_w1 && (mw.exp_w1_bp_slab == mw.exp_w1_slab);
             const spark_v9::spectral_w1::SpectralW1Layer* sw1_layer = nullptr;
             spark_v9::spectral_w1::SpectralW1Scratch* sw1_scratch = nullptr;
             if (!prof_use_fitq_w1 && !use_bp_w1 && opts_.w1_spectral_c > 0.0f && spectral_w1_state_ != nullptr && moe_slot >= 0) {
@@ -16532,7 +16547,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                                 opts_.qtip_eora_c, 0.0f, cfg_.squared_relu_tanh_clamp_scale,
                                 mw.qtip_eora.s_g64_ptrs, mw.qtip_eora.u_col_sc_ptrs,
                                 mw.w1_alive_mask, nullptr, mw.qtip_eora.project_x_perp, stream_));
-                        } else if (use_bp_w1 && T <= 8) {
+                        } else if (use_bp_w1 && (T <= 8 || prof_bp_w1_inplace)) {
                             CHONK_CUDA_CHECK(spark_v10::bitplane_w1::launch_moe_w1_bitplane_v10_list(
                                 mw.d_w1_bp_ptrs, mw.d_s1_ptrs,
                                 d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,

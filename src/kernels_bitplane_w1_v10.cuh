@@ -564,6 +564,33 @@ __global__ void __launch_bounds__(128, 8) k_unpack_expert_split_to_raw_v10(
     }
 }
 
+__global__ void __launch_bounds__(128, 8) k_unpack_expert_split_to_raw_v10_grid(
+    const uint8_t* __restrict__ src_split, // [E, P01[N_mid, K_lat/4] | P2[N_mid, K_lat/4]]
+    uint8_t* __restrict__ dst_raw,         // [E, N_mid, K_lat/2] raw MXFP4
+    int N_mid,
+    int K_lat) {
+    const int e    = static_cast<int>(blockIdx.y);
+    const int tid  = threadIdx.x;
+    const int grp  = tid >> 3;
+    const int lane = tid & 7;
+    const int row  = static_cast<int>(blockIdx.x) * 16 + grp;
+    if (row >= N_mid) return;
+    const size_t k_half = static_cast<size_t>(K_lat >> 1);
+    const size_t k_qtr  = static_cast<size_t>(K_lat >> 2);
+    const int k_blocks  = K_lat >> 5;
+    const size_t exp_bytes = static_cast<size_t>(N_mid) * k_half;
+    const uint8_t* src = src_split + static_cast<size_t>(e) * exp_bytes;
+    uint8_t*       dst = dst_raw     + static_cast<size_t>(e) * exp_bytes;
+    const uint8_t*  p01_row = src + static_cast<size_t>(row) * k_qtr;
+    const uint32_t* p0_ptr  = reinterpret_cast<const uint32_t*>(p01_row);
+    const uint32_t* p1_ptr  = reinterpret_cast<const uint32_t*>(p01_row + static_cast<size_t>(k_blocks) * 4u);
+    const uint2*    p2_ptr  = reinterpret_cast<const uint2*>(src + static_cast<size_t>(N_mid) * k_qtr + static_cast<size_t>(row) * k_qtr);
+    uint4* raw_u4           = reinterpret_cast<uint4*>(dst + static_cast<size_t>(row) * k_half);
+    for (int b = lane; b < k_blocks; b += 8) {
+        raw_u4[b] = bpw1_unpack_block32(p0_ptr[b], p1_ptr[b], p2_ptr[b]);
+    }
+}
+
 // Convert raw MXFP4 slab [E, N_mid, K_lat/2] -> Contiguous Split-Plane in-place (1.5 MiB transient scratch!)
 inline cudaError_t repack_w1_mxfp4_to_split_bitplane_v10(
     uint8_t* exp_w1_slab,
@@ -639,6 +666,23 @@ inline cudaError_t unpack_w1_split_bitplane_to_mxfp4_v10(
     if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
     cudaFree(tmp);
     return err;
+}
+
+// Out-of-place Split-Plane -> raw MXFP4 slab: one launch for all experts (no per-expert
+// cudaMalloc/memcpy loop and no repack). Caller owns `dst_raw` (E*N_mid*(K_lat/2) bytes).
+inline cudaError_t unpack_w1_split_bitplane_to_mxfp4_out_v10(
+    const uint8_t* src_split,
+    uint8_t* dst_raw,
+    int E,
+    int N_mid = 4096,
+    int K_lat = kBitplaneKLat,
+    cudaStream_t stream = 0) {
+    if (src_split == nullptr || dst_raw == nullptr || E <= 0 || N_mid <= 0 || (K_lat & 255) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    const dim3 grid((N_mid + 15) / 16, static_cast<unsigned int>(E));
+    k_unpack_expert_split_to_raw_v10_grid<<<grid, 128, 0, stream>>>(src_split, dst_raw, N_mid, K_lat);
+    return cudaGetLastError();
 }
 
 // Compute tight per-expert `d_n_mid_alive[E]` (rounded up to multiple of 32) from `w1_alive_mask [E, N_mid/32]`
