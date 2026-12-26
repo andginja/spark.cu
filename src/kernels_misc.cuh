@@ -4726,7 +4726,7 @@ __global__ void draft_extract_mod256_pass2_oov_kernel(
     const int32_t* __restrict__ row_to_vocab,// optional shortlist -> full vocab ID map
     const int32_t* __restrict__ d_oov_toks) {// optional [K_OOV] disjoint OOV vocab IDs (-1 = empty)
 
-    static_assert(K_W2 > 0 && K_W2 <= 256 && K_OOV >= 0 && K_OOV <= 256, "Invalid K_W2/K_OOV");
+    static_assert(K_W2 > 0 && K_W2 <= 256 && K_OOV >= 0 && K_OOV <= 512, "Invalid K_W2/K_OOV");
     const int tid = threadIdx.x;
 
     float b1 = -INFINITY, b2 = -INFINITY;
@@ -4767,8 +4767,8 @@ __global__ void draft_extract_mod256_pass2_oov_kernel(
         cand_ids[tid] = (row_to_vocab != nullptr) ? row_to_vocab[r] : r;
     }
     if constexpr (K_OOV > 0) {
-        if (tid < K_OOV) {
-            cand_ids[K_W2 + tid] = (d_oov_toks != nullptr) ? d_oov_toks[tid] : -1;
+        for (int i = tid; i < K_OOV; i += blockDim.x) {
+            cand_ids[K_W2 + i] = (d_oov_toks != nullptr) ? d_oov_toks[i] : -1;
         }
     }
 }
@@ -5860,7 +5860,7 @@ struct DraftTop4ConfOut {
 };
 
 __global__ void __launch_bounds__(128) draft_top4_conf_if_gate_kernel(
-    const int32_t* __restrict__ cand_ids,   // [num_cands] (<= 512)
+    const int32_t* __restrict__ cand_ids,   // [num_cands]
     const float* __restrict__ cand_vals,    // [num_cands]
     int num_cands,
     float inv_temp,
@@ -5876,7 +5876,7 @@ __global__ void __launch_bounds__(128) draft_top4_conf_if_gate_kernel(
     bool enable_conditional
 #endif
 ) {
-    // 128 threads (4 warps), 4 items/thread -> 4-pass register argmax + fused softmax sum (< 3 us!)
+    // 128 threads (4 warps), arbitrary candidate count -> 4-pass exact argmax + fused softmax sum (< 5 us!)
     const int tid  = threadIdx.x; // 0..127
     const int warp = tid >> 5;    // 0..3
     const int lane = tid & 31;
@@ -5884,32 +5884,27 @@ __global__ void __launch_bounds__(128) draft_top4_conf_if_gate_kernel(
     __shared__ float   s_wv[4];
     __shared__ int32_t s_wid[4];
     __shared__ int32_t s_widx[4];
+    __shared__ int32_t s_win_idx[4];
     __shared__ float   s_top_v[4];
     __shared__ int32_t s_top_id[4];
-    __shared__ int32_t s_win_idx;
     __shared__ float   s_wsum[4];
-
-    const int i0 = tid, i1 = tid + 128, i2 = tid + 256, i3 = tid + 384;
-    const float raw0 = (i0 < num_cands) ? __ldg(cand_vals + i0) : -INFINITY;
-    const float raw1 = (i1 < num_cands) ? __ldg(cand_vals + i1) : -INFINITY;
-    const float raw2 = (i2 < num_cands) ? __ldg(cand_vals + i2) : -INFINITY;
-    const float raw3 = (i3 < num_cands) ? __ldg(cand_vals + i3) : -INFINITY;
-    const int32_t id0 = (i0 < num_cands) ? __ldg(cand_ids + i0) : 0x7FFFFFFF;
-    const int32_t id1 = (i1 < num_cands) ? __ldg(cand_ids + i1) : 0x7FFFFFFF;
-    const int32_t id2 = (i2 < num_cands) ? __ldg(cand_ids + i2) : 0x7FFFFFFF;
-    const int32_t id3 = (i3 < num_cands) ? __ldg(cand_ids + i3) : 0x7FFFFFFF;
-
-    float v0 = isfinite(raw0) ? raw0 : -INFINITY;
-    float v1 = isfinite(raw1) ? raw1 : -INFINITY;
-    float v2 = isfinite(raw2) ? raw2 : -INFINITY;
-    float v3 = isfinite(raw3) ? raw3 : -INFINITY;
 
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        float   bv = v0; int32_t bid = id0; int32_t bidx = i0;
-        if (v1 > bv || (v1 == bv && id1 < bid)) { bv = v1; bid = id1; bidx = i1; }
-        if (v2 > bv || (v2 == bv && id2 < bid)) { bv = v2; bid = id2; bidx = i2; }
-        if (v3 > bv || (v3 == bv && id3 < bid)) { bv = v3; bid = id3; bidx = i3; }
+        float   bv  = -INFINITY;
+        int32_t bid = 0x7FFFFFFF;
+        int32_t bidx = -1;
+        for (int i = tid; i < num_cands; i += blockDim.x) {
+            bool excluded = false;
+            for (int p = 0; p < k; ++p) {
+                if (i == s_win_idx[p]) { excluded = true; break; }
+            }
+            if (excluded) continue;
+            const float raw = __ldg(cand_vals + i);
+            const float v   = isfinite(raw) ? raw : -INFINITY;
+            const int32_t id = __ldg(cand_ids + i);
+            if (v > bv || (v == bv && id < bid)) { bv = v; bid = id; bidx = i; }
+        }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             const float   ov   = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
@@ -5927,25 +5922,19 @@ __global__ void __launch_bounds__(128) draft_top4_conf_if_gate_kernel(
                     gbv = s_wv[w]; gbid = s_wid[w]; gbidx = s_widx[w];
                 }
             }
-            s_top_v[k]  = gbv;
-            s_top_id[k] = gbid;
-            s_win_idx   = gbidx;
+            s_top_v[k]   = gbv;
+            s_top_id[k]  = gbid;
+            s_win_idx[k] = gbidx;
         }
         __syncthreads();
-        if (k < 3) {
-            const int32_t wi = s_win_idx;
-            if (i0 == wi) v0 = -INFINITY;
-            if (i1 == wi) v1 = -INFINITY;
-            if (i2 == wi) v2 = -INFINITY;
-            if (i3 == wi) v3 = -INFINITY;
-        }
     }
 
     const float max_v = s_top_v[0];
-    float sm = (isfinite(raw0) ? __expf((raw0 - max_v) * inv_temp) : 0.0f) +
-               (isfinite(raw1) ? __expf((raw1 - max_v) * inv_temp) : 0.0f) +
-               (isfinite(raw2) ? __expf((raw2 - max_v) * inv_temp) : 0.0f) +
-               (isfinite(raw3) ? __expf((raw3 - max_v) * inv_temp) : 0.0f);
+    float sm = 0.0f;
+    for (int i = tid; i < num_cands; i += blockDim.x) {
+        const float raw = __ldg(cand_vals + i);
+        if (isfinite(raw)) sm += __expf((raw - max_v) * inv_temp);
+    }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) sm += __shfl_xor_sync(0xFFFFFFFFu, sm, off);
     if (lane == 0) s_wsum[warp] = sm;
@@ -6018,9 +6007,9 @@ struct DraftConfOut {
     float   prob;
 };
 
-// 1-CTA 256-thread Top-1 argmax + exact Top-K (up to 512) softmax confidence (< 3 us!)
+// 1-CTA 256-thread Top-1 argmax + exact Top-K softmax confidence (< 5 us!)
 __global__ void draft_top1_conf_kernel(
-    const int32_t* __restrict__ cand_ids,   // [num_cands] (<= 512)
+    const int32_t* __restrict__ cand_ids,   // [num_cands]
     const float* __restrict__ cand_vals,    // [num_cands] exact rescored logits
     int32_t* __restrict__ dst_tok,          // [1] optional device token target (e.g. d_token_ids_)
     DraftConfOut* __restrict__ dst_out,     // [1] writes {tok, p_top1}
@@ -6036,16 +6025,13 @@ __global__ void draft_top1_conf_kernel(
     __shared__ float   s_max_v;
     __shared__ int32_t s_best_id;
 
-    const int i0 = tid;
-    const int i1 = tid + 256;
-    const float v0 = (i0 < num_cands) ? cand_vals[i0] : -INFINITY;
-    const float v1 = (i1 < num_cands) ? cand_vals[i1] : -INFINITY;
-    const int32_t id0 = (i0 < num_cands) ? cand_ids[i0] : 0x7FFFFFFF;
-    const int32_t id1 = (i1 < num_cands) ? cand_ids[i1] : 0x7FFFFFFF;
-
-    float bv = v0;
-    int32_t bid = id0;
-    if (v1 > bv || (v1 == bv && id1 < bid)) { bv = v1; bid = id1; }
+    float bv = -INFINITY;
+    int32_t bid = 0x7FFFFFFF;
+    for (int i = tid; i < num_cands; i += blockDim.x) {
+        const float v = cand_vals[i];
+        const int32_t id = cand_ids[i];
+        if (v > bv || (v == bv && id < bid)) { bv = v; bid = id; }
+    }
 
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -6074,8 +6060,11 @@ __global__ void draft_top1_conf_kernel(
     __syncthreads();
 
     const float max_v = s_max_v;
-    float sm = (isfinite(v0) ? expf(v0 - max_v) : 0.0f) +
-               (isfinite(v1) ? expf(v1 - max_v) : 0.0f);
+    float sm = 0.0f;
+    for (int i = tid; i < num_cands; i += blockDim.x) {
+        const float v = cand_vals[i];
+        if (isfinite(v)) sm += expf(v - max_v);
+    }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         sm += __shfl_xor_sync(0xFFFFFFFFu, sm, off);

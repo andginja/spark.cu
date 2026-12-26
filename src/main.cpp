@@ -1996,7 +1996,7 @@ public:
                         ss.processed_tokens.push_back(verify_toks[j]);
                         ss.sync_toks[j] = emitted[j];
                         ss.sam.feed_one(emitted[j]);
-                        // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                        // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                     }
                     // Lazy MTP sync: leave latest n_emit tokens in ss.sync_toks[] (matches d_slot_verify_hidden_[0..n_emit-1]!)
                     ss.n_sync = n_emit;
@@ -2051,7 +2051,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2103,7 +2103,7 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     ss.processed_tokens.push_back(verify_toks[j]);
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 ss.last_hidden_row = n_emit - 1;
 
@@ -2366,7 +2366,7 @@ public:
                     ss.processed_tokens.push_back(path_fed[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2431,7 +2431,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[node_j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2488,7 +2488,7 @@ public:
                     ss.processed_tokens.push_back(fed);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2623,7 +2623,7 @@ public:
                     ss.processed_tokens.push_back(path_fed[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2714,7 +2714,7 @@ public:
                     ss.processed_tokens.push_back(path_fed[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;
@@ -2778,7 +2778,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 ss.n_sync = n_emit;
                 ss.last_hidden_row = n_emit - 1;
@@ -2871,7 +2871,7 @@ public:
                     ss.processed_tokens.push_back(verify_toks[j]);
                     ss.sync_toks[j] = emitted[j];
                     if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(emitted[j]);
-                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-64 + >=3 Band-1 tier expansion)
+                    // Band-1 hysteresis handled by eng_.update_slot_draft_context (DynOOV-512 + >=3 Band-1 tier expansion)
                 }
                 eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                 ss.n_sync = n_emit;

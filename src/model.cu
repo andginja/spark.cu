@@ -4860,13 +4860,15 @@ void NemoChonkEngine::ensure_scratch(int T) {
     alloc_t(d_draft_tmp_i1_, static_cast<size_t>(kMaxBatchSlots) * 48 * 256);
     alloc_t(d_draft_tmp_v2_, static_cast<size_t>(kMaxBatchSlots) * 48 * 256);
     alloc_t(d_draft_tmp_i2_, static_cast<size_t>(kMaxBatchSlots) * 48 * 256);
+    static_assert(static_cast<size_t>(kMaxBatchSlots) * 512 >= static_cast<size_t>(kDraftCandCap),
+                  "d_draft_cands_ must fit W2-64 + OOV candidate count");
     alloc_t(d_draft_cands_, static_cast<size_t>(kMaxBatchSlots) * 512);
     alloc_t(d_sample_vals_, static_cast<size_t>(kMaxBatchSlots) * 512);
     // Slot 0 = draft sampler params, Slot 1 = target verifier params (supports decoupled draft_top_p=1.0 in Tree-5!)
     CHONK_CUDA_CHECK(cudaMalloc(&d_draft_sample_params_, 2 * sizeof(Tree5SampleParamsV10)));
     CHONK_CUDA_CHECK(cudaMalloc(&d_draft_conf_, 4 * sizeof(DraftConfOut)));
     CHONK_CUDA_CHECK(cudaHostAlloc(&h_draft_conf_pinned_, sizeof(DraftConfOut), cudaHostAllocDefault));
-    alloc_t(d_draft_rescore_vals_, 512);
+    alloc_t(d_draft_rescore_vals_, kDraftCandCap);
     alloc_t(d_draft_saved_ids_, 6ULL * 512);
     alloc_t(d_draft_saved_probs_, 6ULL * 512);
 
@@ -5183,32 +5185,13 @@ void NemoChonkEngine::update_slot_draft_context(int slot, const int32_t* tokens,
     const int base_t0 = (opts_.draft_vocab_size > 0) ? std::min(band0, opts_.draft_vocab_size) : band0;
     const int lat_end = draft_shortlist_latin_size_;
     const int V = static_cast<int>(vocab_to_draft_pos_.size());
-    int32_t* buf = h_slot_oov_toks_[slot];
-    for (int i = 0; i < n; ++i) {
-        const int32_t tok = tokens[i];
-        if (tok < 0 || tok >= V) continue;
-        const int pos = vocab_to_draft_pos_[tok];
-        if (pos < base_t0) continue; // Already inside fast Tier-0 W2 scan!
-        // Check duplicate in 64-entry ring buffer (~15 ns)
-        bool found = false;
-        for (int j = 0; j < kSlotOovCap; ++j) {
-            if (buf[j] == tok) { found = true; break; }
-        }
-        if (!found) {
-            buf[slot_oov_cursor_[slot]] = tok;
-            slot_oov_cursor_[slot] = (slot_oov_cursor_[slot] + 1) & (kSlotOovCap - 1);
-            slot_oov_dirty_[slot] = true;
-            if (pos < lat_end && lat_end > base_t0) {
-                ++slot_latin_cnt_[slot];
-                if (slot_latin_cnt_[slot] >= 3) slot_use_latin_tier_[slot] = true;
-            } else if (pos >= band0) {
-                // Hysteresis: sporadic Band-1 symbols (arrows/TM/emoji in English prose) stay on DynOOV-64 exact FP8 rescore;
-                // only expand MTP W2 scan to full 262K after >= 3 distinct Band-1 tokens (genuine multilingual generation)!
-                ++slot_band1_cnt_[slot];
-                if (slot_band1_cnt_[slot] >= 3) slot_use_band1_tier_[slot] = true;
-            }
-        }
-    }
+    chonk::update_draft_context_ring(
+        h_slot_oov_toks_[slot], kSlotOovCap, slot_oov_cursor_[slot],
+        tokens, n, V, vocab_to_draft_pos_.data(),
+        base_t0, lat_end, band0,
+        slot_latin_cnt_[slot], slot_use_latin_tier_[slot],
+        slot_band1_cnt_[slot], slot_use_band1_tier_[slot],
+        slot_oov_dirty_[slot]);
 }
 
 void NemoChonkEngine::sync_slot_oov_to_device(int slot, int active_v_scan) {
@@ -11860,7 +11843,7 @@ void NemoChonkEngine::emit_draft_head_argmax_on_stream(
     CHONK_CUDA_CHECK(cudaMemsetAsync(d_cs_best_, 0, sizeof(uint64_t), stream_));
 
     // Auto-bypass ASCII+Special shortlist if prompt contains non-ASCII UTF-8 bytes!
-    // 3-Tier FR-Spec W2 head: Tier 0 (32K Hot ASCII+Punct) + DynOOV-64; Tier 1 (49K Western Latin);
+    // 3-Tier FR-Spec W2 head: Tier 0 (32K Hot ASCII+Punct) + DynOOV-512; Tier 1 (49K Western Latin);
     // full 262K W2 when CJK/Cyrillic/Arabic/Emoji appears -> 0.0000 trunk KL!
     const bool draft_usable = (opts_.draft_head != DraftHeadMode::None) &&
                               (allow_shortlist || draft_has_full_vocab());
@@ -11901,7 +11884,7 @@ void NemoChonkEngine::emit_draft_head_argmax_on_stream(
     };
 
     if (draft_usable && opts_.draft_head == DraftHeadMode::W2 && d_draft_w2_w_ != nullptr) {
-        // Wave 7B: Fused W2-g64 + SMEM X + Mod-256 Pass1 (zero d_logits_ traffic!) + DynOOV-64 single-wave FP8 rescore!
+        // Wave 7B: Fused W2-g64 + SMEM X + Mod-256 Pass1 (zero d_logits_ traffic!) + DynOOV-512 single-wave FP8 rescore!
         const int Vd_mtp = mtp_w2_scan_rows(allow_shortlist, slot);
         bf16_to_half_div16_and_gsum64_kernel<<<cfg_.dim / 64, 32, 0, stream_>>>(
             d_h_row, d_fp8_x_h_, d_draft_gsum_, cfg_.dim);
@@ -11967,7 +11950,7 @@ void NemoChonkEngine::emit_draft_head_top2_on_stream(
     int32_t* dst_top1, int32_t* dst_top2, int slot) {
 
     const int V = cfg_.vocab_size;
-    // 3-Tier FR-Spec W2 head + DynOOV-64 exact FP8 rescore!
+    // 3-Tier FR-Spec W2 head + DynOOV-512 exact FP8 rescore!
     const bool draft_usable = (opts_.draft_head != DraftHeadMode::None) &&
                               (allow_shortlist || draft_has_full_vocab());
     const int Vd = trunk_w2_scan_rows(allow_shortlist);

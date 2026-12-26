@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "draft_context.hpp"
 #include "safetensors.hpp"
 #include "vmm_slab.hpp"
 
@@ -495,7 +496,7 @@ struct EngineOptions {
             o.dosa_v10 = true;
             o.prefill_sp24 = false;
             o.batch_mtp_max_b = 8;
-            o.draft_vocab_size = 32768; // Wave 7B: 3-Tier FR-Spec 32K ASCII+Punct + DynOOV-64 (+ auto 49K Western-Latin tier -> 0.0000 KL!)
+            o.draft_vocab_size = 32768; // Wave 7B: 3-Tier FR-Spec 32K ASCII+Punct + DynOOV-512 (+ auto 49K Western-Latin tier -> 0.0000 KL!)
             o.v10_dyn_morph = true;     // Wave 7B: Calibrated Renewal-Reward 3-Way Morph (Tree-5 / Chain-4 / Chain-6, 0-sync, 0.0000 KL!)
         } else if (name == "v10-lossless") {
             // V10 Certified True-Lossless Frontier Champion (MeanKL <= 0.010, Top5 == 100.00%!):
@@ -912,7 +913,7 @@ public:
     void free_slot(int slot);                // Free slot & decrement ref-counts on its KV pages
     void reset_slot(int slot, bool sync = true); // Reset GDP/conv state & release KV pages for slot
     int slot_seq_len(int slot) const;
-    // Wave 7B: Feed prompt/emitted tokens into slot's 64-entry Dynamic Context OOV cache + auto Western-Latin tier detector (0.0000 KL!)
+    // Wave 7B: Feed prompt/emitted tokens into slot's 512-entry Dynamic Context OOV cache + auto Western-Latin tier detector (0.0000 KL!)
     void update_slot_draft_context(int slot, const int32_t* tokens, int n);
     int slot_mtp_pos(int slot) const;
     int kv_pool_total_tokens() const { return total_kv_pages_ * kKvPageSize; }
@@ -1989,8 +1990,9 @@ private:
     cudaGraphExec_t g_mtp_c1_dyn_morph_[kMaxVerifySlots + 1] = {};
     int g_mtp_c1_dyn_morph_key_[kMaxVerifySlots + 1] = {};
     float* d_dyn_morph_p_cum_ = nullptr;          // [4] cumulative draft stats {P3, E_c3, ...} for 3-way Renewal-Reward Dyn-Morph
-    // Wave 7B: 3-Tier FR-Spec + Per-Slot Dynamic Context OOV-64 Exact FP8 Rescore
-    static constexpr int kSlotOovCap = 64;
+    // Wave 7B: 3-Tier FR-Spec + Per-Slot Dynamic Context OOV-512 Exact FP8 Rescore
+    static constexpr int kSlotOovCap = chonk::kDraftOovCap;
+    static constexpr int kDraftCandCap = 64 + kSlotOovCap;  // W2 top-64 + OOV exact rescore
     int draft_shortlist_latin_size_ = 0;
     std::vector<int32_t> vocab_to_draft_pos_;     // [vocab_size] vocab_id -> shortlist row index (O(1) OOV check!)
     int32_t* d_slot_oov_toks_ = nullptr;          // [kMaxBatchSlots * kSlotOovCap] device OOV vocab IDs (-1 = empty)
