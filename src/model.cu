@@ -8561,7 +8561,7 @@ void NemoChonkEngine::run_moe(
                     opts_.qtip_eora_c, 0.0f, cfg_.squared_relu_tanh_clamp_scale,
                     w.qtip_eora.s_g64_ptrs, w.qtip_eora.u_col_sc_ptrs,
                     w.w1_alive_mask, nullptr, w.qtip_eora.project_x_perp, strm));
-            } else if (use_bp_w1 && T <= 8) {
+            } else if (use_bp_w1 && (T <= 8 || bp_w1_inplace)) {
                 CHONK_CUDA_CHECK(spark_v10::bitplane_w1::launch_moe_w1_bitplane_v10_list(
                     w.d_w1_bp_ptrs, w.d_s1_ptrs,
                     d_moe_num_unique_, d_moe_unique_exp_, d_moe_u_cnt_, d_moe_u_toks_, d_moe_u_slots_,
