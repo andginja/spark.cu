@@ -1009,7 +1009,7 @@ public:
     //   - Supports per-slot Think-Guard logit bias & mixed greedy / stochastic requests!
     int batch_mtp_k_draft(int B, int max_kv_pos = 0) const {
         if (B >= 5) return 1;
-        if (B == 4) return (max_kv_pos > 4096) ? 1 : 2;
+        if (B == 4) return (max_kv_pos > 65536) ? 1 : 2;
         if (B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3) return opts_.batch_mtp_depth;
         return 3;
     }

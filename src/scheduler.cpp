@@ -1115,8 +1115,9 @@ void ContinuousBatchScheduler::scheduler_loop() {
                     sid, std::move(next_st), p_len, pr.cached_prefix_tokens, prefill_ms, pr.first_token);
                 prefill_tokens_spent += std::max<int32_t>(1, p_len - std::max<int32_t>(0, pr.cached_prefix_tokens));
 
-                // If we already had active decode slots AND spent our prefill budget, interleave decode now!
-                if (had_active_before && prefill_tokens_spent >= tick_budget) {
+                // Yield to decode whenever we have active decode streams and just spent a substantial prefill
+                // (>= min(tick_budget, 8192)) so newly prefilled streams emit visible tokens immediately!
+                if (!active.empty() && prefill_tokens_spent >= std::min<int32_t>(tick_budget, 8192)) {
                     break;
                 }
             } else if (best_pf_idx < prefilling.size()) {
