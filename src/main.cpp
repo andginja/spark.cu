@@ -3013,16 +3013,14 @@ public:
                 if (sd.slot_id >= kMaxMtpB || sd.force_close_think || sd.think_end_logit_bias > 0.0f) continue;
                 if (ss.sam.slot_sam().size() < 6) continue;
                 const int max_rem = effective_max_emit_tokens(sd);
-                const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
-                const int max_k = std::min({base_k_draft, std::max(0, max_rem - 1),
-                                            std::max(0, kv_avail), chonk::kMaxBatchedDraftTokens});
-                if (max_k <= 0) continue;
+                const int target_k = std::min(base_k_draft, chonk::kMaxBatchedDraftTokens);
+                if (max_rem - 1 < target_k) continue;
                 const bool is_greedy = (sd.sampling.temperature <= 0.0f);
                 const bool eagle_active = (ss.use_mtp && eng_.options().load_mtp && mtp_depth_ >= 3);
                 const int min_match = is_greedy ? (eagle_active ? 5 : 4) : 6;
-                const chonk::SamDraft sdraft = ss.sam.propose(max_k, min_match);
-                if (sdraft.match_len < min_match || sdraft.len <= 0) continue;
-                const int len = std::min(sdraft.len, max_k);
+                const chonk::SamDraft sdraft = ss.sam.propose(target_k, min_match);
+                if (sdraft.match_len < min_match || sdraft.len < target_k) continue;
+                const int len = target_k;
                 suffix_len[b] = len;
                 for (int k = 0; k < len; ++k) suffix_toks[b][k] = sdraft.tokens[k];
             }
