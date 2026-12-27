@@ -16728,6 +16728,7 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
 
     reset_state();
     int L = static_cast<int>(prompt_ids.size());
+    update_slot_draft_context(0, prompt_ids.data(), L);
     forward_trunk(prompt_ids.data(), L, 0, true, true, false);
     int32_t first_tok = argmax_last_logits();
 
