@@ -18828,9 +18828,9 @@ void NemoChonkEngine::prewarm_batch_graphs(int max_b) {
             }
             step_mtp_batch(B, dummy_slots, bin, bout);
             ++warmed_mtp;
-            if (opts_.block_mtp_adaptive && B > 1) {
-                const int max_ak = batch_mtp_max_k(B);
+            if (opts_.block_mtp_adaptive && B > 1 && B <= 4) {
                 const int def_k = batch_mtp_k_draft(B, 1);
+                const int max_ak = std::min(batch_mtp_max_k(B), def_k + 1);
                 for (int ak = 1; ak <= max_ak; ++ak) {
                     if (ak == def_k) continue;
                     step_mtp_batch(B, dummy_slots, bin, bout, ak);

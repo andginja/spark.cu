@@ -3170,6 +3170,9 @@ public:
                 if (emitted[i] == eos_id) { n_emit = i + 1; break; }
             }
 
+            // Raw accepted/proposed is draft-quality signal: continuing rounds have
+            // n_emit == n_acc + 1 (emitted and raw acceptance match); truncation only occurs on
+            // terminal EOS/max_tokens rounds and force_close_think rounds are skipped above.
             if (eng_.options().block_mtp_adaptive && !sd.force_close_think && k_draft > 0) {
                 ss.mtp_accept_ema.update(static_cast<float>(n_acc) / static_cast<float>(k_draft));
             }

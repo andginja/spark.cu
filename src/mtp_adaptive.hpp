@@ -10,6 +10,8 @@ struct MtpAdaptiveConfig {
     float k2_threshold = 0.30f; // accepted-fraction EMA to allow depth >= 2
     float k3_threshold = 0.55f; // accepted-fraction EMA to allow depth >= 3
     int max_k = 3;              // engine-supported batched MTP draft depth cap
+    int max_raise_batch = 4;    // only B<=4 may raise above tuned base_k (B>=5 stays at base)
+    int max_raise_step = 1;     // raise above base_k by at most +1 (e.g. B=4 base 2 -> max 3)
 };
 
 struct MtpAcceptanceEma {
@@ -44,24 +46,29 @@ inline int mtp_desired_k(float ema, int max_k, const MtpAdaptiveConfig& cfg = {}
 // Uniform batched verify width decision.
 // Every active slot proposes a desired depth from its EMA; slots without EMA yet anchor at
 // the tuned default base_k so startup behavior matches the fixed-depth path. Shortest-slot
-// gating takes the minimum proposed depth across active slots, clamped to [1, max_k]:
-// a low-acceptance slot pulls the whole batch down (saving wasted verify rows), while
-// raising above base_k requires every active slot to have a high enough EMA.
+// gating takes the minimum proposed depth across active slots:
+//   - lowering below base_k is always allowed (saves wasted verify rows on low-EMA slots);
+//   - raising above base_k is allowed only for B <= max_raise_batch (4) and by at most
+//     max_raise_step (+1), because B>=5 default k=1 is already bandwidth-tuned and raising
+//     there regressed batched throughput.
 inline int choose_batched_mtp_k(const float* slot_emas, const bool* slot_valid, int B,
                                 int base_k, int max_k, const MtpAdaptiveConfig& cfg = {}) {
     const int cap = std::max(1, std::min(max_k, cfg.max_k));
     const int anchor = std::max(1, std::min(base_k, cap));
     if (B <= 1) return anchor;
-    int k = cap;
+    const int raise_cap = (B <= cfg.max_raise_batch)
+                              ? std::min(cap, anchor + std::max(0, cfg.max_raise_step))
+                              : anchor;
+    int k = raise_cap;
     for (int b = 0; b < B; ++b) {
         int desired = anchor;
         if (slot_valid != nullptr && slot_valid[b] && slot_emas != nullptr) {
-            desired = mtp_desired_k(slot_emas[b], cap, cfg);
+            desired = mtp_desired_k(slot_emas[b], raise_cap, cfg);
         }
-        desired = std::max(1, std::min(desired, cap));
+        desired = std::max(1, std::min(desired, raise_cap));
         k = std::min(k, desired);
     }
-    return std::max(1, std::min(k, cap));
+    return std::max(1, std::min(k, raise_cap));
 }
 
 }  // namespace chonk
