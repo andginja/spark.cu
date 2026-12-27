@@ -246,9 +246,10 @@ class _ChunkedLMHeadSparseKL(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_loss: torch.Tensor, _grad_argmax: Any):
-        if not ctx.saved_tensors:
+        saved = ctx.saved_tensors
+        if not saved:
             return None, None, None, None, None, None
-        (grad_h,) = ctx.saved_tensors
+        (grad_h,) = saved
         return grad_h * grad_loss.to(grad_h.dtype), None, None, None, None, None
 
 
@@ -1431,7 +1432,15 @@ def cmd_self_test() -> None:
     loss_err = (loss_ref - loss_chk).abs().item()
     grad_err = (h_ref.grad - h_chk.grad).abs().max().item()
     assert loss_err < 1e-5 and grad_err < 1e-5, f"KL mismatch: loss_err={loss_err}, grad_err={grad_err}"
-    print(f"  [PASS] ChunkedLMHeadSparseKL exact fwd+bwd parity (loss_err={loss_err:.2e}, grad_err={grad_err:.2e})")
+    h_ckpt = h_ref.detach().clone().requires_grad_(True)
+    loss_ckpt = grad_checkpoint(
+        lambda inp: chunked_lm_head_sparse_kl(inp, W_lm, top_ids, top_probs, temp, chunk_size=11)[0],
+        h_ckpt,
+        use_reentrant=False,
+    )
+    loss_ckpt.backward()
+    assert (loss_chk - loss_ckpt).abs().item() < 1e-6 and (h_chk.grad - h_ckpt.grad).abs().max().item() < 1e-6
+    print(f"  [PASS] ChunkedLMHeadSparseKL exact fwd+bwd parity + grad_checkpoint (loss_err={loss_err:.2e}, grad_err={grad_err:.2e})")
 
     # 3. Verify vectorized EAGLE-3 K=6 attention == sequential token-by-token KV cache!
     dim, n_heads, hd, vocab, n_exp, lat, e_hid = 64, 4, 32, 128, 8, 32, 64

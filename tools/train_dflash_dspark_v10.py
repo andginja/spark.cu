@@ -532,9 +532,10 @@ class _ChunkedStreakKLCE(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, g_loss: torch.Tensor, *_: Any) -> tuple[Any, ...]:
-        if not ctx.saved_tensors:
+        saved = ctx.saved_tensors
+        if not saved:
             return (None,) * 10
-        (grad_h,) = ctx.saved_tensors
+        (grad_h,) = saved
         return (grad_h * g_loss.to(grad_h.dtype),) + (None,) * 9
 
 
@@ -2091,7 +2092,7 @@ def run_smoke_test() -> None:
         l1_weights=l1_w,
         l0_experts_bf16=l0_exp,
         l1_experts_bf16=l1_exp,
-        use_grad_checkpoint=False,
+        use_grad_checkpoint=True,
     ).to(device)
 
     with tempfile.TemporaryDirectory(prefix="dflash_dspark_v10_smoke_") as tmp:
@@ -2106,6 +2107,24 @@ def run_smoke_test() -> None:
         assert float(model.pos_embed[0].detach().abs().max()) == 0.0, "pos_embed[0] must start at exact 0.0"
         assert float((model.layer0.dwconv_w[0].detach() - 1.0).abs().max()) == 0.0, "dwconv_w[0] must start at 1.0"
         assert float(model.layer0.dwconv_w[1:].detach().abs().max()) == 0.0, "dwconv_w[1:] must start at 0.0"
+
+        # 1b. Verify _ChunkedStreakKLCE under grad_checkpoint(use_reentrant=False)
+        h_ck = torch.randn(8, cfg.dim, dtype=torch.float32, device=device, requires_grad=True)
+        h_ck2 = h_ck.detach().clone().requires_grad_(True)
+        w_ck = wrapper["output.weight"].to(device=device, dtype=torch.float32)
+        t_ids_ck = torch.randint(0, cfg.vocab_size, (8, 4), device=device)
+        t_pr_ck = F.softmax(torch.randn(8, 4, device=device), dim=-1)
+        y1_ck = t_ids_ck[:, 0]
+        wt_ck = torch.full((8,), 1.0 / 8.0, device=device)
+        l_ck_ref = _ChunkedStreakKLCE.apply(h_ck, w_ck, t_ids_ck, t_pr_ck, y1_ck, wt_ck, 1.0, 0.7, 0.3, 4)[0]
+        l_ck_ref.backward()
+        l_ck_gc = grad_checkpoint(
+            lambda inp: _ChunkedStreakKLCE.apply(inp, w_ck, t_ids_ck, t_pr_ck, y1_ck, wt_ck, 1.0, 0.7, 0.3, 4)[0],
+            h_ck2,
+            use_reentrant=False,
+        )
+        l_ck_gc.backward()
+        assert (l_ck_ref - l_ck_gc).abs().item() < 1e-6 and (h_ck.grad - h_ck2.grad).abs().max().item() < 1e-6
 
         # 2. Forward + Backward (SpecDiff-2 Streak-KL + PARD-2 CAT + 50% T=1.0)
         opt = torch.optim.AdamW(model.parameters(), lr=2e-3)

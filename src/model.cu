@@ -4561,7 +4561,8 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     for (int s = 0; s < kMaxBatchSlots; ++s) reset_slot(s);
     slot_in_use_[0] = true;
 
-    // Warm up cuBLAS Tensor Core kernels ONCE at load time (eliminates ~165 ms cold lazy-init penalty on first prefill!)
+    // Warm up cuBLAS Tensor Core kernels (BF16-out and FP32-out) ONCE at load time
+    // (eliminates ~165 ms cold lazy-init penalty on first prefill, including sub-2048 FP32 router GEMMs!)
     if (cublas_handle_ != nullptr && d_normed_ != nullptr && d_mix_out_ != nullptr) {
         const float alpha = 1.0f, beta = 0.0f;
         cublasGemmEx(static_cast<cublasHandle_t>(cublas_handle_), CUBLAS_OP_T, CUBLAS_OP_N,
@@ -4570,6 +4571,14 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                      d_normed_, CUDA_R_16BF, 32,
                      &beta, d_mix_out_, CUDA_R_16BF, 32,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (d_router_logits_ != nullptr) {
+            cublasGemmEx(static_cast<cublasHandle_t>(cublas_handle_), CUBLAS_OP_T, CUBLAS_OP_N,
+                         32, 16, 32, &alpha,
+                         d_normed_, CUDA_R_16BF, 32,
+                         d_normed_, CUDA_R_16BF, 32,
+                         &beta, d_router_logits_, CUDA_R_32F, 32,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
         CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
     CHONK_CUDA_CHECK(cudaGetLastError());
@@ -7864,13 +7873,20 @@ void NemoChonkEngine::run_dsa_tree_devmask(
             st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, d_kv_pos_ptr, T, pt_gpu);
     }
 
+    const bool use_splitk_mqa = opts_.use_dsa_v8 && st.fp8_kv && T <= 64;
     CHONK_CUDA_CHECK(launch_dsa_tree_mqa_devmask(
         st.fp8_kv,
         d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
         d_idx_scores_, d_idx_topk_, d_idx_topk_len_,
-        d_dsa_q_, st.kv_fp8, st.k_bf16, st.v_bf16, d_dsa_o_,
+        use_splitk_mqa ? nullptr : d_dsa_q_, st.kv_fp8, st.k_bf16, st.v_bf16,
+        use_splitk_mqa ? nullptr : d_dsa_o_,
         d_kv_pos_ptr, d_packed_anc_masks,
         opts_.max_seq_len, cfg_.dsa.topk, T, pt_gpu, stream_));
+    if (use_splitk_mqa) {
+        launch_dsa_splitk_mqa(
+            d_dsa_q_, st.kv_fp8, pt_gpu, nullptr, d_idx_topk_, d_idx_topk_len_,
+            d_dsa_o_, T, max_pages_per_seq_, cfg_.dsa.topk, 0, stream_);
+    }
 
     if ((!w.wo.fitq_dense.loaded || T > opts_.fitq_max_m) && T >= 1 && T <= 16 &&
         w.wo.dtype == WeightDType::FP8 && w.wo.w_fp8 != nullptr && (w.wo.in_dim & 63) == 0) {

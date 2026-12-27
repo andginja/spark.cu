@@ -44,6 +44,7 @@ CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetens
 KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
                $(SRC_DIR)/kernels_gdp.cuh $(SRC_DIR)/kernels_dsa.cuh $(SRC_DIR)/kernels_misc.cuh \
                $(SRC_DIR)/kernels_sm121_prefill.cuh $(SRC_DIR)/prefill_fp8.cuh $(SRC_DIR)/prefill_nvfp4.cuh \
+               $(SRC_DIR)/prefill_mxfp8.cuh \
                $(SRC_DIR)/kernels_mxfp4_w25.cuh $(SRC_DIR)/kernels_moe_adaptive.cuh \
                $(SRC_DIR)/kernels_q3nl_linear.cuh $(SRC_DIR)/kernels_dflash2.cuh \
                $(SRC_DIR)/kernels_sparse_w2.cuh $(SRC_DIR)/kernels_nvfp4_wht16.cuh \
@@ -57,7 +58,7 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
 
 .PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server \
         test_spec_tree test_suffix_automaton test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
-        test_topk_equiv test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer clean
+        test_topk_equiv test_v107_wr_race test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer clean
 
 all: engine
 
@@ -81,6 +82,7 @@ test_prefill_v8: $(BUILD_DIR)/test_prefill_v8
 test_prefix_plan: $(BUILD_DIR)/test_prefix_plan
 test_scheduler: $(BUILD_DIR)/test_scheduler
 test_kv_headroom: $(BUILD_DIR)/test_kv_headroom
+test_v107_wr_race: $(BUILD_DIR)/test_v107_wr_race
 test_draft_context: $(BUILD_DIR)/test_draft_context
 	./$(BUILD_DIR)/test_draft_context
 test_batched_suffix: $(BUILD_DIR)/test_batched_suffix
@@ -166,6 +168,9 @@ $(BUILD_DIR)/bench_indexer: $(TEST_DIR)/bench_indexer.cu $(KERNEL_HDRS) | $(BUIL
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 $(BUILD_DIR)/test_topk_equiv: $(TEST_DIR)/test_topk_equiv.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_v107_wr_race: $(TEST_DIR)/test_v107_wr_race.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 clean:

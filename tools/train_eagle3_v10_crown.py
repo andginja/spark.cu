@@ -387,9 +387,10 @@ class _ChunkedLMHeadTop64TailKL(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_loss: torch.Tensor, *_unused: Any):
-        if not ctx.saved_tensors:
+        saved = ctx.saved_tensors
+        if not saved:
             return (None,) * 12
-        (grad_h,) = ctx.saved_tensors
+        (grad_h,) = saved
         return (grad_h * grad_loss.to(grad_h.dtype),) + (None,) * 11
 
 
@@ -540,9 +541,10 @@ class _BucketedFrozenMoEBMM(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_y: torch.Tensor):
-        if not ctx.saved_tensors:
+        saved = ctx.saved_tensors
+        if not saved:
             return None, None, None, None, None
-        h_pre_all, experts_w1_t, experts_w2_t = ctx.saved_tensors
+        h_pre_all, experts_w1_t, experts_w2_t = saved
         buckets = ctx.buckets
         large = ctx.large
         s = float(ctx.clamp_scale)
@@ -1860,7 +1862,18 @@ def cmd_self_test() -> None:
     l_err = (loss_ref - loss_chk).abs().item()
     g_err = (h_ref.grad - h_chk.grad).abs().max().item()
     assert l_err < 1e-5 and g_err < 1e-5, f"Top-K+Tail KL parity failed: l_err={l_err}, g_err={g_err}"
-    print(f"  [PASS] Exact Top-{K_t}+Tail-Bucket KL fwd+bwd parity (l_err={l_err:.2e}, g_err={g_err:.2e})")
+    h_ckpt = h_ref.detach().clone().requires_grad_(True)
+    loss_ckpt = grad_checkpoint(
+        lambda inp: chunked_lm_head_top64_tail_kl(
+            inp, W_lm, top_ids, top_probs, p_tail, log_p_tail, y1,
+            w_kl=0.85, w_ce=0.15, chunk_size=11, sample_draft=False,
+        )[0],
+        h_ckpt,
+        use_reentrant=False,
+    )
+    loss_ckpt.backward()
+    assert (loss_chk - loss_ckpt).abs().item() < 1e-6 and (h_chk.grad - h_ckpt.grad).abs().max().item() < 1e-6
+    print(f"  [PASS] Exact Top-{K_t}+Tail-Bucket KL fwd+bwd parity + grad_checkpoint (l_err={l_err:.2e}, g_err={g_err:.2e})")
 
     # 2. Verify WHT16-NVFP4 STE orthogonality + gradient pass-through
     h16 = make_hadamard_16(device, torch.float32)
@@ -1897,7 +1910,22 @@ def cmd_self_test() -> None:
     yf_err = (y_loop - y_bmm).abs().max().item()
     gx_err = (x_loop.grad - x_bmm.grad).abs().max().item()
     assert yf_err < 1e-4 and gx_err < 1e-4, f"BucketedFrozenMoEBMM mismatch: yf={yf_err}, gx={gx_err}"
-    print(f"  [PASS] BucketedFrozenMoEBMM exact fwd+bwd parity (yf_err={yf_err:.2e}, gx_err={gx_err:.2e})")
+    x_ckpt = x_loop.detach().clone().requires_grad_(True)
+    y_ckpt = grad_checkpoint(
+        lambda inp: _BucketedFrozenMoEBMM.apply(inp, w1_ref, w2_ref, cnts_t, 16.0),
+        x_ckpt,
+        use_reentrant=False,
+    )
+    (y_ckpt * g_out).sum().backward()
+    yf_ckpt_err = (y_bmm - y_ckpt).abs().max().item()
+    gx_ckpt_err = (x_bmm.grad - x_ckpt.grad).abs().max().item()
+    assert yf_ckpt_err < 1e-6 and gx_ckpt_err < 1e-6, (
+        f"BucketedFrozenMoEBMM grad_checkpoint mismatch: yf={yf_ckpt_err}, gx={gx_ckpt_err}"
+    )
+    print(
+        f"  [PASS] BucketedFrozenMoEBMM exact fwd+bwd parity + grad_checkpoint "
+        f"(yf_err={yf_err:.2e}, gx_err={gx_err:.2e}, ckpt_err={gx_ckpt_err:.2e})"
+    )
 
     # 3. Verify K=7 HASS + unfrozen router_biases STE + WHT16-NVFP4 QAT + clean drop-in export!
     dim, n_heads, hd, vocab, n_exp, lat, e_hid = 64, 4, 32, 128, 8, 32, 64
@@ -1949,6 +1977,37 @@ def cmd_self_test() -> None:
     t_pack = compute_exact_teacher_top64_tail(h2_f, mod.lm_head, topk=32, temp=1.0, chunk_size=16)
 
     mod.train()
+    # 3a. Verify --grad-checkpoint (use_reentrant=False) on bucketed MoE path (use_grouped_mm=False)
+    saved_gmm, saved_ckpt = mod.use_grouped_mm, mod.use_grad_checkpoint
+    mod.use_grouped_mm = False
+    mod.use_grad_checkpoint = False
+    mod.zero_grad(set_to_none=True)
+    loss_nockpt, _ = mod(
+        batch=batch, teacher=t_pack,
+        step_weights=[1.0, 0.95, 0.92], kl_weight=0.85, ce_weight=0.15, ss_prob=0.0,
+    )
+    loss_nockpt.backward()
+    grads_nockpt = {n: p.grad.detach().clone() for n, p in mod.named_parameters() if p.grad is not None}
+
+    mod.use_grad_checkpoint = True
+    mod.zero_grad(set_to_none=True)
+    loss_ckpt_mod, _ = mod(
+        batch=batch, teacher=t_pack,
+        step_weights=[1.0, 0.95, 0.92], kl_weight=0.85, ce_weight=0.15, ss_prob=0.0,
+    )
+    loss_ckpt_mod.backward()
+    grads_ckpt = {n: p.grad for n, p in mod.named_parameters() if p.grad is not None}
+    assert grads_ckpt.keys() == grads_nockpt.keys(), (
+        f"grad_checkpoint grad key mismatch: {grads_ckpt.keys() ^ grads_nockpt.keys()}"
+    )
+    max_gdiff = max((grads_ckpt[n] - grads_nockpt[n]).abs().max().item() for n in grads_nockpt)
+    l_ckpt_diff = (loss_nockpt - loss_ckpt_mod).abs().item()
+    assert l_ckpt_diff < 1e-5 and max_gdiff < 1e-4, (
+        f"grad_checkpoint bucketed MoE parity failed: l_diff={l_ckpt_diff}, max_gdiff={max_gdiff}"
+    )
+    mod.use_grouped_mm, mod.use_grad_checkpoint = saved_gmm, saved_ckpt
+    print(f"  [PASS] grad_checkpoint=True + bucketed MoE exact parity (l_diff={l_ckpt_diff:.2e}, max_gdiff={max_gdiff:.2e})")
+
     opt = torch.optim.AdamW(mod.parameters(), lr=1e-2)
     losses = []
     for st_i in range(4):

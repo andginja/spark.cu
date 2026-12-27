@@ -1652,11 +1652,11 @@ public:
     void set_autotune_enabled(bool enabled) { autotune_enabled_ = enabled; }
     bool autotune_enabled() const { return autotune_enabled_; }
 
-    // Pre-tune the canonical M=4096 & M=8192 trunk prefill shapes ONCE at startup with settled GPU clocks
-    // and median-of-3 selection -> eliminates BOTH the +276 ms Run-1 cold autotune spike AND
-    // boot-to-boot (+93 ms) algorithm variance on 32x GDP / 28x Shared / 4x Dense!
-    // Covers both contiguous 2x9216 (`ldc=9216`), single-call `N=18432`, and legacy strided GDP `wqkv_gate`
-    // at M=4096 and M=8192, plus corrected GDP `wo` (`K=1536`), while keeping startup < 0.5s.
+    // Pre-tune the canonical M=4096, M=8192, and sub-4096 trunk prefill shapes ONCE at startup with
+    // settled GPU clocks and 2-pass Top-3 selection -> eliminates BOTH cold Run-1 autotune spikes
+    // across short/medium/long HTTP prompts AND boot-to-boot (+93 ms) algorithm variance on
+    // 32x GDP / 28x Shared / 4x Dense / DSA / MoE!
+    // Keeps M=4096 first so boost-clock ramp settles solidly before timing any smaller bucket.
     // Pass `y_scratch` (e.g. d_gdp_qkvz_) for zero extra allocation when large enough, or nullptr.
     void prewarm_common_shapes(
         cudaStream_t stream,
@@ -1668,32 +1668,55 @@ public:
             cap_st != cudaStreamCaptureStatusNone) {
             return;
         }
-        static constexpr struct { int M, N, K, ldc; } kShapes[] = {
+        // Canonical trunk NVFP4 shapes expanded across M=4096 and all sub-4096 buckets (M=4096 first for boost settle)
+        static constexpr struct { int N, K, ldc; } kTrunkShapes[] = {
+            { 9216,  3072, 18432}, // 32x GDP wqkv_gate (strided 2-split, M <= 4096)
+            { 3072,  1536,  3072}, // 32x GDP wo (24 * 64 = 1536, WHT16_NVFP4)
+            { 4608,  3072,  4608}, // 8x DSA wqkv (V10.7 NVFP4 prefill)
+            { 3072,   768,  3072}, // 28x MoE up_proj (V10.7 NVFP4 prefill)
+            {  768,  3072,   768}, // 28x MoE down_proj (V10.7 NVFP4 prefill)
+            { 4096,  3072,  4096}, // 28x Shared w1
+            { 3072,  4096,  3072}, // 28x Shared w2 / 8x DSA wo
+            {12288,  3072, 12288}, // 4x Dense w1
+            { 3072, 12288,  3072}, // 4x Dense w2
+        };
+        static constexpr int kTrunkMBuckets[] = {4096, 2048, 1024, 512, 256, 128, 64};
+        // Prefill-only (M > 64) trunk + MTP-3/EAGLE-3 NVFP4 shapes (skipping M=64)
+        static constexpr struct { int N, K, ldc; } kPrefillOnlyShapes[] = {
+            {   96,  3072,    96}, // 32x GDP w_decay_beta (V10.7 WHT16-NVFP4 reuse_x, T > 64)
+            { 3072,  6144,  3072}, // MTP-3 mtp_linear (WHT16_NVFP4, M > 64)
+            { 3072,  9216,  3072}, // EAGLE-3 3-Tap fc_3tap (WHT16_NVFP4, M > 64)
+        };
+        static constexpr int kPrefillOnlyMBuckets[] = {4096, 2048, 1024, 512, 256, 128};
+        // Large-M (8192), contiguous/fused GDP, and DFlash2 shapes kept at their exact buckets
+        static constexpr struct { int M, N, K, ldc; } kLargeAndSpecialShapes[] = {
             {4096,  9216,  3072,  9216}, // 32x GDP wqkv_gate (contiguous 2-split, ldc=9216)
-            {4096,  9216,  3072, 18432}, // 32x GDP wqkv_gate (strided 2-split fallback)
             {8192,  9216,  3072,  9216}, // 32x GDP wqkv_gate M=8192 (contiguous 2-split, ldc=9216)
             {8192, 18432,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (single-call N=18432)
             {8192,  6144,  3072, 18432}, // 32x GDP wqkv_gate M=8192 (strided 3-split fallback)
-            {4096,  3072,  1536,  3072}, // 32x GDP wo (24 * 64 = 1536, WHT16_NVFP4)
-            {4096,  4608,  3072,  4608}, // 8x DSA wqkv (V10.7 NVFP4 prefill)
-            {4096,  3072,   768,  3072}, // 28x MoE up_proj (V10.7 NVFP4 prefill)
-            {4096,   768,  3072,   768}, // 28x MoE down_proj (V10.7 NVFP4 prefill)
-            {4096,  4096,  3072,  4096}, // 28x Shared w1
-            {4096,  3072,  4096,  3072}, // 28x Shared w2 / 8x DSA wo
-            {4096, 12288,  3072, 12288}, // 4x Dense w1
-            {4096,  3072, 12288,  3072}, // 4x Dense w2
-            {2048,  3072, 15360,  3072}, // DFlash2 fc (5 * 3072 = 15360)
-            {4096,    96,  3072,    96}, // 32x GDP w_decay_beta WHT16-NVFP4 reuse_x M=4096
             {8192,    96,  3072,    96}, // 32x GDP w_decay_beta WHT16-NVFP4 reuse_x M=8192
             {4096, 18560,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd M=4096
             {8192, 18560,  3072, 18560}, // 32x GDP fused wqkv_gate+w_bd M=8192
+            {2048,  3072, 15360,  3072}, // DFlash2 fc (5 * 3072 = 15360)
         };
         if (!ensure_w_cap(18560, 3072) || !ensure_w_cap(3072, 15360) ||
             !ensure_x_cap(8192, 3072)  || !ensure_x_cap(4096, 15360)) {
             return;
         }
         size_t need_y = 0;
-        for (const auto& s : kShapes) {
+        for (int mb : kTrunkMBuckets) {
+            for (const auto& s : kTrunkShapes) {
+                const size_t ye = static_cast<size_t>(mb) * static_cast<size_t>(s.ldc);
+                if (ye > need_y) need_y = ye;
+            }
+        }
+        for (int mb : kPrefillOnlyMBuckets) {
+            for (const auto& s : kPrefillOnlyShapes) {
+                const size_t ye = static_cast<size_t>(mb) * static_cast<size_t>(s.ldc);
+                if (ye > need_y) need_y = ye;
+            }
+        }
+        for (const auto& s : kLargeAndSpecialShapes) {
             const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.ldc);
             if (ye > need_y) need_y = ye;
         }
@@ -1732,7 +1755,30 @@ public:
         cudaMemsetAsync(d_w_scales_, 0x38, w_scale_cap_, stream);
         cudaMemsetAsync(d_x_e2m1_,   0x22, x_data_fill,  stream);
         cudaMemsetAsync(d_x_scales_, 0x38, x_scale_fill, stream);
-        for (const auto& s : kShapes) {
+        for (int mb : kTrunkMBuckets) {
+            for (const auto& s : kTrunkShapes) {
+                if (!can_run(mb, s.N, s.K)) continue;
+                const size_t ye = static_cast<size_t>(mb) * static_cast<size_t>(s.ldc);
+                if (ye > y_cap) continue;
+                (void)get_or_create_plan(
+                    mb, s.N, s.K, s.ldc,
+                    d_w_scales_, d_x_scales_,
+                    d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
+            }
+        }
+        for (int mb : kPrefillOnlyMBuckets) {
+            for (const auto& s : kPrefillOnlyShapes) {
+                if (!can_run(mb, s.N, s.K)) continue;
+                const size_t ye = static_cast<size_t>(mb) * static_cast<size_t>(s.ldc);
+                if (ye > y_cap) continue;
+                (void)get_or_create_plan(
+                    mb, s.N, s.K, s.ldc,
+                    d_w_scales_, d_x_scales_,
+                    d_w_e2m1_, d_x_e2m1_, y_ptr, stream);
+            }
+        }
+        for (const auto& s : kLargeAndSpecialShapes) {
+            if (!can_run(s.M, s.N, s.K)) continue;
             const size_t ye = static_cast<size_t>(s.M) * static_cast<size_t>(s.ldc);
             if (ye > y_cap) continue;
             (void)get_or_create_plan(

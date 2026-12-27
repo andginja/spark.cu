@@ -955,7 +955,7 @@ public:
             {12288,  3072}, // Dense w1
             { 3072, 12288}, // Dense w2
         };
-        static constexpr int kMBuckets[] = {4096, 2048, 8192, 16384, 32768};
+        static constexpr int kMBuckets[] = {4096, 2048, 8192, 16384, 32768, 1024, 512, 256, 128};
 
         // Determine maximum needed scratch sizes if any caller pointer is null
         const int eff_max_m = (max_prewarm_M < max_M_) ? max_prewarm_M : max_M_;
@@ -1035,15 +1035,42 @@ public:
                     w_ptr, x_ptr, y_ptr, stream);
             }
         }
-        // V10.7: Also prewarm M=2048 N=512 K=3072 FP32-output MoE router plan (fits inside tmp_y)
-        if (2048 <= eff_max_m && can_run(2048, 512, 3072)) {
-            const size_t r_ye = 2048ULL * 512ULL * 2ULL; // FP32 = 2x BF16 elements
-            if (y_cap == 0 || r_ye <= y_cap) {
+        // Prewarm M=64 only for the two tiled-tail BF16-out shapes reachable at sub_M <= 64:
+        //   - {3072, 4096}: Shared w2 tile_4k=4096 tail (M > 4096, M % 4096 <= 64)
+        //   - { 768, 3072}: MoE down_proj kRouterTile=2048 tail (T >= 2048, T % 2048 <= 64)
+        static constexpr struct { int N, K; } kTail64NK[] = {
+            {3072, 4096},
+            { 768, 3072},
+        };
+        if (64 <= eff_max_m) {
+            for (const auto& nk : kTail64NK) {
+                if (!can_run(64, nk.N, nk.K)) continue;
+                const size_t xb = 64ULL * static_cast<size_t>(nk.K);
+                const size_t ye = 64ULL * static_cast<size_t>(nk.N);
+                const size_t wb = static_cast<size_t>(nk.N) * static_cast<size_t>(nk.K);
+                if (x_cap > 0 && xb > x_cap) continue;
+                if (y_cap > 0 && ye > y_cap) continue;
+                if (w_cap > 0 && wb > w_cap) continue;
                 (void)get_or_create_plan(
-                    2048, 512, 3072, 512,
+                    64, nk.N, nk.K, nk.N,
                     d_w_sf_swiz_, d_x_sf_swiz_,
-                    w_ptr, x_ptr, y_ptr, stream, /*out_f32=*/true);
+                    w_ptr, x_ptr, y_ptr, stream);
             }
+        }
+        // V10.7: Also prewarm FP32-output MoE router plans (N=512, K=3072, kRouterTile=2048 + sub-2048 tails)
+        static constexpr int kRouterF32MBuckets[] = {2048, 1024, 512, 256, 128, 64};
+        for (int rmb : kRouterF32MBuckets) {
+            if (rmb > eff_max_m || !can_run(rmb, 512, 3072)) continue;
+            const size_t r_xb = static_cast<size_t>(rmb) * 3072ULL;
+            const size_t r_ye = static_cast<size_t>(rmb) * 512ULL * 2ULL; // FP32 = 2x BF16 elements
+            const size_t r_wb = 512ULL * 3072ULL;
+            if (x_cap > 0 && r_xb > x_cap) continue;
+            if (y_cap > 0 && r_ye > y_cap) continue;
+            if (w_cap > 0 && r_wb > w_cap) continue;
+            (void)get_or_create_plan(
+                rmb, 512, 3072, 512,
+                d_w_sf_swiz_, d_x_sf_swiz_,
+                w_ptr, x_ptr, y_ptr, stream, /*out_f32=*/true);
         }
 
         if (tmp_x || tmp_y || tmp_w) {

@@ -3602,6 +3602,8 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_read_rmsnorm_i
     }
 
     if constexpr (EMIT_WHT16_AMAX) {
+        // Ensure all warps finish reading warp_sums[buf] from the final row before reusing warp_sums[0].
+        __syncthreads();
         detail_wr_i8::cta_reduce_and_atomic_max_wht16(
             cta_wht16_amax, warp_sums[0], d_amax_out, tid, warp, lane);
     }
@@ -3788,6 +3790,8 @@ __global__ void __launch_bounds__(384, 3) wide_residual_write_and_dual_read_rmsn
     }
 
     if constexpr (EMIT_WHT16_AMAX_ANY) {
+        // Ensure all warps finish reading ws_a[buf]/ws_b[buf] from the final row before reusing slot [0].
+        __syncthreads();
         if (d_amax_a_out != nullptr && d_amax_b_out != nullptr) {
             detail_wr_i8::cta_reduce_and_atomic_max_wht16_dual(
                 cta_amax_a, cta_amax_b, ws_a[0], ws_b[0], d_amax_a_out, d_amax_b_out, tid, warp, lane);

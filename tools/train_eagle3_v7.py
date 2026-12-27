@@ -371,9 +371,10 @@ class _ChunkedLMHeadSharpKLCE(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_loss: torch.Tensor, _g_kl: Any, _g_ce: Any, _g_am: Any):
-        if not ctx.saved_tensors:
+        saved = ctx.saved_tensors
+        if not saved:
             return None, None, None, None, None, None, None, None, None
-        (grad_h,) = ctx.saved_tensors
+        (grad_h,) = saved
         return grad_h * grad_loss.to(grad_h.dtype), None, None, None, None, None, None, None, None
 
 
@@ -1881,7 +1882,17 @@ def cmd_self_test() -> None:
         l_err = (loss_ref - loss_chk).abs().item()
         g_err = (h_ref.grad - h_chk.grad).abs().max().item()
         assert l_err < 1e-5 and g_err < 1e-5, f"Sharp KL+CE mismatch (T={temp_test}): l_err={l_err}, g_err={g_err}"
-    print("  [PASS] ChunkedLMHeadSharpKLCE exact fwd+bwd parity (T=1.0 & T=1.5, w_kl=0.70, w_ce=0.30)")
+        h_ckpt = h_ref.detach().clone().requires_grad_(True)
+        loss_ckpt = grad_checkpoint(
+            lambda inp: chunked_lm_head_sharp_kl_ce(
+                inp, W_lm, top_ids, top_p, y1, temp=temp_test, w_kl=0.70, w_ce=0.30, chunk_size=11
+            )[0],
+            h_ckpt,
+            use_reentrant=False,
+        )
+        loss_ckpt.backward()
+        assert (loss_chk - loss_ckpt).abs().item() < 1e-6 and (h_chk.grad - h_ckpt.grad).abs().max().item() < 1e-6
+    print("  [PASS] ChunkedLMHeadSharpKLCE exact fwd+bwd parity + grad_checkpoint (T=1.0 & T=1.5, w_kl=0.70, w_ce=0.30)")
 
     # 3. Verify Zero-Init 3-Tap Projector Step-0 exact identity + K=5 HASS training + export!
     dim, n_heads, hd, vocab, n_exp, lat, e_hid = 64, 4, 32, 128, 8, 32, 64

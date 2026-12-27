@@ -11,20 +11,18 @@
 #   SPARK_PROFILE / SPARK_PORT / SPARK_EXTRA_FLAGS control profile, port, extra flags.
 #   Precedence: shell env > SPARK_ENV_FILE > .env.local > .env > .env.example > built-ins.
 #
-# Flagship v10.0 Profiles:
-#   v10-crown    (RECOMMENDED DEFAULT)      : Native 4-bit MXFP4 + Edge-Protected Adaptive Routing + Bit-Plane W1 + 3-Tier FR-Spec + Renewal-Reward Morph + FP16 GDP + DoSA++ + Vision
-#                                             136.7 C1 median (Coding 141.0, Math 152.8, Prose 138.6) | 0.0100 KL (100.0% Top-5) | 0 extra quant files
-#   v10-lossless (STRICT EXACT k=10)        : Pure Native 4-bit MXFP4 Exact k=10 + Bit-Plane W1 (c=0.45) + 3-Tier FR-Spec + Renewal-Reward Morph + FP16 GDP + DoSA++ + Vision
-#                                             131.1 C1 median (Format 169.9, Math 153.7, Coding 136.6) | 288.4 C16 | 373.8 C32 | 0.00891 KL (100.0% Top-5) | 7/7 Parity
-#   v10-turbo    (MAX SPEED + 962-CERT)     : 3INST QTIP-2b + SVD-EoRA r=16 (22L W1, 6L MXFP4-protected) + 100% Native MXFP4 W2 (requires QTIP_W1_FILE, 10.31 GiB)
-#                                             144.1 C1 median (Math 168.0, HTML 164.5, Coding 144.1) | Code 512t 103.2 | 292.0 C16 | 373.5 C32 | 0.034 KL | 79.12% / 80.64% 962-Cert
+# Flagship v10.7 Profiles (1x NVIDIA DGX Spark GB10 sm_121a):
+#   v10-crown    (RECOMMENDED DEFAULT)      : #1 SparkModelBench Protocol 5 (SparkIndex 97.7) — Native MXFP4 + Bit-Plane W1 + Adaptive Routing + Hybrid DFlash2/EAGLE-3 + u8-Rank DSA + FP8 Vision (0 extra quant files)
+#   v10-lossless (STRICT EXACT k=10)        : Pure Native 4-bit MXFP4 Exact k=10 + Bit-Plane W1 (c=0.45) + Hybrid DFlash2/EAGLE-3 + u8-Rank DSA + FP8 Vision (0.0089 KL, 0 extra quant files)
+#   v10-turbo    (OPTIONAL QTIP-2b+EoRA)    : 3INST QTIP-2b + SVD-EoRA r=16 (22L W1, 6L MXFP4-protected) + 100% Native MXFP4 W2 (requires QTIP_W1_FILE, 10.31 GiB)
 #   v10-exact                               : Bit-exact Bit-Plane W1 (c=1.0) + exact k=10 native 4-bit MXFP4
 #
 # Legacy Profiles:
 #   v9-lossless / v9-lossless-turbo / v9-exact / v7-lossless / v7-turbo / v6-crown / v6-lossless / v6-turbo
 #
 # Optional env vars / .env keys:
-#   SPARK_HOST=0.0.0.0 SPARK_MAX_SEQ=65536 SPARK_KV_TOKENS=1048576 SPARK_MAX_BATCH=32 SPARK_BATCH_MTP=8 SPARK_NO_VISION=0 SPARK_BITPLANE_INPLACE=0
+#   SPARK_HOST=0.0.0.0 SPARK_MAX_SEQ=1048576 SPARK_KV_TOKENS=2097152 SPARK_MAX_BATCH=8 SPARK_BATCH_MTP=8
+#   DFLASH_DIR=./models/NemoChonk-Nano-95B-A7B-DFlash2 SPARK_DFLASH_BLOCK=16 SPARK_NO_GLOBAL_SAM=0 SPARK_NO_VISION=0 SPARK_BITPLANE_INPLACE=0
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -90,6 +88,8 @@ MODEL_DIR="$(resolve_path "${MODEL_DIR:-}")"
 QTIP_W1_FILE="$(resolve_path "${QTIP_W1_FILE:-}")"
 LDLQ_FILE="$(resolve_path "${LDLQ_FILE:-}")"
 EAGLE3_FILE="$(resolve_path "${EAGLE3_FILE:-}")"
+DFLASH_DIR="$(resolve_path "${DFLASH_DIR:-}")"
+DFLASH_BLOCK="${SPARK_DFLASH_BLOCK:-16}"
 SPECTRAL_HFILE="$(resolve_path "${SPECTRAL_HFILE:-}")"
 
 if [ -z "$MODEL_DIR" ]; then
@@ -100,9 +100,9 @@ fi
 MODE="${1:-${SPARK_PROFILE:-v10-crown}}"
 PORT="${2:-${SPARK_PORT:-8080}}"
 HOST="${SPARK_HOST:-0.0.0.0}"
-MAX_SEQ="${SPARK_MAX_SEQ:-65536}"
-KV_TOKENS="${SPARK_KV_TOKENS:-1048576}"
-MAX_BATCH="${SPARK_MAX_BATCH:-32}"
+MAX_SEQ="${SPARK_MAX_SEQ:-1048576}"
+KV_TOKENS="${SPARK_KV_TOKENS:-2097152}"
+MAX_BATCH="${SPARK_MAX_BATCH:-8}"
 BATCH_MTP="${SPARK_BATCH_MTP:-}"
 SERVED_NAME="${SPARK_SERVED_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
 
@@ -131,6 +131,16 @@ if [ -n "$EAGLE3_FILE" ]; then
   E3_FLAGS=(--eagle3-mtp "$EAGLE3_FILE")
 fi
 
+DF_FLAGS=()
+if [ -n "$DFLASH_DIR" ]; then
+  if [ -d "$DFLASH_DIR" ]; then
+    DF_FLAGS=(--dflash "$DFLASH_DIR" --dflash-block "$DFLASH_BLOCK")
+  else
+    echo "[spark.cu] Note: DFLASH_DIR not found ($DFLASH_DIR); continuing without DFlash2." >&2
+    echo "           For peak Stock NemoChonk-Nano speed, download tlwu/NemoChonk-Nano-95B-A7B-DFlash2." >&2
+  fi
+fi
+
 SP_FLAGS=()
 if [ -n "$SPECTRAL_HFILE" ]; then
   if [ ! -f "$SPECTRAL_HFILE" ]; then
@@ -145,17 +155,17 @@ LEGACY_BMTP="${BATCH_MTP:-2}"
 
 case "$MODE" in
   v10-crown|v10-lossless-turbo)
-    FLAGS=(--preset v10-crown --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}") ;;
+    FLAGS=(--preset v10-crown --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
   v10-lossless)
-    FLAGS=(--preset v10-lossless --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}") ;;
+    FLAGS=(--preset v10-lossless --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
   v10-turbo)
     require_qtip_w1
-    FLAGS=(--preset v10-turbo --qtip-eora-w1 "$QTIP_W1_FILE" --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}") ;;
+    FLAGS=(--preset v10-turbo --qtip-eora-w1 "$QTIP_W1_FILE" --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
   v10-turbo-adaptive)
     require_qtip_w1
-    FLAGS=(--preset v10-turbo --qtip-eora-w1 "$QTIP_W1_FILE" --v10-turbo-adaptive --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}") ;;
+    FLAGS=(--preset v10-turbo --qtip-eora-w1 "$QTIP_W1_FILE" --v10-turbo-adaptive --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
   v10-exact)
-    FLAGS=(--preset v10-exact --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}") ;;
+    FLAGS=(--preset v10-exact --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
   v9-lossless)
     FLAGS=(--preset v9-lossless --mtp 4 --no-mtp-morph --batch-mtp "$LEGACY_BMTP" "${SP_FLAGS[@]}" "${E3_FLAGS[@]}") ;;
   v9-lossless-turbo)
@@ -192,6 +202,9 @@ esac
 EXTRA=()
 if [ "${SPARK_NO_VISION:-0}" = "1" ]; then
   EXTRA+=(--no-vision)
+fi
+if [ "${SPARK_NO_GLOBAL_SAM:-0}" = "1" ]; then
+  EXTRA+=(--no-global-sam)
 fi
 if [ "${SPARK_FREE_MXFP4_PREFILL:-0}" = "1" ]; then
   EXTRA+=(--free-mxfp4-prefill)
