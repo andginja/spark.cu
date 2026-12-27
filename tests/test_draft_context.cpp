@@ -136,6 +136,24 @@ int main() {
         assert(cursor == 1 && band1_cnt == 1 && dirty);
     }
 
+    // 6. Early non-ASCII prompt tokens (before the 8192 scan window) still trigger
+    //    Latin/Band-1 tier hysteresis, while staying out of the bounded OOV ring.
+    {
+        const int n = chonk::kDraftContextScanMax + 6;
+        std::vector<int32_t> toks(n, 0);
+        toks[0] = 100; toks[1] = 101; toks[2] = 102;  // Latin tier, before window
+        toks[3] = 600; toks[4] = 601; toks[5] = 602;  // Band-1, before window
+        std::vector<int32_t> buf(cap, -1);
+        int cursor = 0, latin_cnt = 0, band1_cnt = 0;
+        bool use_latin = false, use_band1 = false, dirty = false;
+        update_draft_context_ring(buf.data(), cap, cursor, toks.data(), n, V, vocab_to_pos.data(),
+                                  base_t0, lat_end, band0, latin_cnt, use_latin,
+                                  band1_cnt, use_band1, dirty);
+        assert(use_latin && use_band1);
+        assert(!dirty && cursor == 0 && latin_cnt == 0 && band1_cnt == 0);
+        assert(!contains(buf.data(), cap, 100) && !contains(buf.data(), cap, 600));
+    }
+
     std::puts("test_draft_context: ALL PASSED");
     return 0;
 }

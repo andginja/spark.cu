@@ -3173,7 +3173,8 @@ public:
             // Raw accepted/proposed is draft-quality signal: continuing rounds have
             // n_emit == n_acc + 1 (emitted and raw acceptance match); truncation only occurs on
             // terminal EOS/max_tokens rounds and force_close_think rounds are skipped above.
-            if (eng_.options().block_mtp_adaptive && !sd.force_close_think && k_draft > 0) {
+            if (eng_.options().block_mtp_adaptive && !sd.force_close_think && k_draft > 0 &&
+                n_emit == n_acc + 1) {
                 ss.mtp_accept_ema.update(static_cast<float>(n_acc) / static_cast<float>(k_draft));
             }
             cgb_acc[b]  = n_emit - 1;
@@ -3227,6 +3228,7 @@ public:
         ss.active = false;
         ss.processed_tokens.clear();
         ss.prompt_key.clear();
+        ss.mtp_accept_ema.reset();
         ss.sam.reset();
         eng_.free_slot(slot_id);
     }

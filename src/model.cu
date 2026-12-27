@@ -4832,11 +4832,12 @@ void NemoChonkEngine::ensure_scratch(int T) {
     alloc_t(d_draft_tmp_i1_, static_cast<size_t>(kMaxBatchSlots) * 48 * 256);
     alloc_t(d_draft_tmp_v2_, static_cast<size_t>(kMaxBatchSlots) * 48 * 256);
     alloc_t(d_draft_tmp_i2_, static_cast<size_t>(kMaxBatchSlots) * 48 * 256);
-    // OOV draft call sites pass the base d_draft_cands_ pointer (no row offset), so the
-    // contiguous tail past row 0 is available for W2-64 + OOV candidates.
-    static_assert(static_cast<size_t>(kMaxBatchSlots) * 512 >= static_cast<size_t>(kDraftCandCap),
-                  "d_draft_cands_ must fit W2-64 + OOV candidate count");
-    alloc_t(d_draft_cands_, static_cast<size_t>(kMaxBatchSlots) * 512);
+    // OOV rescore can use up to kDraftCandCap entries; reserve the extra tail so even the
+    // last legacy 512-stride row fits without overwriting a following row.
+    static_assert(kDraftCandAlloc >=
+                      static_cast<size_t>(kMaxBatchSlots - 1) * kDraftCandRowStride + kDraftCandCap,
+                  "d_draft_cands_ must fit W2-64 + OOV candidate count from any row");
+    alloc_t(d_draft_cands_, kDraftCandAlloc);
     alloc_t(d_sample_vals_, static_cast<size_t>(kMaxBatchSlots) * 512);
     // Slot 0 = draft sampler params, Slot 1 = target verifier params (supports decoupled draft_top_p=1.0 in Tree-5!)
     CHONK_CUDA_CHECK(cudaMalloc(&d_draft_sample_params_, 2 * sizeof(Tree5SampleParamsV10)));
@@ -5942,7 +5943,7 @@ void NemoChonkEngine::run_linear_on_stream(
     const int pf_thresh = opts_.use_prefill_v8 ? 64 : 16;
     if (M > pf_thresh && s == stream_ && cublas_handle_ != nullptr && w_elems <= kPrefillWMaxElems) {
         // V8/V9 Native QMMA.SF.16832 MXFP8 Dense Prefill (1.84x faster than cuBLAS BF16!)
-        // V9 Fix: Pass T_stride = M_pad into launch_quant_bf16_to_mxfp8_v8 so ANY arbitrary prompt length M >= 64 runs QMMA!
+        // V9 Fix: Pass T_stride = M_pad into launch_quant_bf16_to_mxfp8_v8 so ANY arbitrary prompt length M > 64 runs QMMA!
         const int M_pad = ((M + 15) & ~15);
         const bool can_pad_m = (M_pad <= max_batch_tokens_);
         const bool has_pf_wht16 = (lw.wht16.s_ue4m3_swiz != nullptr);
@@ -13260,6 +13261,7 @@ void NemoChonkEngine::step_mtp_batch(
     float   h_bias_val[kMaxMtpBatchSlots];
     int32_t h_ext_toks[kMaxMtpBatchSlots * 4] = {};
     int32_t h_ext_n[kMaxMtpBatchSlots] = {};
+    bool any_ext = false;
     for (int i = 0; i < kMaxMtpBatchSlots; ++i) { h_bias_tok[i] = -1; h_bias_val[i] = 0.0f; }
 
     for (int b = 0; b < B; ++b) {
@@ -13282,6 +13284,7 @@ void NemoChonkEngine::step_mtp_batch(
         h_verify_toks[b * 4 + 1] = in[b].d0;
         h_ext_n[b] = std::max(0, in[b].n_draft_override);
         if (h_ext_n[b] > 0) {
+            any_ext = true;
             for (int k = 0; k < 4; ++k) h_ext_toks[b * 4 + k] = in[b].draft_override[k];
         }
         h_bias_tok[b] = in[b].bias_token_id;
@@ -13377,8 +13380,10 @@ void NemoChonkEngine::step_mtp_batch(
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_sync_len_, h_sync_len, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_sync_toks_, h_sync_toks, M_sync * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_verify_toks_, h_verify_toks, static_cast<size_t>(B) * 4 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-    CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_ext_draft_toks_, h_ext_toks,
-        static_cast<size_t>(B) * 4 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    if (any_ext) {
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_ext_draft_toks_, h_ext_toks,
+            static_cast<size_t>(B) * 4 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    }
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_ext_draft_n_, h_ext_n,
         static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_bias_tok_, h_bias_tok, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));

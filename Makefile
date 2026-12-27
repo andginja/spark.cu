@@ -118,12 +118,13 @@ $(BUILD_DIR)/test_batched_suffix: $(TEST_DIR)/test_batched_suffix.cpp $(SRC_DIR)
 $(BUILD_DIR)/test_mtp_adaptive: $(TEST_DIR)/test_mtp_adaptive.cpp $(SRC_DIR)/mtp_adaptive.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_mtp_adaptive.cpp $(LDFLAGS) -o $@
 
-test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix
+test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive
 	./$(BUILD_DIR)/test_loader
 	./$(BUILD_DIR)/test_tekken
 	./$(BUILD_DIR)/test_http_server
 	./$(BUILD_DIR)/test_draft_context
 	./$(BUILD_DIR)/test_batched_suffix
+	./$(BUILD_DIR)/test_mtp_adaptive
 
 $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@

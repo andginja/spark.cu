@@ -37,6 +37,36 @@ inline void update_draft_context_ring(
         return;
     }
     const int begin = draft_context_scan_begin(n, max_scan);
+    // Tier hysteresis must still notice non-ASCII tokens early in a long prompt even when
+    // ring maintenance is bounded to the latest window. Only the threshold flags are
+    // updated here; the ring/counters below remain scoped to the scanned suffix.
+    if (begin > 0 && (!use_latin_tier || !use_band1_tier)) {
+        int32_t latin_seen[3] = {-1, -1, -1};
+        int32_t band1_seen[3] = {-1, -1, -1};
+        int n_latin_seen = 0, n_band1_seen = 0;
+        for (int i = 0; i < begin; ++i) {
+            const int32_t tok = tokens[i];
+            if (tok < 0 || tok >= vocab_size) continue;
+            const int pos = vocab_to_draft_pos[tok];
+            if (pos < base_t0) continue;
+            if (!use_latin_tier && lat_end > base_t0 && pos < lat_end) {
+                bool seen = false;
+                for (int j = 0; j < n_latin_seen; ++j) {
+                    if (latin_seen[j] == tok) { seen = true; break; }
+                }
+                if (!seen && n_latin_seen < 3) latin_seen[n_latin_seen++] = tok;
+                if (n_latin_seen >= 3) use_latin_tier = true;
+            } else if (!use_band1_tier && pos >= band0) {
+                bool seen = false;
+                for (int j = 0; j < n_band1_seen; ++j) {
+                    if (band1_seen[j] == tok) { seen = true; break; }
+                }
+                if (!seen && n_band1_seen < 3) band1_seen[n_band1_seen++] = tok;
+                if (n_band1_seen >= 3) use_band1_tier = true;
+            }
+            if (use_latin_tier && use_band1_tier) break;
+        }
+    }
     for (int i = begin; i < n; ++i) {
         const int32_t tok = tokens[i];
         if (tok < 0 || tok >= vocab_size) continue;

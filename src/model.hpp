@@ -2002,7 +2002,12 @@ private:
     float* d_dyn_morph_p_cum_ = nullptr;          // [4] cumulative draft stats {P3, E_c3, ...} for 3-way Renewal-Reward Dyn-Morph
     // Wave 7B: 3-Tier FR-Spec + Per-Slot Dynamic Context OOV-512 Exact FP8 Rescore
     static constexpr int kSlotOovCap = chonk::kDraftOovCap;
+    static constexpr int kDraftCandRowStride = 512;          // legacy draft-candidate row stride
     static constexpr int kDraftCandCap = 64 + kSlotOovCap;  // W2 top-64 + OOV exact rescore
+    // Reserve one extra candidate tail so an OOV rescore from any row (including the last)
+    // remains in bounds even if a future caller passes a row offset instead of the base pointer.
+    static constexpr size_t kDraftCandAlloc = static_cast<size_t>(kMaxBatchSlots) * kDraftCandRowStride +
+                                              static_cast<size_t>(kDraftCandCap - kDraftCandRowStride);
     int draft_shortlist_latin_size_ = 0;
     std::vector<int32_t> vocab_to_draft_pos_;     // [vocab_size] vocab_id -> shortlist row index (O(1) OOV check!)
     int32_t* d_slot_oov_toks_ = nullptr;          // [kMaxBatchSlots * kSlotOovCap] device OOV vocab IDs (-1 = empty)

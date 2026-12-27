@@ -16,6 +16,8 @@ struct BatchedSuffixPlan {
 // Per-slot suffix proposals may be shorter or longer than the default MTP draft count.
 // Truncate every active slot to the minimum common draft length so the batched verify
 // has a uniform width. suffix_len[b] == 0 means that slot keeps MTP-generated drafts.
+// Note: the production B>1 gate currently accepts only full target_k suffixes, so uniform_k
+// normally equals mtp_k; truncation/padding remains supported for future partial-length use.
 inline BatchedSuffixPlan plan_batched_suffix_drafts(const int* suffix_len, int B, int mtp_k) {
     BatchedSuffixPlan plan;
     plan.uniform_k = (mtp_k > kMaxBatchedDraftTokens) ? kMaxBatchedDraftTokens : mtp_k;
