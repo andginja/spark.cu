@@ -13299,7 +13299,7 @@ void NemoChonkEngine::step_mtp_batch(
     // V9 Wave A3: any_bias removed from CUDA Graph key! Greedy K=64 unconditionally folds d_batch_bias_tok/val!
     const bool fp8_bias_fold = (w_lm_head_.dtype == WeightDType::FP8);
     const int key = (allow_shortlist ? 1 : 0) | (k_draft << 1) | (fast_lm ? 16 : 0) | ((sync_stride & 7) << 5) |
-                    (need_sample ? 256 : 0);
+                    (need_sample ? 256 : 0) | (any_ext ? 512 : 0);
 
     auto emit_batch_body = [&](bool extract_top512) {
         // 1. Padded Batched MTP Sync (sync_stride tokens/seq masked by d_batch_sync_len_) -> d0 for slots with n_sync > 0
@@ -13318,8 +13318,10 @@ void NemoChonkEngine::step_mtp_batch(
         batch_mtp_commit_draft_kernel<<<1, 64, 0, stream_>>>(
             d_cs_best_, nullptr, d_batch_sync_len_, d_batch_verify_toks_, B, 1, V, true);
         batch_inc_pos_kernel<<<1, 64, 0, stream_>>>(d_batch_mtp_pos_, d_batch_sync_len_, B, true);
-        batch_mtp_apply_external_draft_kernel<<<1, 64, 0, stream_>>>(
-            d_batch_ext_draft_toks_, d_batch_ext_draft_n_, d_batch_verify_toks_, B, 1);
+        if (any_ext) {
+            batch_mtp_apply_external_draft_kernel<<<1, 64, 0, stream_>>>(
+                d_batch_ext_draft_toks_, d_batch_ext_draft_n_, d_batch_verify_toks_, B, 1);
+        }
 
         // 2. Draft d1 .. d_{k_draft-1} across all B sequences simultaneously (M = B per draft step!)
         for (int s = 1; s < k_draft; ++s) {
@@ -13332,8 +13334,10 @@ void NemoChonkEngine::step_mtp_batch(
             emit_draft_head_batch_on_stream(d_mtp_h_out_, B, allow_shortlist);
             batch_mtp_commit_draft_kernel<<<1, 64, 0, stream_>>>(
                 d_cs_best_, nullptr, d_batch_sync_len_, d_batch_verify_toks_, B, s + 1, V, false);
-            batch_mtp_apply_external_draft_kernel<<<1, 64, 0, stream_>>>(
-                d_batch_ext_draft_toks_, d_batch_ext_draft_n_, d_batch_verify_toks_, B, s + 1);
+            if (any_ext) {
+                batch_mtp_apply_external_draft_kernel<<<1, 64, 0, stream_>>>(
+                    d_batch_ext_draft_toks_, d_batch_ext_draft_n_, d_batch_verify_toks_, B, s + 1);
+            }
         }
 
         // 3. Full 40-block Batched Trunk Verify (M = B * V_per -> Zero-Spill TC GEMMs + Sparse/OMMA MoE!)
@@ -13383,9 +13387,9 @@ void NemoChonkEngine::step_mtp_batch(
     if (any_ext) {
         CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_ext_draft_toks_, h_ext_toks,
             static_cast<size_t>(B) * 4 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_ext_draft_n_, h_ext_n,
+            static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     }
-    CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_ext_draft_n_, h_ext_n,
-        static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_bias_tok_, h_bias_tok, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CHONK_CUDA_CHECK(cudaMemcpyAsync(d_batch_bias_val_, h_bias_val, B * sizeof(float), cudaMemcpyHostToDevice, stream_));
 

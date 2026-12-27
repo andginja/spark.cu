@@ -154,6 +154,30 @@ int main() {
         assert(!contains(buf.data(), cap, 100) && !contains(buf.data(), cap, 600));
     }
 
+    // 7. Combined early + suffix distinct tokens still reach the 3-token tier threshold
+    //    when neither region alone contains 3 distinct symbols of that tier.
+    {
+        const int n = chonk::kDraftContextScanMax + 6;
+        std::vector<int32_t> toks(n, 0);
+        toks[0] = 100;            // Latin, before window
+        toks[1] = 600;            // Band-1, before window
+        toks[n - 4] = 101;        // Latin, suffix
+        toks[n - 3] = 601;        // Band-1, suffix
+        toks[n - 2] = 102;        // Latin, suffix
+        toks[n - 1] = 602;        // Band-1, suffix
+        std::vector<int32_t> buf(cap, -1);
+        int cursor = 0, latin_cnt = 0, band1_cnt = 0;
+        bool use_latin = false, use_band1 = false, dirty = false;
+        update_draft_context_ring(buf.data(), cap, cursor, toks.data(), n, V, vocab_to_pos.data(),
+                                  base_t0, lat_end, band0, latin_cnt, use_latin,
+                                  band1_cnt, use_band1, dirty);
+        assert(use_latin && use_band1);
+        assert(dirty && cursor == 4 && latin_cnt == 2 && band1_cnt == 2);
+        assert(!contains(buf.data(), cap, 100) && !contains(buf.data(), cap, 600));
+        assert(contains(buf.data(), cap, 101) && contains(buf.data(), cap, 102));
+        assert(contains(buf.data(), cap, 601) && contains(buf.data(), cap, 602));
+    }
+
     std::puts("test_draft_context: ALL PASSED");
     return 0;
 }

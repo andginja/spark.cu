@@ -37,14 +37,15 @@ inline void update_draft_context_ring(
         return;
     }
     const int begin = draft_context_scan_begin(n, max_scan);
-    // Tier hysteresis must still notice non-ASCII tokens early in a long prompt even when
-    // ring maintenance is bounded to the latest window. Only the threshold flags are
-    // updated here; the ring/counters below remain scoped to the scanned suffix.
+    // Tier hysteresis must still notice non-ASCII tokens anywhere in a long prompt even
+    // when ring maintenance is bounded to the latest window. Count distinct Latin/Band-1
+    // tokens across the full call (early + suffix combined); only threshold flags are
+    // updated here, so the ring/counters below remain scoped to the scanned suffix.
     if (begin > 0 && (!use_latin_tier || !use_band1_tier)) {
         int32_t latin_seen[3] = {-1, -1, -1};
         int32_t band1_seen[3] = {-1, -1, -1};
         int n_latin_seen = 0, n_band1_seen = 0;
-        for (int i = 0; i < begin; ++i) {
+        for (int i = 0; i < n && (!use_latin_tier || !use_band1_tier); ++i) {
             const int32_t tok = tokens[i];
             if (tok < 0 || tok >= vocab_size) continue;
             const int pos = vocab_to_draft_pos[tok];
@@ -64,7 +65,6 @@ inline void update_draft_context_ring(
                 if (!seen && n_band1_seen < 3) band1_seen[n_band1_seen++] = tok;
                 if (n_band1_seen >= 3) use_band1_tier = true;
             }
-            if (use_latin_tier && use_band1_tier) break;
         }
     }
     for (int i = begin; i < n; ++i) {

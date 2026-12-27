@@ -3059,8 +3059,8 @@ public:
                 const bool eagle_active = (ss.use_mtp && eng_.options().load_mtp && mtp_depth_ >= 3);
                 const int min_match = is_greedy ? (eagle_active ? 5 : 4) : 6;
                 const chonk::SamDraft sdraft = ss.sam.propose(target_k, min_match);
-                if (sdraft.match_len < min_match || sdraft.len < target_k) continue;
-                const int len = target_k;
+                if (sdraft.match_len < min_match || sdraft.len <= 0) continue;
+                const int len = std::min(sdraft.len, target_k);
                 suffix_len[b] = len;
                 for (int k = 0; k < len; ++k) suffix_toks[b][k] = sdraft.tokens[k];
             }
