@@ -200,6 +200,7 @@ struct EngineOptions {
     int draft_vocab_size = 0;        // 0 = full shortlist/262K; 24576|32768|65536 = FR-Spec hot ASCII+Punct shortlist!
     bool load_mtp = true;            // Load MTP-3 drafter weights
     int batch_mtp_depth = 2;         // MTP draft depth when concurrent batch B >= 3 (2 = optimal on 273 GB/s LPDDR5X)
+    bool block_mtp_adaptive = false; // Per-slot acceptance-EMA adaptive batched MTP depth (flag default off)
     int max_seq_len = 8192;          // Max logical sequence length per request (up to 1,048,576!)
     int kv_pool_tokens = 0;          // Paged FP8 KV pool tokens (0 = auto >= max(4*max_seq, 131072); -1 = auto up to 5M!)
     bool use_fp8_prefill = false;    // FP8 cublasLtMatmul for M>16 linear projections (enabled on speed presets!)
@@ -1039,6 +1040,11 @@ public:
         }
         if (B >= 3 && opts_.batch_mtp_depth >= 1 && opts_.batch_mtp_depth <= 3) return opts_.batch_mtp_depth;
         return 3;
+    }
+    int batch_mtp_max_k(int B) const {
+        if (B <= 0) return 0;
+        const int fit = kMaxBatchSlots / B - 1;  // M_ver = B*(k+1) must fit kMaxBatchSlots
+        return std::max(1, std::min(3, fit));
     }
     int batch_mtp_sync_stride(int B, int k_draft) const {
         (void)B;
@@ -1883,10 +1889,10 @@ private:
     float*   d_batch_bias_val_ = nullptr;      // [kMaxBatchSlots]
     int32_t* d_img_positions_ = nullptr;       // [8192] temp device buffer for vision [IMG] positions
     __nv_bfloat16* d_batch_sync_h_in_ = nullptr; // [16 * 3072]
-    cudaGraphExec_t g_batch_mtp3_[kMaxMtpBatchSlots + 1] = {};       // [B=1..32] greedy 1-Graph Fused MTP!
-    int g_batch_mtp3_key_[kMaxMtpBatchSlots + 1] = {};
-    cudaGraphExec_t g_batch_mtp3_sample_[kMaxMtpBatchSlots + 1] = {};// [B=1..32] stochastic Top-512 1-Graph Fused MTP!
-    int g_batch_mtp3_sample_key_[kMaxMtpBatchSlots + 1] = {};
+    cudaGraphExec_t g_batch_mtp3_[kMaxMtpBatchSlots + 1][4] = {};       // [B=1..32][k=1..3] greedy 1-Graph Fused MTP!
+    int g_batch_mtp3_key_[kMaxMtpBatchSlots + 1][4] = {};
+    cudaGraphExec_t g_batch_mtp3_sample_[kMaxMtpBatchSlots + 1][4] = {};// [B=1..32][k=1..3] stochastic Top-512 1-Graph Fused MTP!
+    int g_batch_mtp3_sample_key_[kMaxMtpBatchSlots + 1][4] = {};
     cudaGraphExec_t g_batch_m1_[kMaxBatchSlots + 1] = {};            // [B=1..64] non-MTP batched decode!
     int g_batch_m1_key_[kMaxBatchSlots + 1] = {};
     // V3/V5 C1 Dynamic MTP / Prompt-Lookup / DFlash2 Captured Graphs + Pinned Confidence Readback!

@@ -1300,10 +1300,14 @@ void NemoChonkEngine::destroy_graphs() {
         }
     }
     for (int b = 0; b <= kMaxMtpBatchSlots; ++b) {
-        if (g_batch_mtp3_[b]) { cudaGraphExecDestroy(g_batch_mtp3_[b]); g_batch_mtp3_[b] = nullptr; }
-        g_batch_mtp3_key_[b] = -1;
-        if (g_batch_mtp3_sample_[b]) { cudaGraphExecDestroy(g_batch_mtp3_sample_[b]); g_batch_mtp3_sample_[b] = nullptr; }
-        g_batch_mtp3_sample_key_[b] = -1;
+        for (int kk = 0; kk < 4; ++kk) {
+            if (g_batch_mtp3_[b][kk]) { cudaGraphExecDestroy(g_batch_mtp3_[b][kk]); g_batch_mtp3_[b][kk] = nullptr; }
+            g_batch_mtp3_key_[b][kk] = -1;
+            if (g_batch_mtp3_sample_[b][kk]) {
+                cudaGraphExecDestroy(g_batch_mtp3_sample_[b][kk]); g_batch_mtp3_sample_[b][kk] = nullptr;
+            }
+            g_batch_mtp3_sample_key_[b][kk] = -1;
+        }
     }
     for (int b = 0; b <= kMaxBatchSlots; ++b) {
         if (g_batch_m1_[b]) { cudaGraphExecDestroy(g_batch_m1_[b]); g_batch_m1_[b] = nullptr; }
@@ -13383,31 +13387,35 @@ void NemoChonkEngine::step_mtp_batch(
     if (!opts_.enable_cuda_graph) {
         emit_batch_body(need_sample);
     } else if (!need_sample) {
-        if (g_batch_mtp3_[B] == nullptr || g_batch_mtp3_key_[B] != key) {
-            if (g_batch_mtp3_[B]) { cudaGraphExecDestroy(g_batch_mtp3_[B]); g_batch_mtp3_[B] = nullptr; }
+        if (g_batch_mtp3_[B][k_draft] == nullptr || g_batch_mtp3_key_[B][k_draft] != key) {
+            if (g_batch_mtp3_[B][k_draft]) {
+                cudaGraphExecDestroy(g_batch_mtp3_[B][k_draft]); g_batch_mtp3_[B][k_draft] = nullptr;
+            }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
             emit_batch_body(false);
             CHONK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
-            CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_batch_mtp3_[B], graph, nullptr, nullptr, 0));
+            CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_batch_mtp3_[B][k_draft], graph, nullptr, nullptr, 0));
             cudaGraphDestroy(graph);
-            g_batch_mtp3_key_[B] = key;
+            g_batch_mtp3_key_[B][k_draft] = key;
         }
-        CHONK_CUDA_CHECK(cudaGraphLaunch(g_batch_mtp3_[B], stream_));
+        CHONK_CUDA_CHECK(cudaGraphLaunch(g_batch_mtp3_[B][k_draft], stream_));
     } else {
-        if (g_batch_mtp3_sample_[B] == nullptr || g_batch_mtp3_sample_key_[B] != key) {
-            if (g_batch_mtp3_sample_[B]) { cudaGraphExecDestroy(g_batch_mtp3_sample_[B]); g_batch_mtp3_sample_[B] = nullptr; }
+        if (g_batch_mtp3_sample_[B][k_draft] == nullptr || g_batch_mtp3_sample_key_[B][k_draft] != key) {
+            if (g_batch_mtp3_sample_[B][k_draft]) {
+                cudaGraphExecDestroy(g_batch_mtp3_sample_[B][k_draft]); g_batch_mtp3_sample_[B][k_draft] = nullptr;
+            }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
             emit_batch_body(true);
             CHONK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
-            CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_batch_mtp3_sample_[B], graph, nullptr, nullptr, 0));
+            CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_batch_mtp3_sample_[B][k_draft], graph, nullptr, nullptr, 0));
             cudaGraphDestroy(graph);
-            g_batch_mtp3_sample_key_[B] = key;
+            g_batch_mtp3_sample_key_[B][k_draft] = key;
         }
-        CHONK_CUDA_CHECK(cudaGraphLaunch(g_batch_mtp3_sample_[B], stream_));
+        CHONK_CUDA_CHECK(cudaGraphLaunch(g_batch_mtp3_sample_[B][k_draft], stream_));
     }
 
     int32_t h_out_verify[kMaxMtpBatchSlots * 4] = {}, h_out_target[kMaxBatchSlots] = {};
@@ -18820,6 +18828,15 @@ void NemoChonkEngine::prewarm_batch_graphs(int max_b) {
             }
             step_mtp_batch(B, dummy_slots, bin, bout);
             ++warmed_mtp;
+            if (opts_.block_mtp_adaptive && B > 1) {
+                const int max_ak = batch_mtp_max_k(B);
+                const int def_k = batch_mtp_k_draft(B, 1);
+                for (int ak = 1; ak <= max_ak; ++ak) {
+                    if (ak == def_k) continue;
+                    step_mtp_batch(B, dummy_slots, bin, bout, ak);
+                    ++warmed_mtp;
+                }
+            }
         }
     }
     for (int s = 0; s < max_b; ++s) {
