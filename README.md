@@ -97,6 +97,19 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_HYBRID_PROBE_SUM` | `2` | 3-round DFlash probe: demote when cumulative accepted tokens are at or below this |
 | `SPARK_MX_CHUNK_M` | `0` | Opt-in: chunk wide MXFP8 prefill GEMMs to this many rows (rounded down to a multiple of 16; values `<16` disable); off by default, stock A/B was neutral with slight NLL drift |
 
+### Recommended `.env` configurations (KV headroom)
+
+The FP8 KV pool uses ~5.8 KiB/token (~11.6 GiB per 2M tokens) and also holds prefix snapshots. Keep `SPARK_KV_TOKENS` above `SPARK_MAX_BATCH * SPARK_MAX_SEQ` for your expected full-length workload; otherwise startup logs warn that few full-length chats fit, and long bursts can evict snapshots or exhaust the pool.
+
+| Workload | `SPARK_MAX_BATCH` / `SPARK_BATCH_MTP` | `SPARK_MAX_SEQ` | `SPARK_KV_TOKENS` | Full-length slots | KV VRAM |
+|---|---:|---:|---:|---:|---:|
+| Single user / manual long-context | 2 / 2 | 1,048,576 | 3,145,728 | 3 | ~17.4 GiB |
+| Balanced 4-way | 4 / 4 | 1,048,576 | 6,291,456 | 6 | ~34.8 GiB |
+| 8-way 512K (SparkStack-style) | 8 / 8 | 524,288 | 5,242,880 | 10 | ~29.0 GiB |
+| 8-way 256K | 8 / 8 | 262,144 | 3,145,728 | 12 | ~17.4 GiB |
+
+Start with the row matching your expected concurrent long-context workload; lower `SPARK_MAX_BATCH` or `SPARK_MAX_SEQ` if unified memory is tight, or set `SPARK_BITPLANE_INPLACE=1` to free VRAM. SparkStack maps these to `SPARK_CU_MAX_BATCH`, `SPARK_CU_MAX_SEQ`, and `SPARK_CU_KV_TOKENS`.
+
 ---
 
 ## Core Engineering Breakthroughs (`v10.0` -> `v10.7`)
