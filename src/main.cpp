@@ -1903,17 +1903,23 @@ public:
             const bool eagle_active = (ss.use_mtp && eng_.options().load_mtp && mtp_depth_ >= 3);
             static const int sam_eagle_min_match = []() {
                 const char* e = std::getenv("SPARK_SAM_MIN_MATCH");
-                return e ? std::max(2, std::atoi(e)) : 12;
+                return e ? std::max(2, std::atoi(e)) : 8;
             }();
             static const int sam_eagle_min_draft = []() {
                 const char* e = std::getenv("SPARK_SAM_MIN_DRAFT");
+                return e ? std::max(2, std::atoi(e)) : 6;
+            }();
+            static const int sam_global_min_match = []() {
+                const char* e = std::getenv("SPARK_SAM_GLOBAL_MIN_MATCH");
                 return e ? std::max(2, std::atoi(e)) : 8;
             }();
             const int min_match = df_pref ? 16 : (is_greedy ? (eagle_active ? sam_eagle_min_match : 4) : 12);
+            const int global_min_match = df_pref ? 16 : (is_greedy ? (eagle_active ? sam_global_min_match : 4) : 12);
             const int min_draft_len = df_pref ? 16 : (eagle_active ? sam_eagle_min_draft : 3);
             if (sd.slot_id < kMaxMtpB && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f && max_k >= min_draft_len && ss.sam.slot_sam().size() >= 6) {
-                const chonk::SamDraft sdraft = ss.sam.propose(max_k, min_match);
-                if (sdraft.match_len >= min_match && sdraft.len >= min_draft_len) {
+                const chonk::SamDraft sdraft = ss.sam.propose_split(max_k, min_match, global_min_match);
+                const int chosen_min_match = sdraft.from_global ? global_min_match : min_match;
+                if (sdraft.match_len >= chosen_min_match && sdraft.len >= min_draft_len) {
                     if (ss.dflash_staged_taps > 0 &&
                         eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
                         eng_.dflash_flush_staged_taps(
@@ -1984,6 +1990,7 @@ public:
                     for (int j = 0; j < n_emit; ++j) {
                         if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                     }
+                    ss.observe_content_hint(tok_, emitted, n_emit);
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, K + 1);
                     if (eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos)) {
                         eng_.dflash_ingest_from_last_taps(sd.slot_id, n_emit, sd.kv_pos);
@@ -2222,9 +2229,12 @@ public:
                     if (ss.dflash_probe_rounds > 0) {
                         --ss.dflash_probe_rounds;
                         ss.dflash_probe_acc += n_acc;
-                        // Round 1 abort on clear low-acc prose (n_acc <= 1); Round 2 abort if 2-round sum <= 5!
-                        if ((ss.dflash_rounds_in_burst == 1 && n_acc <= 1) ||
-                            (ss.dflash_probe_rounds == 0 && ss.dflash_probe_acc <= 5)) {
+                        // Three-round probe: demote if cumulative accepted tokens stay <= probe limit.
+                        static const int probe_sum_limit = []() {
+                            const char* e = std::getenv("SPARK_HYBRID_PROBE_SUM");
+                            return e ? std::atoi(e) : 2;
+                        }();
+                        if (ss.dflash_probe_rounds == 0 && ss.dflash_probe_acc <= probe_sum_limit) {
                             demote_df = true;
                             ss.dflash_cooldown = 10;
                         }
@@ -2578,6 +2588,7 @@ public:
                 for (int j = 0; j < n_emit; ++j) {
                     if (emitted[j] == eos_id) { n_emit = j + 1; break; }
                 }
+                ss.observe_content_hint(tok_, emitted, n_emit);
                 if (dyn_mode == 1) {
                     int win_node = alt_won ? ((n_emit >= 2) ? 4 : 0) : (n_emit - 1);
                     const uint32_t tree_path = (alt_won && n_emit >= 2) ? (4u << 4) : 0u;
@@ -2596,12 +2607,29 @@ public:
                     ss.dflash_staged_taps += n_emit;
                     ss.dflash_pending_ingest = 0;
                     bool promote_df = false;
-                    if (ss.dflash_cooldown > 0) {
+                    static const int promote_min_acc = []() {
+                        const char* e = std::getenv("SPARK_HYBRID_PROMOTE_MIN_ACC");
+                        return e ? std::atoi(e) : 8;
+                    }();
+                    static const int promote_streak = []() {
+                        const char* e = std::getenv("SPARK_HYBRID_PROMOTE_STREAK");
+                        return e ? std::atoi(e) : 2;
+                    }();
+                    bool json_promote = ss.json_promote_pending;
+                    ss.json_promote_pending = false;
+                    if (ss.dflash_cooldown > 0 && !json_promote) {
                         --ss.dflash_cooldown;
                         ss.eagle_high_streak = 0;
-                    } else if (n_acc >= 6) {
+                    } else if (json_promote) {
                         promote_df = true;
                         ss.dflash_ema_acc = 5.5f;
+                        ss.eagle_high_streak = 0;
+                    } else if (n_acc >= promote_min_acc) {
+                        ++ss.eagle_high_streak;
+                        if (ss.eagle_high_streak >= promote_streak) {
+                            promote_df = true;
+                            ss.dflash_ema_acc = 5.5f;
+                        }
                     } else {
                         ss.eagle_high_streak = 0;
                     }
@@ -2615,7 +2643,7 @@ public:
                         ss.dflash_cur_block = eng_.dflash_block_size();
                         ss.eagle_high_streak = 0;
                         ss.dflash_low_streak = 0;
-                        ss.dflash_probe_rounds = 2;
+                        ss.dflash_probe_rounds = 3;
                         ss.dflash_probe_acc = 0;
                         ss.dflash_rounds_in_burst = 0;
                     }
@@ -3059,11 +3087,17 @@ public:
                 const bool eagle_active = (ss.use_mtp && eng_.options().load_mtp && mtp_depth_ >= 3);
                 static const int batched_sam_eagle_min_match = []() {
                     const char* e = std::getenv("SPARK_SAM_MIN_MATCH");
-                    return e ? std::max(2, std::atoi(e)) : 12;
+                    return e ? std::max(2, std::atoi(e)) : 8;
+                }();
+                static const int batched_sam_global_min_match = []() {
+                    const char* e = std::getenv("SPARK_SAM_GLOBAL_MIN_MATCH");
+                    return e ? std::max(2, std::atoi(e)) : 8;
                 }();
                 const int min_match = is_greedy ? (eagle_active ? batched_sam_eagle_min_match : 4) : 12;
-                const chonk::SamDraft sdraft = ss.sam.propose(target_k, min_match);
-                if (sdraft.match_len < min_match || sdraft.len < target_k) continue;
+                const int global_min_match = is_greedy ? (eagle_active ? batched_sam_global_min_match : 4) : 12;
+                const chonk::SamDraft sdraft = ss.sam.propose_split(target_k, min_match, global_min_match);
+                const int chosen_min_match = sdraft.from_global ? global_min_match : min_match;
+                if (sdraft.match_len < chosen_min_match || sdraft.len < target_k) continue;
                 const int len = target_k;
                 suffix_len[b] = len;
                 for (int k = 0; k < len; ++k) suffix_toks[b][k] = sdraft.tokens[k];
@@ -3375,12 +3409,38 @@ private:
         int last_snapped_len = 0;
         int chunk_initial_cached = 0;
         bool chunk_mtp_cache_valid = false;
+        bool think_ended = false;
+        bool content_hint_checked = false;
+        bool json_promote_pending = false;
+        std::string content_sniff;
         chonk::MtpAcceptanceEma mtp_accept_ema;
         int32_t sync_toks[chonk::NemoChonkEngine::kMaxVerifySlots] = {};
         std::vector<int32_t> processed_tokens;
         std::vector<int32_t> prompt_key; // cache key of a prompt with images (empty: the tokens are the key)
         chonk::HybridSuffixDrafter sam{chonk::SuffixAutomaton::kDefaultMaxTokens};
         std::mt19937_64 rng;
+
+        void observe_content_hint(const chonk::TekkenTokenizer& tok, const int32_t* emitted, int n_emit) {
+            if (content_hint_checked) return;
+            const int32_t think_end_tok = tok.special().think_end;
+            for (int j = 0; j < n_emit && !content_hint_checked; ++j) {
+                const int32_t tk = emitted[j];
+                if (!think_ended) {
+                    if (tk == think_end_tok) think_ended = true;
+                    continue;
+                }
+                if (tk == think_end_tok) continue;
+                const std::string piece = tok.decode(&tk, 1, true);
+                if (!piece.empty()) {
+                    content_sniff += piece;
+                    const size_t q = content_sniff.find_first_not_of(" \t\r\n");
+                    if (q != std::string::npos) {
+                        content_hint_checked = true;
+                        json_promote_pending = (content_sniff[q] == '[' || content_sniff[q] == '{');
+                    }
+                }
+            }
+        }
 
         void reset_fields() {
             active = false;
@@ -3392,14 +3452,14 @@ private:
             dflash_staged_taps = 0;
             static const bool df_start_on = []() {
                 const char* e = std::getenv("SPARK_HYBRID_START_DFLASH");
-                return !(e && std::atoi(e) == 0);
+                return e && std::atoi(e) != 0;
             }();
             dflash_cur_block = df_start_on ? 16 : 8;
             dflash_ema_acc = df_start_on ? 5.5f : 3.5f;
             prefer_dflash = df_start_on;
             eagle_high_streak = 0;
             dflash_low_streak = 0;
-            dflash_probe_rounds = df_start_on ? 2 : 0;
+            dflash_probe_rounds = df_start_on ? 3 : 0;
             dflash_probe_acc = 0;
             dflash_rounds_in_burst = 0;
             dflash_cooldown = 0;
@@ -3408,6 +3468,10 @@ private:
             last_snapped_len = 0;
             chunk_initial_cached = 0;
             chunk_mtp_cache_valid = false;
+            think_ended = false;
+            content_hint_checked = false;
+            json_promote_pending = false;
+            content_sniff.clear();
             mtp_accept_ema.reset();
             std::memset(sync_toks, 0, sizeof(sync_toks));
             processed_tokens.clear();

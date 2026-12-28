@@ -15,6 +15,7 @@ struct SamDraft {
     int len = 0;             // number of valid continuation tokens in `tokens[0 .. len-1]`
     int match_len = 0;       // longest suffix match length that produced this draft
     int32_t tokens[32] = {}; // proposed continuation token IDs
+    bool from_global = false;
 };
 
 // Online O(1)-amortized Suffix Automaton (SAM) over int32_t Tekken token IDs.
@@ -705,10 +706,15 @@ public:
     // Propose draft from whichever SAM (per-slot or global) yields the longer valid match
     // (per-slot wins on tie for maximum in-context accuracy).
     SamDraft propose(int max_draft = 31, int min_match_len = 3) const {
-        SamDraft best = slot_sam_.propose(max_draft, min_match_len);
+        return propose_split(max_draft, min_match_len, min_match_len);
+    }
+
+    SamDraft propose_split(int max_draft, int slot_min_match, int global_min_match) const {
+        SamDraft best = slot_sam_.propose(max_draft, slot_min_match);
         if (global_sam_) {
-            SamDraft g = global_sam_->propose_from_cursor(global_cursor_, max_draft, min_match_len);
+            SamDraft g = global_sam_->propose_from_cursor(global_cursor_, max_draft, global_min_match);
             if (g.len > 0 && (best.len == 0 || g.match_len > best.match_len)) {
+                g.from_global = true;
                 return g;
             }
         }

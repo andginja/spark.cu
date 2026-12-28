@@ -90,6 +90,7 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_NO_GLOBAL_SAM` | `0` | Set `1` (`--no-global-sam`) for strict isolated benchmarks |
 | `SPARK_BITPLANE_INPLACE` | `0` | Set `1` for lower VRAM (`~55 GiB` instead of `~76.4 GiB`) |
 | `SPARK_NO_VISION` / `SPARK_EXTRA_FLAGS` | `0` / *(empty)* | Disable Pixtral Vision / pass extra CLI flags verbatim |
+| `SPARK_MX_CHUNK_M` | `0` | Opt-in: chunk wide MXFP8 prefill GEMMs to this many rows (e.g. `4096`); off by default, stock A/B was neutral with slight NLL drift |
 
 ---
 

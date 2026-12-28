@@ -28,6 +28,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <unordered_map>
 
 namespace chonk {
@@ -827,6 +828,15 @@ inline void launch_rmsnorm_bf16_to_mxfp8_swiz(
 //                        CUBLAS_COMPUTE_32F, VEC32_UE8M0 block-32 scales,
 //                        CUBLASLT_POINTER_MODE_HOST alpha = 1.0f, beta = 0.0f)
 // ============================================================================
+// Opt-in MXFP8 prefill M-chunking (rows per GEMM chunk; 0 = disabled).
+static inline int mxfp8_chunk_m() {
+    static const int chunk = []() {
+        const char* e = std::getenv("SPARK_MX_CHUNK_M");
+        return e ? std::atoi(e) : 0;
+    }();
+    return chunk;
+}
+
 class CublasLtMxfp8Context {
 public:
     CublasLtMxfp8Context() = default;
@@ -1110,6 +1120,26 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (!reuse_x && chunk_m > 0 && M > chunk_m) {
+            if (!X_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, d_x_e4m3_buf,
+                    Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, false, nullptr, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
 
@@ -1157,6 +1187,25 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !X_bf16 || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (chunk_m > 0 && M > chunk_m) {
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_after_clamped_relu2_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, d_x_e4m3_buf,
+                    Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, clamp_scale, stream, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!ensure_x_sf_cap(eff_pad, K)) {
@@ -1198,6 +1247,25 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !X_bf16 || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (chunk_m > 0 && M > chunk_m) {
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_after_layernorm_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, ln_w, ln_b, eps,
+                    d_x_e4m3_buf, Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!ensure_x_sf_cap(eff_pad, K)) {
@@ -1240,6 +1308,25 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !X_bf16 || !Y_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (chunk_m > 0 && M > chunk_m) {
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_after_rmsnorm_to_bf16(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, norm_w, eps,
+                    d_x_e4m3_buf, Y_bf16 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
         if (!ensure_x_sf_cap(eff_pad, K)) {
@@ -1299,6 +1386,26 @@ public:
         const uint8_t* w_sf_preswiz = nullptr) {
 
         if (M <= 0 || !W_fp8 || (!W_sf_row && !w_sf_preswiz) || !Y_f32) return CUBLAS_STATUS_INVALID_VALUE;
+        const int chunk_m = mxfp8_chunk_m();
+        if (!reuse_x && chunk_m > 0 && M > chunk_m) {
+            if (!X_bf16) return CUBLAS_STATUS_INVALID_VALUE;
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                if (!can_run(sub_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
+            for (int off = 0; off < M; off += chunk_m) {
+                const int sub_M = std::min(chunk_m, M - off);
+                const int sub_pad = (sub_M + 15) & ~15;
+                cublasStatus_t st = gemm_mxfp8_to_f32(
+                    W_fp8, W_sf_row,
+                    X_bf16 + static_cast<size_t>(off) * K, d_x_e4m3_buf,
+                    Y_f32 + static_cast<size_t>(off) * N,
+                    sub_M, sub_pad, N, K, stream, false, nullptr, w_sf_preswiz);
+                if (st != CUBLAS_STATUS_SUCCESS) return st;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
         const int eff_pad = (M_pad >= M) ? M_pad : ((M + 15) & ~15);
         if (!can_run(eff_pad, N, K)) return CUBLAS_STATUS_NOT_SUPPORTED;
 
