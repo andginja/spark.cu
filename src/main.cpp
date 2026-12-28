@@ -1874,6 +1874,11 @@ public:
         const int B = static_cast<int>(active_slots.size());
         std::vector<chonk::BatchStepOutput> results(static_cast<size_t>(B));
         if (B <= 0) return results;
+        for (int b = 0; b < B; ++b) {
+            if (active_slots[b].force_close_think) {
+                slots_[active_slots[b].slot_id].think_ended = true;
+            }
+        }
 
         constexpr int kMaxB = chonk::NemoChonkEngine::kMaxBatchSlots;
         constexpr int kMaxMtpB = chonk::NemoChonkEngine::kMaxMtpBatchSlots;
@@ -2640,6 +2645,7 @@ public:
                     }
                     if (promote_df) {
                         ss.prefer_dflash = true;
+                        ss.dflash_cooldown = 0;
                         ss.dflash_cur_block = eng_.dflash_block_size();
                         ss.eagle_high_streak = 0;
                         ss.dflash_low_streak = 0;

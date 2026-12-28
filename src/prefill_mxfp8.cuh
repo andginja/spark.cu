@@ -828,11 +828,12 @@ inline void launch_rmsnorm_bf16_to_mxfp8_swiz(
 //                        CUBLAS_COMPUTE_32F, VEC32_UE8M0 block-32 scales,
 //                        CUBLASLT_POINTER_MODE_HOST alpha = 1.0f, beta = 0.0f)
 // ============================================================================
-// Opt-in MXFP8 prefill M-chunking (rows per GEMM chunk; 0 = disabled).
+// Opt-in MXFP8 prefill M-chunking (rows per GEMM chunk; aligned down to 16; 0 = disabled).
 static inline int mxfp8_chunk_m() {
     static const int chunk = []() {
         const char* e = std::getenv("SPARK_MX_CHUNK_M");
-        return e ? std::atoi(e) : 0;
+        const int raw = e ? std::atoi(e) : 0;
+        return raw >= 16 ? (raw & ~15) : 0;
     }();
     return chunk;
 }
