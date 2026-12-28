@@ -105,10 +105,10 @@ The FP8 KV pool uses ~5.8 KiB/token (~11.6 GiB per 2M tokens) and also holds pre
 |---|---:|---:|---:|---:|---:|
 | Single user / manual long-context | 2 / 2 | 1,048,576 | 3,145,728 | 3 | ~17.4 GiB |
 | Balanced 4-way | 4 / 4 | 1,048,576 | 6,291,456 | 6 | ~34.8 GiB |
-| 8-way 512K (SparkStack-style) | 8 / 8 | 524,288 | 5,242,880 | 10 | ~29.0 GiB |
+| 8-way 512K | 8 / 8 | 524,288 | 5,242,880 | 10 | ~29.0 GiB |
 | 8-way 256K | 8 / 8 | 262,144 | 3,145,728 | 12 | ~17.4 GiB |
 
-Start with the row matching your expected concurrent long-context workload; lower `SPARK_MAX_BATCH` or `SPARK_MAX_SEQ` if unified memory is tight, or set `SPARK_BITPLANE_INPLACE=1` to free VRAM. SparkStack maps these to `SPARK_CU_MAX_BATCH`, `SPARK_CU_MAX_SEQ`, and `SPARK_CU_KV_TOKENS`.
+Start with the row matching your expected concurrent long-context workload; lower `SPARK_MAX_BATCH` or `SPARK_MAX_SEQ` if unified memory is tight, or set `SPARK_BITPLANE_INPLACE=1` to free VRAM.
 
 ---
 
