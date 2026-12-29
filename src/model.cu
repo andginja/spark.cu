@@ -6156,6 +6156,7 @@ void NemoChonkEngine::reset_slot(int slot, bool sync) {
         dflash_cache_slot_ = -1;
         dflash_cache_ctx_len_ = 0;
     }
+    dflash_batch_reset_slot(slot);
     for (int32_t pid : slot_pages_[slot]) release_kv_page(pid);
     slot_pages_[slot].clear();
     if (used_kv_pages_.load(std::memory_order_relaxed) == 0 && total_kv_pages_ > 0) {
@@ -6813,6 +6814,13 @@ int NemoChonkEngine::try_restore_prefix_snapshot_for_slot(
     ps.last_used_tick = ++prefix_lru_tick_;
     last_restored_slot_ = best_pslot;
     protected_prefix_slot_ = best_pslot;
+    // Prefix restore replaces this slot's KV pages/GDP state/hidden/taps; any
+    // single-slot or per-slot batched DFlash KV state from the old request is stale.
+    if (dflash_cache_slot_ == slot) {
+        dflash_cache_slot_ = -1;
+        dflash_cache_ctx_len_ = 0;
+    }
+    dflash_batch_reset_slot(slot);
 
     // Release any previous pages on this slot and share snapshot's ref-counted KV pages (0-copy!)
     for (int32_t pid : slot_pages_[slot]) release_kv_page(pid);
@@ -17097,7 +17105,7 @@ void NemoChonkEngine::load_dflash2(const std::string& dir) {
             if (find_num("intermediate_size", dv) && dv >= 1024)         dflash_w_.inter_dim = static_cast<int>(dv);
             if (find_num("num_attention_heads", dv) && dv >= 1)          dflash_w_.n_q_heads = static_cast<int>(dv);
             if (find_num("num_key_value_heads", dv) && dv >= 1)          dflash_w_.n_kv_heads = static_cast<int>(dv);
-            if (find_num("head_dim", dv) && dv >= 32)                    dflash_w_.head_dim = static_cast<int>(dv);
+            if (find_num("head_dim", dv) && dv > 0.0)                    dflash_w_.head_dim = static_cast<int>(dv);
             if (find_num("conv_kernel_size", dv) && dv >= 1 && dv <= 8)  dflash_w_.conv_kernel = static_cast<int>(dv);
             if (find_num("conv_group_size", dv) && dv >= 1)              dflash_w_.conv_group = static_cast<int>(dv);
             if (find_num("block_size", dv) && dv >= 2 && dv <= 16)       dflash_w_.block_size = static_cast<int>(dv);
@@ -17142,6 +17150,10 @@ void NemoChonkEngine::load_dflash2(const std::string& dir) {
                 }
             }
         }
+    }
+    if (dflash_w_.head_dim != 128) {
+        throw std::runtime_error("DFlash2 requires head_dim==128 (config has head_dim=" +
+                                 std::to_string(dflash_w_.head_dim) + ")");
     }
     if (!saw_no_rope && !dflash_w_.tap_by_ckpt_idx) {
         no_rope_mask = (1u << 4);
@@ -17477,6 +17489,84 @@ void NemoChonkEngine::dflash_flush_staged_taps(int slot, int n_staged, int pos_s
     const size_t row_elems = static_cast<size_t>(5) * dflash_w_.dim;
     dflash_ingest_taps_on_stream(d_dflash_taps_ + static_cast<size_t>(kMaxVerifySlots) * row_elems, n_staged, pos_start, nullptr);
     dflash_cache_ctx_len_ = pos_start + n_staged;
+}
+
+void NemoChonkEngine::dflash_batch_ingest_slot_taps_chunked(
+    int slot, const __nv_bfloat16* d_taps, int n_tokens, int pos_start) {
+    if (!dflash_w_.loaded || !dflash_batch_enabled() || n_tokens <= 0) return;
+    if (slot < 0 || slot >= kMaxDflashBatchSlots) return;
+    if (pos_start < 0 || pos_start + n_tokens > dflash_max_ctx_) return;
+    ensure_dflash_batch_allocated();
+    if (!dflash_batch_alloc_) return;
+    const size_t row_elems = static_cast<size_t>(5) * dflash_w_.dim;
+    for (int off = 0; off < n_tokens; off += kMaxDflashBatchM) {
+        const int chunk = std::min(kMaxDflashBatchM, n_tokens - off);
+        ensure_scratch(chunk);
+        dflash_batch_ingest_slot_taps_on_stream(
+            slot, d_taps + static_cast<size_t>(off) * row_elems, chunk, pos_start + off);
+    }
+    if (dflash_batch_ctx_len_[slot] != pos_start) {
+        dflash_batch_ctx_start_[slot] = pos_start;
+    }
+    dflash_batch_ctx_len_[slot] = pos_start + n_tokens;
+    dflash_batch_prefill_seeded_[slot] = true;
+}
+
+void NemoChonkEngine::dflash_flush_staged_taps_to_batch(int slot, int n_staged, int pos_start) {
+    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_staged <= 0 ||
+        kMaxVerifySlots + n_staged > dflash_tap_cap_) return;
+    if (pos_start < 0 || pos_start + n_staged > dflash_max_ctx_) return;
+    if (dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == pos_start) {
+        dflash_flush_staged_taps(slot, n_staged, pos_start);
+        return;
+    }
+    const size_t row_elems = static_cast<size_t>(5) * dflash_w_.dim;
+    dflash_batch_ingest_slot_taps_chunked(
+        slot, d_dflash_taps_ + static_cast<size_t>(kMaxVerifySlots) * row_elems, n_staged, pos_start);
+    if (dflash_cache_slot_ == slot) {
+        dflash_cache_slot_ = -1;
+        dflash_cache_ctx_len_ = 0;
+    }
+}
+
+void NemoChonkEngine::dflash_ingest_from_last_taps_to_batch(int slot, int n_tokens, int pos_start) {
+    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_tokens <= 0 || n_tokens > dflash_tap_cap_) return;
+    if (pos_start < 0 || pos_start + n_tokens > dflash_max_ctx_) return;
+    if (dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == pos_start) {
+        dflash_ingest_taps_on_stream(d_dflash_taps_, n_tokens, pos_start, nullptr);
+        dflash_cache_ctx_len_ = pos_start + n_tokens;
+        return;
+    }
+    dflash_batch_ingest_slot_taps_chunked(slot, d_dflash_taps_, n_tokens, pos_start);
+    if (dflash_cache_slot_ == slot) {
+        dflash_cache_slot_ = -1;
+        dflash_cache_ctx_len_ = 0;
+    }
+}
+
+void NemoChonkEngine::dflash_ingest_batch_pending_to_single(int slot, int n_tokens, int pos_start) {
+    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_tokens <= 0) return;
+    if (slot >= kMaxDflashBatchSlots || n_tokens > kDflashBatchTapStride) return;
+    if (n_tokens > dflash_tap_cap_) return;
+    if (!dflash_batch_alloc_ || d_slot_dflash_taps_ == nullptr) return;
+    if (pos_start < 0 || pos_start + n_tokens > dflash_max_ctx_) return;
+    const size_t row_elems = static_cast<size_t>(5) * dflash_w_.dim;
+    const __nv_bfloat16* slot_taps =
+        d_slot_dflash_taps_ + static_cast<size_t>(slot) * kDflashBatchTapStride * row_elems;
+    CHONK_CUDA_CHECK(cudaMemcpyAsync(
+        d_dflash_taps_, slot_taps,
+        static_cast<size_t>(n_tokens) * row_elems * sizeof(__nv_bfloat16),
+        cudaMemcpyDeviceToDevice, stream_));
+    if (dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == pos_start) {
+        dflash_ingest_taps_on_stream(d_dflash_taps_, n_tokens, pos_start, nullptr);
+        dflash_cache_ctx_len_ = pos_start + n_tokens;
+        return;
+    }
+    dflash_batch_ingest_slot_taps_chunked(slot, d_dflash_taps_, n_tokens, pos_start);
+    if (dflash_cache_slot_ == slot) {
+        dflash_cache_slot_ = -1;
+        dflash_cache_ctx_len_ = 0;
+    }
 }
 
 void NemoChonkEngine::step_dflash_draft_c1(
@@ -18000,6 +18090,7 @@ void NemoChonkEngine::free_dflash_batch() {
         dflash_batch_layer_cap_[l] = 0;
     }
     f(d_slot_dflash_taps_);
+    f(d_dflash_batch_conf_);
     f(d_dflash_batch_h_);
     f(d_dflash_batch_xn_);
     f(d_dflash_batch_xc_);
@@ -18104,6 +18195,7 @@ void NemoChonkEngine::ensure_dflash_batch_allocated() {
     d_dflash_batch_ctx_starts_ = static_cast<int32_t*>(gpu_alloc(kMaxDflashBatchSlots * sizeof(int32_t)));
     d_dflash_batch_ingest_pos_ = static_cast<int32_t*>(gpu_alloc(kMaxDflashBatchSlots * sizeof(int32_t)));
     d_dflash_batch_sync_lens_  = static_cast<int32_t*>(gpu_alloc(kMaxDflashBatchSlots * sizeof(int32_t)));
+    d_dflash_batch_conf_       = static_cast<DFlashConfOut*>(gpu_alloc(kMaxDflashBatchSlots * sizeof(DFlashConfOut)));
     CHONK_CUDA_CHECK(cudaMalloc(&d_dflash_batch_sample_params_, kMaxDflashBatchSlots * sizeof(DFlashSampleParamsGpu)));
 
     for (int s = 0; s < kMaxDflashBatchSlots; ++s) {
@@ -18451,7 +18543,7 @@ void NemoChonkEngine::step_dflash_batch(
             d_dflash_batch_out_toks_, d_dflash_batch_probs_,
             B, M_per, dflash_w_.selector_rank,
             static_cast<const DFlashSampleParamsGpu*>(d_dflash_batch_sample_params_),
-            d_token_ids_, stream_);
+            d_token_ids_, d_dflash_batch_conf_, stream_);
 
         // 5. Full 40-Block Batched Trunk Verify (M = B * blk <= 32, captures 5-taps into d_dflash_taps_!)
         dflash_capture_taps_ = true;
@@ -18539,6 +18631,12 @@ void NemoChonkEngine::step_dflash_batch(
     int32_t h_out_target[kMaxDflashBatchM] = {};
     CHONK_CUDA_CHECK(cudaMemcpyAsync(h_out_verify, d_token_ids_, M * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
     CHONK_CUDA_CHECK(cudaMemcpyAsync(h_out_target, d_batch_target_toks_, M * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+    if (d_dflash_batch_conf_ != nullptr) {
+        for (int b = 0; b < B; ++b) {
+            CHONK_CUDA_CHECK(cudaMemcpyAsync(
+                &out[b].conf, d_dflash_batch_conf_ + b, sizeof(DFlashConfOut), cudaMemcpyDeviceToHost, stream_));
+        }
+    }
     if (need_sample) {
         for (int b = 0; b < B; ++b) {
             if (out[b].out_df_cand_ids != nullptr && out[b].out_df_cand_probs != nullptr) {

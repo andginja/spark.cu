@@ -1327,6 +1327,8 @@ public:
             bool prompt_ascii = prompt_allows_shortlist(tok_, prompt_ids);
             ss.allow_shortlist = prompt_ascii;
             ss.dflash_pending_ingest = 0;
+            ss.dflash_staged_taps = 0;
+            ss.dflash_pending_batch = false;
             eng_.update_slot_draft_context(slot_id, prompt_ids.data(), T_full);
             eng_.update_slot_draft_context(slot_id, &first_tok, 1);
 
@@ -1584,6 +1586,8 @@ public:
                     bool prompt_ascii = prompt_allows_shortlist(tok_, pids);
                     ss.allow_shortlist = prompt_ascii;
                     ss.dflash_pending_ingest = 0;
+                    ss.dflash_staged_taps = 0;
+                    ss.dflash_pending_batch = false;
                     eng_.update_slot_draft_context(s, pids.data(), static_cast<int>(pids.size()));
                     eng_.update_slot_draft_context(s, &first_tok, 1);
                     // Wave 5E (Specialist 5): Fix Prompt-Blind MTP in prefill_batch()!
@@ -1798,6 +1802,8 @@ public:
             bool prompt_ascii = prompt_allows_shortlist(tok_, eff_ids);
             ss.allow_shortlist = prompt_ascii;
             ss.dflash_pending_ingest = 0;
+            ss.dflash_staged_taps = 0;
+            ss.dflash_pending_batch = false;
             eng_.update_slot_draft_context(slot_id, eff_ids.data(), static_cast<int>(eff_ids.size()));
             eng_.update_slot_draft_context(slot_id, &first_tok, 1);
 
@@ -1917,6 +1923,25 @@ public:
         for (int b = 0; b < B; ++b) {
             if (active_slots[b].force_close_think) {
                 slots_[active_slots[b].slot_id].content_hint.mark_forced_think_close();
+            }
+        }
+
+        // Batched DFlash keeps pending taps in the per-slot batch pool; when the decode batch
+        // collapses to C1, migrate them into the single-slot DFlash cache (and mirror the batch
+        // cache) so C1/DynMorph never interprets batch taps as single-slot T_sync taps.
+        if (B == 1 && eng_.dflash_loaded()) {
+            const auto& sd0 = active_slots[0];
+            auto& ss0 = slots_[sd0.slot_id];
+            if (ss0.dflash_pending_batch) {
+                if (ss0.dflash_pending_ingest > 0) {
+                    const int pending = ss0.dflash_pending_ingest;
+                    const int staged = ss0.dflash_staged_taps;
+                    eng_.dflash_ingest_batch_pending_to_single(
+                        sd0.slot_id, pending, sd0.kv_pos - pending - staged);
+                }
+                ss0.dflash_pending_ingest = 0;
+                ss0.dflash_staged_taps = 0;
+                ss0.dflash_pending_batch = false;
             }
         }
 
@@ -2053,6 +2078,7 @@ public:
                         eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
                         ss.dflash_staged_taps += n_emit;
                         ss.dflash_pending_ingest = 0;
+                        ss.dflash_pending_batch = false;
                         if (ss.dflash_staged_taps >= 512) {
                             eng_.dflash_flush_staged_taps(
                                 sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + n_emit - ss.dflash_staged_taps);
@@ -2467,6 +2493,7 @@ public:
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, df_B);
                 }
                 ss.dflash_pending_ingest = n_emit;
+                ss.dflash_pending_batch = false;
                 static const int probe_sum_limit = env_int("SPARK_HYBRID_PROBE_SUM", 2);
                 if (v11_df_router || v12_evict || v12_multistem) {
                     if (hybrid_dflash || (v12_multistem && ss.use_mtp && eng_.options().load_mtp)) {
@@ -2491,6 +2518,7 @@ public:
                         eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
                         ss.dflash_staged_taps += n_emit;
                         ss.dflash_pending_ingest = 0;
+                        ss.dflash_pending_batch = false;
                     } else if (!hybrid_dflash) {
                         if (used_eagle_alt_now) {
                             ss.n_sync = n_emit;
@@ -2540,6 +2568,7 @@ public:
                             eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
                             ss.dflash_staged_taps += n_emit;
                             ss.dflash_pending_ingest = 0;
+                            ss.dflash_pending_batch = false;
                             ss.prefer_dflash = false;
                             ss.dflash_json_burst = false;
                             // V11 Surgeon L: EAGLE-3 mtp_dsa_state_ is 100% NoPE -> NEVER reset ss.mtp_pos!
@@ -2844,6 +2873,7 @@ public:
                     eng_.dflash_stage_last_taps(sd.slot_id, ss.dflash_pending_ingest, ss.dflash_staged_taps);
                     ss.dflash_staged_taps += ss.dflash_pending_ingest;
                     ss.dflash_pending_ingest = 0;
+                    ss.dflash_pending_batch = false;
                 }
                 int dyn_mode = 0;
                 int m_ver = 5;
@@ -2914,6 +2944,7 @@ public:
                     eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps, alt_r);
                     ss.dflash_staged_taps += n_emit;
                     ss.dflash_pending_ingest = 0;
+                    ss.dflash_pending_batch = false;
                     static const bool v11_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
                     static const int promote_min_acc = env_int("SPARK_HYBRID_PROMOTE_MIN_ACC", 8);
                     static const int promote_streak = env_int("SPARK_HYBRID_PROMOTE_STREAK", 2);
@@ -3253,6 +3284,10 @@ public:
         //   0.0000 KL lossless for BOTH T=0 greedy AND T>0 Leviathan rejection sampling!
         // ====================================================================
         if (B >= 2 && B <= chonk::NemoChonkEngine::kMaxDflashBatchSlots && eng_.dflash_batch_enabled()) {
+            static const bool v11_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
+            static const bool df_fixed_block = env_bool("SPARK_DFLASH_FIXED_BLOCK", false);
+            static const bool df_hybrid_env = env_bool("SPARK_HYBRID_DFLASH", true);
+            static const bool df_multistem_v12 = env_bool("SPARK_V12_MULTISTEM_TREE", false);
             const int df_blk = eng_.dflash_batch_block_size(B);
             const int df_K   = df_blk - 1;
             const int df_max_ctx = eng_.dflash_batch_max_ctx();
@@ -3263,6 +3298,18 @@ public:
                     sd.kv_pos + df_blk >= eng_.options().max_seq_len ||
                     sd.kv_pos >= df_max_ctx ||
                     df_blk > eng_.gdp_rollback_capacity(sd.slot_id)) {
+                    can_batch_dflash = false;
+                    break;
+                }
+                const auto& ss = slots_[sd.slot_id];
+                const int df_state_pos = sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps;
+                const bool has_single_state = ss.dflash_staged_taps > 0 ||
+                    (ss.dflash_pending_ingest > 0 && !ss.dflash_pending_batch);
+                // Gate batched DFlash on slot state readiness: single-slot taps must either be
+                // aligned with the single-slot cache (dflash_slot_ready) or be migratable into
+                // the per-slot batch cache before the batched step runs.
+                if (has_single_state && (df_state_pos < 0 || df_state_pos + ss.dflash_pending_ingest +
+                                         ss.dflash_staged_taps > df_max_ctx)) {
                     can_batch_dflash = false;
                 }
             }
@@ -3291,8 +3338,27 @@ public:
                     const auto& sd = active_slots[b];
                     auto& ss = slots_[sd.slot_id];
                     slot_arr[b] = sd.slot_id;
+                    // Flush/migrate any single-slot staged taps or C1 pending taps before the
+                    // batched step so they are never discarded by the pending=n_emit overwrite.
+                    if (ss.dflash_staged_taps > 0) {
+                        const int staged = ss.dflash_staged_taps;
+                        const int staged_pos = sd.kv_pos - ss.dflash_pending_ingest - staged;
+                        if (eng_.dflash_slot_ready(sd.slot_id, staged_pos)) {
+                            eng_.dflash_flush_staged_taps(sd.slot_id, staged, staged_pos);
+                        } else {
+                            eng_.dflash_flush_staged_taps_to_batch(sd.slot_id, staged, staged_pos);
+                        }
+                        ss.dflash_staged_taps = 0;
+                    }
+                    if (ss.dflash_pending_ingest > 0 && !ss.dflash_pending_batch) {
+                        const int pending_single = ss.dflash_pending_ingest;
+                        eng_.dflash_ingest_from_last_taps_to_batch(
+                            sd.slot_id, pending_single, sd.kv_pos - pending_single);
+                        ss.dflash_pending_ingest = 0;
+                    }
                     // Guard against cross-request stale KV on a reused slot whose first step wasn't prefill-seeded!
                     if (sd.generated_tokens <= 1 && ss.dflash_pending_ingest == 0 &&
+                        ss.dflash_staged_taps == 0 &&
                         !eng_.dflash_batch_slot_prefill_seeded(sd.slot_id)) {
                         eng_.dflash_batch_reset_slot(sd.slot_id);
                     }
@@ -3314,7 +3380,10 @@ public:
                     }
                 }
 
+                const auto dfb_t0 = std::chrono::steady_clock::now();
                 eng_.step_dflash_batch(B, df_blk, slot_arr, df_in, df_out);
+                const float df_round_ms = std::chrono::duration<float, std::milli>(
+                    std::chrono::steady_clock::now() - dfb_t0).count();
 
                 int cgb_acc[kMaxDfB]  = {};
                 int cgb_mver[kMaxDfB] = {};
@@ -3369,7 +3438,11 @@ public:
                     ss.observe_content_hint(tok_, emitted, n_emit);
                     cgb_acc[b]  = n_emit - 1;
                     cgb_mver[b] = df_blk;
+                    const int prev_n_sync = ss.n_sync;
+                    // Keep EAGLE MTP positions consistent with the trunk KV span consumed by this round.
+                    if (prev_n_sync > 0) ss.mtp_pos += prev_n_sync;
                     ss.dflash_pending_ingest = n_emit;
+                    ss.dflash_pending_batch  = true;
                     ss.dflash_staged_taps    = 0;
                     for (int i = 0; i < n_emit; ++i) {
                         ss.processed_tokens.push_back(df_out[b].verify_toks[i]);
@@ -3379,6 +3452,32 @@ public:
                     eng_.update_slot_draft_context(sd.slot_id, emitted, n_emit);
                     ss.n_sync = n_emit;
                     ss.last_hidden_row = n_emit - 1;
+                    static const int batch_probe_sum_limit = env_int("SPARK_HYBRID_PROBE_SUM", 2);
+                    if (v11_df_router || ss.hybrid_ctrl.evict_prose_enabled || df_multistem_v12) {
+                        const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
+                                                    mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
+                                                    sd.sampling.temperature <= 0.0f &&
+                                                    eng_.options().spec_tree_nodes == 0 &&
+                                                    !eng_.options().mtp_while &&
+                                                    eng_.options().max_mtp_depth < 2);
+                        if (hybrid_dflash || (df_multistem_v12 && ss.use_mtp && eng_.options().load_mtp)) {
+                            ss.n_sync = n_emit;
+                            for (int i = 0; i < n_emit; ++i) ss.sync_toks[i] = emitted[i];
+                        }
+                        ss.sync_to_hybrid_ctrl();
+                        ss.hybrid_ctrl.df_B_cfg = eng_.dflash_block_size();
+                        ss.hybrid_ctrl.evict_cfg.max_b = eng_.dflash_block_size();
+                        ss.hybrid_ctrl.multistem_tree_enabled = df_multistem_v12;
+                        ss.hybrid_ctrl.fixed_block = df_fixed_block;
+                        ss.hybrid_ctrl.hybrid_dflash = hybrid_dflash;
+                        ss.hybrid_ctrl.probe_sum_limit = batch_probe_sum_limit;
+                        const auto& df_conf = df_out[b].conf;
+                        ss.hybrid_ctrl.on_dflash_round(
+                            n_acc, df_blk,
+                            df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15,
+                            df_conf.top1_probs, df_conf.valid_len, df_round_ms);
+                        ss.sync_from_hybrid_ctrl();
+                    }
 
                     chonk::BatchStepOutput bo;
                     bo.slot_id          = sd.slot_id;
@@ -3414,6 +3513,7 @@ public:
                     ss.mtp_accept_ema.reset();
                     ss.dflash_pending_ingest = 0;
                     ss.dflash_staged_taps = 0;
+                    ss.dflash_pending_batch = false;
                     ss.mtp_pos = 0;
                     ss.n_sync = 1;
                     ss.sync_toks[0] = sd.last_token;
@@ -3464,6 +3564,7 @@ public:
                     eng_.dflash_ingest_from_last_taps(
                         sd0.slot_id, ss0.dflash_pending_ingest, sd0.kv_pos - ss0.dflash_pending_ingest);
                     ss0.dflash_pending_ingest = 0;
+                    ss0.dflash_pending_batch = false;
                 }
             }
             eng_.step_m1_batch(B, slot_arr, tok_ids, kv_pos, bias_tok, bias_val, argmax_out,
@@ -3499,6 +3600,7 @@ public:
                         }
                     } else {
                         ss.dflash_pending_ingest = 1;
+                        ss.dflash_pending_batch = false;
                     }
                 }
                 // Keep MTP alive on ALL slots! step_m1_batch updated d_slot_verify_hidden_[slot, 0],
@@ -3877,6 +3979,7 @@ private:
         int peagle3_ctx_len = 0;
         int dflash_pending_ingest = 0;
         int dflash_staged_taps = 0;
+        bool dflash_pending_batch = false; // pending taps live in the per-slot batch pool
         int dflash_cur_block = 8;
         float dflash_ema_acc = 4.0f;
         float eagle_ema_acc = 2.5f;
@@ -3951,6 +4054,7 @@ private:
             peagle3_ctx_len = 0;
             dflash_pending_ingest = 0;
             dflash_staged_taps = 0;
+            dflash_pending_batch = false;
             static const bool v11_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
             static const bool df_start_on = env_bool("SPARK_HYBRID_START_DFLASH", false);
             hybrid_ctrl.configure_from_env(16);

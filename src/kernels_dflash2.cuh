@@ -485,7 +485,8 @@ __global__ void __launch_bounds__(128, 6) dflash_ctx_kv_norm_rope_store_kernel(
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int d = threadIdx.x;
-    if (h >= n_kv_heads || t >= N || d >= head_dim) return;
+    // Block-uniform early exit only; d >= head_dim must still join every barrier/shuffle.
+    if (h >= n_kv_heads || t >= N) return;
 
     const int kv_dim = n_kv_heads * head_dim;
     const int pos = (d_pos_start ? *d_pos_start : pos_start_imm) + pos_delta + t;
@@ -496,8 +497,9 @@ __global__ void __launch_bounds__(128, 6) dflash_ctx_kv_norm_rope_store_kernel(
     if (slot < 0 || slot >= cache_cap) return;
 
     const __nv_bfloat16* row = kv_in + static_cast<size_t>(t) * (2 * kv_dim);
-    const float k_raw = __bfloat162float(row[h * head_dim + d]);
-    const __nv_bfloat16 v_raw = row[kv_dim + h * head_dim + d];
+    const bool valid_d = (d < head_dim);
+    const float k_raw = valid_d ? __bfloat162float(row[h * head_dim + d]) : 0.0f;
+    const __nv_bfloat16 v_raw = valid_d ? row[kv_dim + h * head_dim + d] : __float2bfloat16(0.0f);
 
     // RMSNorm across head_dim=128 (4 warps)
     float ss = k_raw * k_raw;
@@ -518,11 +520,11 @@ __global__ void __launch_bounds__(128, 6) dflash_ctx_kv_norm_rope_store_kernel(
     }
     __syncthreads();
 
-    const float kn = k_raw * s_w[0] * __bfloat162float(__ldg(k_norm + d));
+    const float kn = valid_d ? (k_raw * s_w[0] * __bfloat162float(__ldg(k_norm + d))) : 0.0f;
     float k_final = kn;
     if (use_rope) {
         const int half = head_dim >> 1;
-        s_k[d] = kn;
+        if (valid_d) s_k[d] = kn;
         if (d < half) {
             const float freq = powf(theta, -2.0f * static_cast<float>(d) / static_cast<float>(head_dim));
             float s, c;
@@ -531,17 +533,21 @@ __global__ void __launch_bounds__(128, 6) dflash_ctx_kv_norm_rope_store_kernel(
             s_sc[d] = make_float2(s, c);
         }
         __syncthreads();
-        const int i = (d < half) ? d : (d - half);
-        const float2 sc = s_sc[i];
-        if (d < half) {
-            k_final = fmaf(kn, sc.y, -s_k[d + half] * sc.x);
-        } else {
-            k_final = fmaf(kn, sc.y,  s_k[i] * sc.x);
+        if (valid_d) {
+            const int i = (d < half) ? d : (d - half);
+            const float2 sc = s_sc[i];
+            if (d < half) {
+                k_final = fmaf(kn, sc.y, -s_k[d + half] * sc.x);
+            } else {
+                k_final = fmaf(kn, sc.y,  s_k[i] * sc.x);
+            }
         }
     }
 
-    k_cache[static_cast<size_t>(slot) * kv_dim + h * head_dim + d] = __float2bfloat16(k_final);
-    v_cache[static_cast<size_t>(slot) * kv_dim + h * head_dim + d] = v_raw;
+    if (valid_d) {
+        k_cache[static_cast<size_t>(slot) * kv_dim + h * head_dim + d] = __float2bfloat16(k_final);
+        v_cache[static_cast<size_t>(slot) * kv_dim + h * head_dim + d] = v_raw;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -684,7 +690,8 @@ __global__ void __launch_bounds__(128, 6) dflash_noise_qkv_norm_rope_kernel(
     const int blk_h = blockIdx.x;
     const int b = blockIdx.y;
     const int d = threadIdx.x;
-    if (b >= B || d >= head_dim) return;
+    // Block-uniform early exit only; d >= head_dim must still join every barrier/shuffle.
+    if (b >= B) return;
 
     const int q_dim = n_q_heads * head_dim;
     const int kv_dim = n_kv_heads * head_dim;
@@ -694,8 +701,11 @@ __global__ void __launch_bounds__(128, 6) dflash_noise_qkv_norm_rope_kernel(
     const __nv_bfloat16* row = qkv_in + static_cast<size_t>(b) * stride;
     const bool is_q = (blk_h < n_q_heads);
     const int h = is_q ? blk_h : (blk_h - n_q_heads);
+    const bool valid_d = (d < head_dim);
 
-    const float raw = __bfloat162float(is_q ? row[h * head_dim + d] : row[q_dim + h * head_dim + d]);
+    const float raw = valid_d
+        ? __bfloat162float(is_q ? row[h * head_dim + d] : row[q_dim + h * head_dim + d])
+        : 0.0f;
     const __nv_bfloat16* norm_w = is_q ? q_norm : k_norm;
 
     float ss = raw * raw;
@@ -716,11 +726,11 @@ __global__ void __launch_bounds__(128, 6) dflash_noise_qkv_norm_rope_kernel(
     }
     __syncthreads();
 
-    const float xn = raw * s_w[0] * __bfloat162float(__ldg(norm_w + d));
+    const float xn = valid_d ? (raw * s_w[0] * __bfloat162float(__ldg(norm_w + d))) : 0.0f;
     float x_final = xn;
     if (use_rope) {
         const int half = head_dim >> 1;
-        s_x[d] = xn;
+        if (valid_d) s_x[d] = xn;
         if (d < half) {
             const float freq = powf(theta, -2.0f * static_cast<float>(d) / static_cast<float>(head_dim));
             float s, c;
@@ -729,20 +739,24 @@ __global__ void __launch_bounds__(128, 6) dflash_noise_qkv_norm_rope_kernel(
             s_sc[d] = make_float2(s, c);
         }
         __syncthreads();
-        const int i = (d < half) ? d : (d - half);
-        const float2 sc = s_sc[i];
-        if (d < half) {
-            x_final = fmaf(xn, sc.y, -s_x[d + half] * sc.x);
-        } else {
-            x_final = fmaf(xn, sc.y,  s_x[i] * sc.x);
+        if (valid_d) {
+            const int i = (d < half) ? d : (d - half);
+            const float2 sc = s_sc[i];
+            if (d < half) {
+                x_final = fmaf(xn, sc.y, -s_x[d + half] * sc.x);
+            } else {
+                x_final = fmaf(xn, sc.y,  s_x[i] * sc.x);
+            }
         }
     }
 
-    if (is_q) {
-        q_out[static_cast<size_t>(b) * q_dim + h * head_dim + d] = __float2bfloat16(x_final);
-    } else {
-        k_out[static_cast<size_t>(b) * kv_dim + h * head_dim + d] = __float2bfloat16(x_final);
-        v_out[static_cast<size_t>(b) * kv_dim + h * head_dim + d] = row[q_dim + kv_dim + h * head_dim + d];
+    if (valid_d) {
+        if (is_q) {
+            q_out[static_cast<size_t>(b) * q_dim + h * head_dim + d] = __float2bfloat16(x_final);
+        } else {
+            k_out[static_cast<size_t>(b) * kv_dim + h * head_dim + d] = __float2bfloat16(x_final);
+            v_out[static_cast<size_t>(b) * kv_dim + h * head_dim + d] = row[q_dim + kv_dim + h * head_dim + d];
+        }
     }
 }
 
@@ -4366,7 +4380,8 @@ __global__ void __launch_bounds__(128, 6) dflash_noise_qkv_norm_rope_batch_kerne
     const int local_t = static_cast<int>(blockIdx.y);
     const int b       = static_cast<int>(blockIdx.z);
     const int d       = static_cast<int>(threadIdx.x);
-    if (b >= B || local_t >= blk || d >= head_dim) return;
+    // Block-uniform early exit only; d >= head_dim must still join every barrier/shuffle.
+    if (b >= B || local_t >= blk) return;
 
     const int q_dim  = n_q_heads * head_dim;
     const int kv_dim = n_kv_heads * head_dim;
@@ -4377,8 +4392,11 @@ __global__ void __launch_bounds__(128, 6) dflash_noise_qkv_norm_rope_batch_kerne
     const __nv_bfloat16* row = qkv_in + static_cast<size_t>(flat_row) * stride;
     const bool is_q = (blk_h < n_q_heads);
     const int h = is_q ? blk_h : (blk_h - n_q_heads);
+    const bool valid_d = (d < head_dim);
 
-    const float raw = __bfloat162float(is_q ? row[h * head_dim + d] : row[q_dim + h * head_dim + d]);
+    const float raw = valid_d
+        ? __bfloat162float(is_q ? row[h * head_dim + d] : row[q_dim + h * head_dim + d])
+        : 0.0f;
     const __nv_bfloat16* norm_w = is_q ? q_norm : k_norm;
 
     float ss = raw * raw;
@@ -4401,11 +4419,11 @@ __global__ void __launch_bounds__(128, 6) dflash_noise_qkv_norm_rope_batch_kerne
     }
     __syncthreads();
 
-    const float xn = raw * s_w[0] * __bfloat162float(__ldg(norm_w + d));
+    const float xn = valid_d ? (raw * s_w[0] * __bfloat162float(__ldg(norm_w + d))) : 0.0f;
     float x_final = xn;
     if (use_rope) {
         const int half = head_dim >> 1;
-        s_x[d] = xn;
+        if (valid_d) s_x[d] = xn;
         if (d < half) {
             const float freq = powf(theta, -2.0f * static_cast<float>(d) / static_cast<float>(head_dim));
             float s, c;
@@ -4413,20 +4431,24 @@ __global__ void __launch_bounds__(128, 6) dflash_noise_qkv_norm_rope_batch_kerne
             s_sc[d] = make_float2(s, c);
         }
         __syncthreads();
-        const int i = (d < half) ? d : (d - half);
-        const float2 sc = s_sc[i];
-        if (d < half) {
-            x_final = fmaf(xn, sc.y, -s_x[d + half] * sc.x);
-        } else {
-            x_final = fmaf(xn, sc.y,  s_x[i] * sc.x);
+        if (valid_d) {
+            const int i = (d < half) ? d : (d - half);
+            const float2 sc = s_sc[i];
+            if (d < half) {
+                x_final = fmaf(xn, sc.y, -s_x[d + half] * sc.x);
+            } else {
+                x_final = fmaf(xn, sc.y,  s_x[i] * sc.x);
+            }
         }
     }
 
-    if (is_q) {
-        q_out[static_cast<size_t>(flat_row) * q_dim + h * head_dim + d] = __float2bfloat16(x_final);
-    } else {
-        k_out[static_cast<size_t>(flat_row) * kv_dim + h * head_dim + d] = __float2bfloat16(x_final);
-        v_out[static_cast<size_t>(flat_row) * kv_dim + h * head_dim + d] = row[q_dim + kv_dim + h * head_dim + d];
+    if (valid_d) {
+        if (is_q) {
+            q_out[static_cast<size_t>(flat_row) * q_dim + h * head_dim + d] = __float2bfloat16(x_final);
+        } else {
+            k_out[static_cast<size_t>(flat_row) * kv_dim + h * head_dim + d] = __float2bfloat16(x_final);
+            v_out[static_cast<size_t>(flat_row) * kv_dim + h * head_dim + d] = row[q_dim + kv_dim + h * head_dim + d];
+        }
     }
 }
 
@@ -5073,7 +5095,8 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_batch_kernel
     float* __restrict__ out_probs,                       // optional [B * M_per, 32]
     int B, int M_per, int rank,
     const DFlashSampleParamsGpu* __restrict__ d_params,  // optional [B] per-slot {seed, temp}
-    int32_t* __restrict__ verify_toks_out = nullptr) {   // optional [B * (M_per + 1)]
+    int32_t* __restrict__ verify_toks_out = nullptr,     // optional [B * (M_per + 1)]
+    DFlashConfOut* __restrict__ out_conf = nullptr) {    // optional [B] per-slot confidence summaries
 
     const int b    = static_cast<int>(blockIdx.x);
     const int r    = static_cast<int>(threadIdx.x);
@@ -5088,6 +5111,12 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_batch_kernel
     int32_t* out_toks_b      = (out_toks != nullptr) ? (out_toks + slot_m0) : nullptr;
     float*   out_probs_b     = (out_probs != nullptr) ? (out_probs + slot_m0 * 32) : nullptr;
     int32_t* verify_toks_b   = (verify_toks_out != nullptr) ? (verify_toks_out + static_cast<size_t>(b) * (M_per + 1)) : nullptr;
+    DFlashConfOut* out_conf_b = (out_conf != nullptr) ? (out_conf + b) : nullptr;
+
+    float conf_surv   = 1.0f;
+    float conf_e_acc  = 0.0f;
+    float conf_q_sum  = 0.0f;
+    float conf_q_last = 0.0f;
 
     __shared__ int32_t s_pred;
     __shared__ alignas(16) float s_ph[512];
@@ -5207,6 +5236,7 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_batch_kernel
 
         if (r == 0) {
             int chosen_k = 0;
+            float q_p = 0.0f;
             if (eff_temp <= 0.0f) {
                 float best = s_scores[0];
                 int32_t best_id = p_cands[0];
@@ -5219,7 +5249,7 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_batch_kernel
                         chosen_k = k;
                     }
                 }
-                if (out_probs_b != nullptr) {
+                if (out_probs_b != nullptr || out_conf_b != nullptr) {
                     float z = 0.0f;
                     if (isfinite(best)) {
                         for (int k = 0; k < 32; ++k) {
@@ -5227,15 +5257,20 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_batch_kernel
                             if (isfinite(sk)) z += expf(sk - best);
                         }
                     }
-                    float* p_probs = out_probs_b + static_cast<size_t>(p) * 32;
-                    if (isfinite(best) && z > 0.0f) {
-                        const float inv_z = 1.0f / z;
-                        for (int k = 0; k < 32; ++k) {
-                            const float sk = s_scores[k];
-                            p_probs[k] = isfinite(sk) ? (expf(sk - best) * inv_z) : 0.0f;
+                    if (out_conf_b != nullptr && isfinite(best)) {
+                        q_p = (z > 0.0f) ? __frcp_rn(z) : 0.0f;
+                    }
+                    if (out_probs_b != nullptr) {
+                        float* p_probs = out_probs_b + static_cast<size_t>(p) * 32;
+                        if (isfinite(best) && z > 0.0f) {
+                            const float inv_z = 1.0f / z;
+                            for (int k = 0; k < 32; ++k) {
+                                const float sk = s_scores[k];
+                                p_probs[k] = isfinite(sk) ? (expf(sk - best) * inv_z) : 0.0f;
+                            }
+                        } else {
+                            for (int k = 0; k < 32; ++k) p_probs[k] = (k == chosen_k) ? 1.0f : 0.0f;
                         }
-                    } else {
-                        for (int k = 0; k < 32; ++k) p_probs[k] = (k == chosen_k) ? 1.0f : 0.0f;
                     }
                 }
             } else {
@@ -5282,6 +5317,20 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_batch_kernel
                     }
                 }
                 if (!picked) chosen_k = last_pos_k;
+                if (out_conf_b != nullptr) {
+                    const float p_chosen = (inv_sum > 0.0f) ? (probs[chosen_k] * inv_sum) : 1.0f;
+                    const float p_best   = (inv_sum > 0.0f) ? (probs[best_k] * inv_sum) : 1.0f;
+                    q_p = 0.5f * (p_chosen + p_best);
+                }
+            }
+            if (out_conf_b != nullptr) {
+                if (q_p < 0.0f) q_p = 0.0f;
+                if (q_p > 1.0f) q_p = 1.0f;
+                if (p < 15) out_conf_b->top1_probs[p] = q_p;
+                conf_surv  *= q_p;
+                conf_e_acc += conf_surv;
+                conf_q_sum += q_p;
+                conf_q_last = q_p;
             }
             const int32_t next_tok = p_cands[chosen_k];
             if (out_toks_b != nullptr) out_toks_b[p] = next_tok;
@@ -5289,6 +5338,25 @@ __global__ void __launch_bounds__(256, 2) dflash_candidate_selector_batch_kernel
             s_pred = next_tok;
         }
         __syncthreads();
+    }
+
+    if (r == 0 && out_conf_b != nullptr) {
+        const float mean_q = (M_per > 0) ? (conf_q_sum / static_cast<float>(M_per)) : 0.0f;
+        float q_ext = 0.5f * (mean_q + conf_q_last);
+        if (q_ext > 0.92f) q_ext = 0.92f;
+        if (q_ext < 0.0f)  q_ext = 0.0f;
+        float e_proj = conf_e_acc;
+        float s_ext  = conf_surv;
+        for (int p = M_per; p < 15; ++p) {
+            out_conf_b->top1_probs[p] = q_ext;
+            s_ext  *= q_ext;
+            e_proj += s_ext;
+        }
+        out_conf_b->e_acc        = conf_e_acc;
+        out_conf_b->tail_surv    = conf_surv;
+        out_conf_b->mean_q       = mean_q;
+        out_conf_b->e_acc_proj15 = e_proj;
+        out_conf_b->valid_len    = (M_per < 15) ? M_per : 15;
     }
 }
 
@@ -5304,12 +5372,13 @@ inline void launch_dflash_candidate_selector_batch_params(
     int B, int M_per, int rank,
     const DFlashSampleParamsGpu* d_params,
     int32_t* verify_toks_out = nullptr,
+    DFlashConfOut* out_conf = nullptr,
     cudaStream_t stream = nullptr) {
     if (B <= 0 || M_per <= 0) return;
     dflash_candidate_selector_batch_kernel<<<B, 256, 0, stream>>>(
         unary, cands, h_sel, pred_cb, succ_cb,
         d_anchor_toks, out_toks, out_probs,
-        B, M_per, rank, d_params, verify_toks_out);
+        B, M_per, rank, d_params, verify_toks_out, out_conf);
 }
 
 }  // namespace chonk

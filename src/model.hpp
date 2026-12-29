@@ -1182,9 +1182,12 @@ public:
     }
     void dflash_reset_cache(int slot = -1) { dflash_cache_slot_ = slot; dflash_cache_ctx_len_ = 0; }
     void dflash_ingest_from_last_taps(int slot, int n_tokens, int pos_start);
+    void dflash_ingest_from_last_taps_to_batch(int slot, int n_tokens, int pos_start);
     void dflash_ingest_tree_alt_taps(int slot, int pos_start, int alt_row);
     void dflash_stage_last_taps(int slot, int n_tokens, int staged_off, int alt_row = -1);
     void dflash_flush_staged_taps(int slot, int n_staged, int pos_start);
+    void dflash_flush_staged_taps_to_batch(int slot, int n_staged, int pos_start);
+    void dflash_ingest_batch_pending_to_single(int slot, int n_tokens, int pos_start);
     void step_dflash_draft_c1(
         int slot,
         int32_t anchor_tok,
@@ -1549,6 +1552,7 @@ public:
         float*   out_df_cand_probs = nullptr; // optional [(blk - 1) * 32]
         int32_t* out_t_cand_ids    = nullptr; // optional [blk * 512]
         float*   out_t_cand_vals   = nullptr; // optional [blk * 512]
+        DFlashConfOut conf{};                 // per-slot confidence summary for hybrid/EVICT routing
     };
 
     bool dflash_batch_enabled() const;
@@ -2203,6 +2207,7 @@ private:
     int g_dflash_tree_fused_key_[17][2] = {};
     // V12 Front 1 Phase 3: Lazily-allocated Multi-Slot FP8 DFlash2 KV Cache, Scratch & Captured Graphs (B=2..8, M<=32)
     bool     dflash_batch_alloc_ = false;
+    DFlashConfOut* d_dflash_batch_conf_ = nullptr; // [kMaxDflashBatchSlots] per-slot confidence summaries
     int      dflash_batch_layer_cap_[5] = {};
     int      dflash_batch_ctx_start_[kMaxDflashBatchSlots] = {};
     int      dflash_batch_ctx_len_[kMaxDflashBatchSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
@@ -2247,6 +2252,7 @@ private:
     void ensure_dflash_batch_allocated();
     void free_dflash_batch();
     void dflash_batch_ingest_slot_taps_on_stream(int slot, const __nv_bfloat16* d_taps, int n_tokens, int pos_start);
+    void dflash_batch_ingest_slot_taps_chunked(int slot, const __nv_bfloat16* d_taps, int n_tokens, int pos_start);
     void ingest_dflash_ctx_batch_on_stream(int B, int blk);
     void* d_draft_conf_ = nullptr;             // opaque kernels::DraftConfOut* [1] on device
     void* h_draft_conf_pinned_ = nullptr;      // opaque kernels::DraftConfOut* [1] pinned host (<5 us sync!)
