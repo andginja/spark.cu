@@ -2290,7 +2290,7 @@ private:
     void ensure_dflash_batch_allocated();
     void free_dflash_batch();
     void dflash_batch_ingest_slot_taps_on_stream(int slot, const __nv_bfloat16* d_taps, int n_tokens, int pos_start);
-    void dflash_batch_ingest_slot_taps_chunked(int slot, const __nv_bfloat16* d_taps, int n_tokens, int pos_start);
+    bool dflash_batch_ingest_slot_taps_chunked(int slot, const __nv_bfloat16* d_taps, int n_tokens, int pos_start);
     void ingest_dflash_ctx_batch_on_stream(int B, int blk);
     void* d_draft_conf_ = nullptr;             // opaque kernels::DraftConfOut* [1] on device
     void* h_draft_conf_pinned_ = nullptr;      // opaque kernels::DraftConfOut* [1] pinned host (<5 us sync!)

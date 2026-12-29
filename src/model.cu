@@ -1786,6 +1786,19 @@ void NemoChonkEngine::destroy_graphs() {
             }
         }
     }
+    // Batched DFlash graphs normally die in free_dflash_batch(); drop them here too so a
+    // full graph teardown does not leave stale-epoch execs behind.
+    for (int b = 0; b <= kMaxDflashBatchSlots; ++b) {
+        for (int blk = 0; blk <= kMaxDflashBatchBlk; ++blk) {
+            for (auto* bc : {&g_dflash_batch_[b][blk], &g_dflash_batch_sample_[b][blk]}) {
+                for (int v = 0; v < 8; ++v) {
+                    destroy_exec(bc->exec[v]);
+                    bc->key[v] = kGraphKeyInvalid;
+                }
+                bc->next = 0;
+            }
+        }
+    }
     scratch_ctrl_.on_graphs_destroyed(had_any_graph, scratch_teardown_);
 }
 
@@ -17578,13 +17591,14 @@ void NemoChonkEngine::dflash_flush_staged_taps(int slot, int n_staged, int pos_s
     dflash_cache_ctx_len_ = pos_start + n_staged;
 }
 
-void NemoChonkEngine::dflash_batch_ingest_slot_taps_chunked(
+bool NemoChonkEngine::dflash_batch_ingest_slot_taps_chunked(
     int slot, const __nv_bfloat16* d_taps, int n_tokens, int pos_start) {
-    if (!dflash_w_.loaded || !dflash_batch_enabled() || n_tokens <= 0) return;
-    if (slot < 0 || slot >= kMaxDflashBatchSlots) return;
-    if (pos_start < 0 || pos_start + n_tokens > dflash_max_ctx_) return;
+    if (!dflash_w_.loaded || !dflash_batch_enabled() || n_tokens <= 0) return false;
+    if (slot < 0 || slot >= kMaxDflashBatchSlots) return false;
+    const int batch_max_ctx = dflash_batch_max_ctx();
+    if (pos_start < 0 || pos_start + n_tokens > batch_max_ctx) return false;
     ensure_dflash_batch_allocated();
-    if (!dflash_batch_alloc_) return;
+    if (!dflash_batch_alloc_) return false;
     const size_t row_elems = static_cast<size_t>(5) * dflash_w_.dim;
     for (int off = 0; off < n_tokens; off += kMaxDflashBatchM) {
         const int chunk = std::min(kMaxDflashBatchM, n_tokens - off);
@@ -17597,13 +17611,16 @@ void NemoChonkEngine::dflash_batch_ingest_slot_taps_chunked(
     }
     dflash_batch_ctx_len_[slot] = pos_start + n_tokens;
     dflash_batch_prefill_seeded_[slot] = true;
+    return true;
 }
 
 void NemoChonkEngine::dflash_flush_staged_taps_to_batch(int slot, int n_staged, int pos_start) {
     if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_staged <= 0 ||
         kMaxVerifySlots + n_staged > dflash_tap_cap_) return;
+    // The shared single-slot tap buffer only holds this slot's taps while it owns the cache.
+    if (dflash_cache_slot_ != slot) return;
     if (pos_start < 0 || pos_start + n_staged > dflash_max_ctx_) return;
-    if (dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == pos_start) {
+    if (dflash_cache_ctx_len_ == pos_start) {
         dflash_flush_staged_taps(slot, n_staged, pos_start);
         return;
     }
@@ -17618,8 +17635,10 @@ void NemoChonkEngine::dflash_flush_staged_taps_to_batch(int slot, int n_staged, 
 
 void NemoChonkEngine::dflash_ingest_from_last_taps_to_batch(int slot, int n_tokens, int pos_start) {
     if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_tokens <= 0 || n_tokens > dflash_tap_cap_) return;
+    // The shared single-slot tap buffer only holds this slot's taps while it owns the cache.
+    if (dflash_cache_slot_ != slot) return;
     if (pos_start < 0 || pos_start + n_tokens > dflash_max_ctx_) return;
-    if (dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == pos_start) {
+    if (dflash_cache_ctx_len_ == pos_start) {
         dflash_ingest_taps_on_stream(d_dflash_taps_, n_tokens, pos_start, nullptr);
         dflash_cache_ctx_len_ = pos_start + n_tokens;
         return;
@@ -17649,9 +17668,9 @@ bool NemoChonkEngine::dflash_ingest_batch_pending_to_single(int slot, int n_toke
         dflash_cache_ctx_len_ = pos_start + n_tokens;
         return true;
     }
-    // Not aligned with the single-slot cache: only mirror the taps into the slot's
-    // batch pool straight from the pool (no bounce through d_dflash_taps_).
-    dflash_batch_ingest_slot_taps_chunked(slot, slot_taps, n_tokens, pos_start);
+    // Fallback: mirror the taps straight from the slot's pool (no bounce through
+    // d_dflash_taps_). Bounded by the batch cache cap inside the chunked helper.
+    if (!dflash_batch_ingest_slot_taps_chunked(slot, slot_taps, n_tokens, pos_start)) return false;
     if (dflash_cache_slot_ == slot) {
         dflash_cache_slot_ = -1;
         dflash_cache_ctx_len_ = 0;
@@ -24228,7 +24247,9 @@ void NemoChonkEngine::prewarm_batch_graphs(int max_b) {
                 reset_slot(ws, false);
             }
         }
+        // Both prewarm slots got pages/GDP state above; release them regardless of multi-stem.
         reset_slot(0, false);
+        reset_slot(1, false);
         dflash_cache_slot_ = -1;
         dflash_cache_ctx_len_ = 0;
     }

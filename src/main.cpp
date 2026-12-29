@@ -3305,7 +3305,8 @@ public:
                     can_batch_dflash = false;
                     break;
                 }
-                const auto& ss = slots_[sd.slot_id];
+                auto& ss = slots_[sd.slot_id];
+                ss.sync_to_hybrid_ctrl();
                 const int df_state_pos = sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps;
                 const bool has_single_state = ss.dflash_staged_taps > 0 ||
                     (ss.dflash_pending_ingest > 0 && !ss.dflash_pending_batch);
@@ -3452,9 +3453,8 @@ public:
                     ss.observe_content_hint(tok_, emitted, n_emit);
                     cgb_acc[b]  = n_emit - 1;
                     cgb_mver[b] = df_blk;
-                    const int prev_n_sync = ss.n_sync;
-                    // Keep EAGLE MTP positions consistent with the trunk KV span consumed by this round.
-                    if (prev_n_sync > 0) ss.mtp_pos += prev_n_sync;
+                    // A batched DFlash round never runs EAGLE-3 MTP, so ss.mtp_pos stays where it
+                    // is: the pending ss.n_sync tokens are still consumed from there by MTP later.
                     ss.dflash_pending_ingest = n_emit;
                     ss.dflash_pending_batch  = true;
                     ss.dflash_staged_taps    = 0;
@@ -3828,6 +3828,32 @@ public:
             cgb_acc[b]  = n_emit - 1;
             cgb_mver[b] = k_draft + 1;
             ss.mtp_pos += ss.n_sync;
+            // Batched-MTP rounds drive the hybrid router like the C1 EAGLE round does, so a slot
+            // demoted out of batched DFlash counts its cooldown down and can be re-promoted here.
+            {
+                static const bool b_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
+                static const int b_promote_min_acc = env_int("SPARK_HYBRID_PROMOTE_MIN_ACC", 8);
+                static const int b_promote_streak = env_int("SPARK_HYBRID_PROMOTE_STREAK", 2);
+                const bool b_json_promote = ss.content_hint.json_promote_pending;
+                ss.content_hint.json_promote_pending = false;
+                if (b_df_router || ss.hybrid_ctrl.evict_prose_enabled) {
+                    ss.sync_to_hybrid_ctrl();
+                    ss.hybrid_ctrl.df_B_cfg = eng_.dflash_block_size();
+                    ss.hybrid_ctrl.evict_cfg.max_b = eng_.dflash_block_size();
+                    ss.hybrid_ctrl.promote_min_acc = b_promote_min_acc;
+                    ss.hybrid_ctrl.promote_streak = b_promote_streak;
+                    ss.hybrid_ctrl.on_eagle_round(n_acc, b_json_promote, 0.0f);
+                    ss.sync_from_hybrid_ctrl();
+                } else if (ss.dflash_cooldown > 0 && !b_json_promote) {
+                    --ss.dflash_cooldown;
+                    ss.eagle_high_streak = 0;
+                } else if (b_json_promote) {
+                    ss.prefer_dflash = true;
+                    ss.dflash_json_burst = true;
+                    ss.dflash_cooldown = 0;
+                    ss.eagle_high_streak = 0;
+                }
+            }
             for (int i = 0; i < n_emit; ++i) {
                 ss.processed_tokens.push_back(bout[b].verify_toks[i]);
                 ss.sync_toks[i] = emitted[i];
