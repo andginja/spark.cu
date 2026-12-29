@@ -1,5 +1,7 @@
 #pragma once
 
+#include "env_utils.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -606,18 +608,15 @@ struct HybridDrafterController {
     int   dflash_bandit_rounds   = 0;
 
     static bool env_evict_prose_enabled() {
-        const char* e = std::getenv("SPARK_V12_EVICT_DFLASH");
-        return (e != nullptr && e[0] != '\0') && (std::atoi(e) != 0);
+        return env_bool("SPARK_V12_EVICT_DFLASH", false);
     }
 
     static bool env_multistem_tree_enabled() {
-        const char* e = std::getenv("SPARK_V12_MULTISTEM_TREE");
-        return (e != nullptr && e[0] != '\0') && (std::atoi(e) != 0);
+        return env_bool("SPARK_V12_MULTISTEM_TREE", false);
     }
 
     static bool env_pa_moe_spec_enabled() {
-        const char* e = std::getenv("SPARK_V12_PA_MOE_SPEC");
-        return (e != nullptr && e[0] != '\0') && (std::atoi(e) != 0);
+        return env_bool("SPARK_V12_PA_MOE_SPEC", false);
     }
 
     static bool parse_env_float(const char* name, float& out_val) {

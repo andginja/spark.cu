@@ -52,8 +52,7 @@
 namespace chonk {
 
 static inline bool env_truthy(const char* name) {
-    const char* e = std::getenv(name);
-    return (e != nullptr && e[0] != '\0' && std::atoi(e) != 0);
+    return env_bool(name, false);
 }
 
 // V12 surgical A/B env toggles
