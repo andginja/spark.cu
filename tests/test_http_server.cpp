@@ -861,8 +861,62 @@ int main(int argc, char** argv) {
         }
         CHECK(freed);
         CHECK(sched.tokens_emitted.load() < 500);
+
+        auto post_and_disconnect = [&](const std::string& path,
+                                       const std::string& rbody,
+                                       int64_t want_cancelled) -> bool {
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) return false;
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            a.sin_port = htons(static_cast<uint16_t>(port9));
+            ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+            if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+                ::close(fd);
+                return false;
+            }
+            const std::string raw = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                                    "Content-Type: application/json\r\nContent-Length: " +
+                                    std::to_string(rbody.size()) + "\r\n\r\n" + rbody;
+            size_t sent_all = 0;
+            while (sent_all < raw.size()) {
+                ssize_t n = ::send(fd, raw.data() + sent_all, raw.size() - sent_all, 0);
+                if (n <= 0) { ::close(fd); return false; }
+                sent_all += static_cast<size_t>(n);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            ::close(fd);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+            while (std::chrono::steady_clock::now() < deadline) {
+                auto r_json = raw_http_call(port9, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                if (r_json.find("200 OK") != std::string::npos) {
+                    auto j = json::parse(http_body(r_json));
+                    if (j.at("active_requests").as_int() == 0 &&
+                        j.at("scheduler_active_slots").as_int() == 0 &&
+                        j.at("scheduler_total_cancelled").as_int() >= want_cancelled) {
+                        return true;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            return false;
+        };
+
+        CHECK(post_and_disconnect(
+            "/v1/completions",
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":false,"
+            "\"max_tokens\":10000,\"prompt\":\"Write a huge essay\"}", 2));
+        CHECK(post_and_disconnect(
+            "/v1/messages",
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":false,"
+            "\"max_tokens\":10000,\"messages\":[{\"role\":\"user\",\"content\":\"Write a huge essay\"}]}", 3));
+
+        auto r_prom = raw_http_call(port9, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r_prom.find("spark_cu_requests_total 3") != std::string::npos);
+        CHECK(r_prom.find("vllm:request_success{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_requests_by_finish_reason{finish_reason=\"cancelled\"} 3") != std::string::npos);
         srv9.stop();
-        std::printf("[PASS] Non-streaming TCP disconnect cancels generation & frees slot (<1s, emitted=%d/10000)\n",
+        std::printf("[PASS] Non-streaming TCP disconnect cancels generation, frees slot & records cancelled metrics (<1s, emitted=%d/10000)\n",
                     sched.tokens_emitted.load());
     }
 

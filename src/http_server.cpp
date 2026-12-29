@@ -1958,6 +1958,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         }, stats);
         const bool client_gone = is_client_disconnected(fd);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        if (client_gone && stats.error.empty()) stats.cancelled = true;
         std::string generated_text;
         std::string matched_stop;
         bool seq_stopped = false;
@@ -2344,6 +2345,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        const bool client_gone = is_client_disconnected(fd);
+        if (client_gone && stats.error.empty()) stats.cancelled = true;
         ParsedAssistantOutput parsed;
         std::string matched_stop;
         bool seq_stopped = false;
@@ -2355,7 +2358,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             }
         }
         record_metrics(stats, req.request_id);
-        if (is_client_disconnected(fd)) return;
+        if (client_gone) return;
 
         if (!stats.error.empty()) {
             send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
@@ -2804,6 +2807,8 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        const bool client_gone = is_client_disconnected(fd);
+        if (client_gone && stats.error.empty()) stats.cancelled = true;
         ParsedAssistantOutput parsed;
         std::string matched_stop;
         bool seq_stopped = false;
@@ -2815,7 +2820,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             }
         }
         record_metrics(stats, req.request_id);
-        if (is_client_disconnected(fd)) return;
+        if (client_gone) return;
 
         if (!stats.error.empty()) {
             send_anthropic_error(fd, 500, "Internal Server Error", "api_error", stats.error);

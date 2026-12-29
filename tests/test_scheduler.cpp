@@ -347,6 +347,46 @@ private:
     std::vector<int32_t> budget_on_start_seen_;
 };
 
+// Mock backend emitting 1 primary + 4 extra accepted speculative tokens per step,
+// used to verify completion-token accounting when a streaming stop callback aborts
+// partway through an accepted batch.
+class SpecBatchUsageBackend : public IBatchBackend {
+public:
+    int32_t max_batch_size() const override { return 1; }
+
+    PrefillResult prefill_slot(int32_t,
+                               const std::vector<int32_t>& prompt_ids,
+                               const SamplingParams&,
+                               const std::vector<ImageAttachment>&) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        next_token_ = 8101;
+        PrefillResult pr;
+        pr.first_token = 8100;
+        pr.prompt_tokens = static_cast<int32_t>(prompt_ids.size());
+        pr.prefill_ms = 1.0;
+        pr.ok = true;
+        return pr;
+    }
+
+    std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& active_slots) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        BatchStepOutput o;
+        o.slot_id = active_slots[0].slot_id;
+        o.token_id = next_token_++;
+        o.num_extra_tokens = 4;
+        for (int i = 0; i < 4; ++i) o.extra_tokens[i] = next_token_++;
+        o.mtp_proposed = 4;
+        o.mtp_accepted = 4;
+        return {o};
+    }
+
+    void free_slot(int32_t) override {}
+
+private:
+    mutable std::mutex mu_;
+    int32_t next_token_ = 8101;
+};
+
 // Backend whose prefill actually takes wall time (50 ms sleep), so a queue_ms
 // recorded after prefill would be >=50 ms while admission-time queue_ms stays ~0.
 class PrefillSleepBackend : public IBatchBackend {
@@ -1241,6 +1281,143 @@ int main(int argc, char** argv) {
         sched.stop();
         std::printf("[PASS] End-to-end HttpServer + Scheduler non-streaming TCP disconnect freed GPU slot (%lld ms)\n",
                     static_cast<long long>(elapsed_ms));
+    }
+
+    // 13. Speculative accepted-batch accounting: a streaming stop callback that
+    //     aborts mid-batch reports only delivered tokens in final stats/usage and
+    //     synchronizes finish metadata (cancelled/finish_reason) after stop().
+    {
+        SpecBatchUsageBackend backend;
+        SchedulerConfig cfg;
+        cfg.max_batch = 1;
+        cfg.pin_pcore = false;
+        cfg.burst_coalesce_max_us = 0;
+        ContinuousBatchScheduler sched(backend, cfg);
+        sched.start();
+
+        ScheduledRequest req;
+        req.request_id = "spec-stop-usage";
+        req.prompt_ids = {1, 3, 4};
+        req.sampling.max_tokens = 64;
+        std::vector<int32_t> delivered;
+        GenerationStats st;
+        sched.submit_and_stream(std::move(req), [&](int32_t tok) {
+            delivered.push_back(tok);
+            return delivered.size() < 4u; // abort partway through first accepted batch
+        }, st);
+        sched.stop();
+
+        CHECK(delivered.size() == 4);
+        CHECK(delivered[0] == 8100);
+        CHECK(delivered[1] == 8101);
+        CHECK(delivered[2] == 8102);
+        CHECK(delivered[3] == 8103);
+        CHECK(st.completion_tokens == 4); // excludes accepted-but-unemitted 8104/8105
+        CHECK(st.finish_reason == "stop");
+        CHECK(st.cancelled == true);
+        CHECK(st.decode_ms >= 0.0);
+
+        // Normal speculative streaming without early stop still reports full usage.
+        SpecBatchUsageBackend backend2;
+        ContinuousBatchScheduler sched2(backend2, cfg);
+        sched2.start();
+        ScheduledRequest req2;
+        req2.request_id = "spec-normal-usage";
+        req2.prompt_ids = {1, 3, 4};
+        req2.sampling.max_tokens = 10;
+        std::vector<int32_t> delivered2;
+        GenerationStats st2;
+        sched2.submit_and_stream(std::move(req2), [&](int32_t tok) {
+            delivered2.push_back(tok);
+            return true;
+        }, st2);
+        sched2.stop();
+        CHECK(delivered2.size() == 10);
+        CHECK(st2.completion_tokens == 10);
+        CHECK(st2.finish_reason == "length");
+        CHECK(st2.cancelled == false);
+        std::printf("[PASS] Speculative batch stop accounting excludes un-emitted tokens; normal usage intact\n");
+    }
+
+    // 14. Scheduler stop() vs concurrent submit()/compute_prompt_logprobs() enqueue race:
+    //     requests must either run or fail visibly, never hang waiting on a drained queue.
+    {
+        SchedulerConfig cfg;
+        cfg.max_batch = 1;
+        cfg.pin_pcore = false;
+        cfg.burst_coalesce_max_us = 0;
+        constexpr int kIterations = 120;
+        for (int iter = 0; iter < kIterations; ++iter) {
+            auto backend = std::make_shared<MockBatchBackend>(1, 0);
+            auto sched = std::make_shared<ContinuousBatchScheduler>(*backend, cfg);
+            sched->start();
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            std::thread submitter([sched, done, iter]() {
+                ScheduledRequest req;
+                req.request_id = "stop-race-" + std::to_string(iter);
+                req.prompt_ids = {1, 3, 4};
+                req.sampling.max_tokens = 4;
+                auto handle = sched->submit(std::move(req));
+                (void)handle->wait();
+                done->store(true, std::memory_order_release);
+            });
+            std::this_thread::yield();
+            sched->stop();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!done->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const bool completed = done->load(std::memory_order_acquire);
+            if (completed) {
+                submitter.join();
+            } else {
+                submitter.detach();
+            }
+            CHECK(completed);
+        }
+
+        for (int iter = 0; iter < kIterations; ++iter) {
+            auto backend = std::make_shared<MockBatchBackend>(1, 0);
+            auto sched = std::make_shared<ContinuousBatchScheduler>(*backend, cfg);
+            sched->start();
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            std::thread prober([sched, done]() {
+                PromptLogprobsResult out;
+                (void)sched->compute_prompt_logprobs({1, 3, 4}, out);
+                done->store(true, std::memory_order_release);
+            });
+            std::this_thread::yield();
+            sched->stop();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!done->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const bool completed = done->load(std::memory_order_acquire);
+            if (completed) {
+                prober.join();
+            } else {
+                prober.detach();
+            }
+            CHECK(completed);
+        }
+
+        // After stop(), both entry points fail immediately (never enqueue into a dead scheduler).
+        auto backend = std::make_shared<MockBatchBackend>(1, 0);
+        auto sched = std::make_shared<ContinuousBatchScheduler>(*backend, cfg);
+        sched->start();
+        sched->stop();
+        ScheduledRequest req;
+        req.request_id = "after-stop";
+        req.prompt_ids = {1, 2, 3};
+        req.sampling.max_tokens = 4;
+        auto h = sched->submit(std::move(req));
+        GenerationStats st = h->wait();
+        CHECK(st.finish_reason == "error");
+        CHECK(!st.error.empty());
+        PromptLogprobsResult out;
+        CHECK(!sched->compute_prompt_logprobs({1, 2, 3}, out));
+        CHECK(!out.ok);
+        std::printf("[PASS] stop()/submit() and stop()/prompt-logprobs enqueue races never hang\n");
     }
 
     std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");
