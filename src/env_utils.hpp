@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 
@@ -37,10 +38,13 @@ static inline bool env_parse_bool(const char* value, bool def) {
     if (ieq("1") || ieq("true") || ieq("yes") || ieq("on")) return true;
     if (ieq("0") || ieq("false") || ieq("no") || ieq("off")) return false;
 
+    errno = 0;
     char* end = nullptr;
     const long v = std::strtol(s, &end, 10);
-    if (end != s) return v != 0;
-    return false;
+    if (end != s && static_cast<size_t>(end - s) == len && errno != ERANGE) {
+        return v != 0;
+    }
+    return def;
 }
 
 static inline bool env_bool(const char* name, bool def) {

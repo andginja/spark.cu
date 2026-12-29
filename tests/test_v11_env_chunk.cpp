@@ -46,6 +46,14 @@ int main() {
     assert(env_bool("SPARK_TEST_ENV_A", false));
     setenv("SPARK_TEST_ENV_A", "off", 1);
     assert(!env_bool("SPARK_TEST_ENV_A", true));
+    setenv("SPARK_TEST_ENV_A", "12", 1);
+    assert(env_bool("SPARK_TEST_ENV_A", false));
+    const char* invalid_values[] = {"1junk", "12abc", "0x1", "1.5", "maybe", " "};
+    for (const char* v : invalid_values) {
+        setenv("SPARK_TEST_ENV_A", v, 1);
+        assert(!env_bool("SPARK_TEST_ENV_A", false));
+        assert(env_bool("SPARK_TEST_ENV_A", true));
+    }
     setenv("SPARK_TEST_ENV_A", "1.5", 1);
     assert(std::fabs(env_float("SPARK_TEST_ENV_A", 0.25f) - 1.5f) < 1e-6f);
     unsetenv("SPARK_TEST_ENV_A");
