@@ -1815,7 +1815,8 @@ void NemoChonkEngine::free_scratch() {
     f(d_batch_slots_); f(d_batch_kv_pos_); f(d_batch_mtp_pos_); f(d_batch_sync_len_);
     f(d_batch_sync_toks_); f(d_batch_verify_toks_); f(d_batch_target_toks_);
     f(d_batch_ext_draft_toks_); f(d_batch_ext_draft_n_);
-    f(d_batch_bias_tok_); f(d_batch_bias_val_); f(d_img_positions_); d_img_positions_cap_ = 0; f(d_batch_sync_h_in_);
+    f(d_batch_bias_tok_); f(d_batch_bias_val_); f(d_img_positions_); f(d_batch_sync_h_in_);
+    d_img_positions_cap_ = 0;
     f(d_moe_pf_offsets_); f(d_moe_pf_tile_offsets_);
     f(d_moe_pf_num_tiles_v8_);
     f(d_qmma_w_sf_T_); f(d_wr_wht16_amax_); f(d_wr_nv4_gscale_);
