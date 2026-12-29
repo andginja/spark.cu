@@ -4956,7 +4956,7 @@ int main(int argc, char** argv) {
                         "  Weights : gdp=%s(wo_fp8=%d,kl_arb=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.3f,ratio=%.3f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
                         "  V9/V10  : fitq=%d(nm=%d,w1=%d,w2=%d,c=%.2f,maxM=%d) qtip_w1=%d(c=%.2f) w1_bp_c=%.2f(cs=%.2f,inp=%d) gdp_fp16=%d sh_w2_v10=%d w2_det=%d bushy5=%d dosa10=%d sp24=%d | w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
                         "  Features: vision=%d(fp8=%d) | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
-                        "  Endpoints: /v1/chat/completions, /v1/completions, /v1/messages, /tokenize, /v1/models, /health, /metrics\n",
+                        "  Endpoints: /v1/chat/completions, /v1/completions, /v1/messages, /tokenize, /v1/tokenize, /v1/models, /health, /metrics\n",
                         model_id.c_str(), host.c_str(), bound,
                         sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), int(opts.v10_dyn_morph), int(opts.mtp_morph), opts.mtp_morph_tau, int(opts.mtp_while), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup), opts.batch_mtp_max_b,
                         int(eng.peagle3_loaded()), eng.peagle3_block_size(), int(eng.peagle3_is_ar()),

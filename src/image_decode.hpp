@@ -25,6 +25,12 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <memory>
+
+#ifdef CHONK_IMAGE_CODECS
+#include <libheif/heif.h>
+#include <webp/decode.h>
+#endif
 
 // -----------------------------------------------------------------------------
 // Vendored public-domain stb_image.h (declarations always visible;
@@ -8029,9 +8035,67 @@ inline bool parse_data_uri(std::string_view uri, std::vector<uint8_t>& raw_bytes
     return decode_base64(uri, raw_bytes, err);
 }
 
-// -----------------------------------------------------------------------------
-// Decode PNG / JPEG / BMP / GIF bytes to RGB (alpha composited over white)
-// -----------------------------------------------------------------------------
+namespace detail {
+inline void composite_white(const uint8_t* rgba, int w, int h, size_t stride,
+                            DecodedImage& out, bool premultiplied = false) {
+    out.width = w;
+    out.height = h;
+    out.rgb.resize(static_cast<size_t>(w) * h * 3);
+    auto* dst = out.rgb.data();
+    for (int y = 0; y < h; ++y) {
+        const auto* pixel = rgba + y * stride;
+        for (int x = 0; x < w; ++x, pixel += 4) {
+            const unsigned alpha = pixel[3];
+            const unsigned white = 255 - alpha;
+            for (int c = 0; c < 3; ++c) {
+                const unsigned value = premultiplied ? pixel[c] : (pixel[c] * alpha + 127) / 255;
+                *dst++ = static_cast<uint8_t>(std::min(255u, value + white));
+            }
+        }
+    }
+}
+
+#ifdef CHONK_IMAGE_CODECS
+// Bound decoded allocations before calling the external codecs, including 48 MP photos.
+inline bool valid_codec_size(int w, int h) {
+    return w > 0 && h > 0 && w <= 16384 && h <= 16384 &&
+           static_cast<size_t>(w) * h <= 64u * 1024 * 1024;
+}
+
+inline bool decode_heif(const uint8_t* bytes, size_t size, DecodedImage& out) {
+    // Dynamic HEVC/AV1 plugins need initialization even on a decode-only host.
+    struct Plugins {
+        bool ready = heif_init(nullptr).code == heif_error_Ok;
+        ~Plugins() { if (ready) heif_deinit(); }
+    };
+    static const Plugins plugins;
+    if (!plugins.ready) return false;
+    std::unique_ptr<heif_context, decltype(&heif_context_free)> ctx(heif_context_alloc(), heif_context_free);
+    if (!ctx) return false;
+    heif_context_set_maximum_image_size_limit(ctx.get(), 16384);
+    if (heif_context_read_from_memory_without_copy(ctx.get(), bytes, size, nullptr).code != heif_error_Ok)
+        return false;
+
+    heif_image_handle* primary = nullptr;
+    if (heif_context_get_primary_image_handle(ctx.get(), &primary).code != heif_error_Ok) return false;
+    std::unique_ptr<heif_image_handle, decltype(&heif_image_handle_release)> handle(primary, heif_image_handle_release);
+    if (!valid_codec_size(heif_image_handle_get_width(primary), heif_image_handle_get_height(primary)))
+        return false;
+
+    heif_image* image = nullptr;
+    if (heif_decode_image(primary, &image, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, nullptr).code != heif_error_Ok)
+        return false;
+    std::unique_ptr<heif_image, decltype(&heif_image_release)> decoded(image, heif_image_release);
+    const int w = heif_image_get_width(image, heif_channel_interleaved);
+    const int h = heif_image_get_height(image, heif_channel_interleaved);
+    int stride = 0;
+    const auto* rgba = heif_image_get_plane_readonly(image, heif_channel_interleaved, &stride);
+    if (!rgba || !valid_codec_size(w, h) || stride < 4 * w) return false;
+    composite_white(rgba, w, h, stride, out, heif_image_handle_is_premultiplied_alpha(primary));
+    return true;
+}
+#endif
+} // namespace detail
 inline bool decode_image_rgb(const uint8_t* raw_bytes, size_t nbytes,
                              DecodedImage& out, std::string* err = nullptr) {
     if (!raw_bytes || nbytes == 0) {
@@ -8044,50 +8108,39 @@ inline bool decode_image_rgb(const uint8_t* raw_bytes, size_t nbytes,
     }
 
     int w = 0, h = 0, comp = 0;
-    unsigned char* rgba = stbi_load_from_memory(
-        reinterpret_cast<const stbi_uc*>(raw_bytes),
-        static_cast<int>(nbytes),
-        &w, &h, &comp, 4);
+#ifdef CHONK_IMAGE_CODECS
+    if (nbytes >= 12 && std::memcmp(raw_bytes, "RIFF", 4) == 0 &&
+        std::memcmp(raw_bytes + 8, "WEBP", 4) == 0) {
+        if (WebPGetInfo(raw_bytes, nbytes, &w, &h) && detail::valid_codec_size(w, h)) {
+            std::unique_ptr<uint8_t, decltype(&WebPFree)> rgba(
+                WebPDecodeRGBA(raw_bytes, nbytes, &w, &h), WebPFree);
+            if (rgba) {
+                detail::composite_white(rgba.get(), w, h, 4 * w, out);
+                return true;
+            }
+        }
+        if (err) *err = "decode_image_rgb: invalid, oversized or unsupported WebP";
+        return false;
+    }
+    if (nbytes >= 12 && std::memcmp(raw_bytes + 4, "ftyp", 4) == 0 &&
+        heif_check_filetype(raw_bytes, static_cast<int>(nbytes)) != heif_filetype_no) {
+        if (detail::decode_heif(raw_bytes, nbytes, out)) return true;
+        if (err) *err = "decode_image_rgb: invalid, oversized or unsupported HEIF/AVIF (check decoder plugins)";
+        return false;
+    }
+#endif
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgba(
+        stbi_load_from_memory(raw_bytes, static_cast<int>(nbytes), &w, &h, &comp, 4), stbi_image_free);
     if (!rgba) {
         const char* reason = stbi_failure_reason();
         if (err) *err = std::string("decode_image_rgb: stb_image failed: ") + (reason ? reason : "unknown error");
         return false;
     }
     if (w <= 0 || h <= 0) {
-        stbi_image_free(rgba);
         if (err) *err = "decode_image_rgb: invalid image dimensions";
         return false;
     }
-
-    out.width = w;
-    out.height = h;
-    const size_t npix = static_cast<size_t>(w) * static_cast<size_t>(h);
-    out.rgb.resize(npix * 3);
-
-    // Match mistral_common._convert_to_rgb: composite RGBA over white (255, 255, 255)
-    for (size_t i = 0; i < npix; ++i) {
-        const uint8_t r = rgba[i * 4 + 0];
-        const uint8_t g = rgba[i * 4 + 1];
-        const uint8_t b = rgba[i * 4 + 2];
-        const uint8_t a = rgba[i * 4 + 3];
-        if (a == 255) {
-            out.rgb[i * 3 + 0] = r;
-            out.rgb[i * 3 + 1] = g;
-            out.rgb[i * 3 + 2] = b;
-        } else if (a == 0) {
-            out.rgb[i * 3 + 0] = 255;
-            out.rgb[i * 3 + 1] = 255;
-            out.rgb[i * 3 + 2] = 255;
-        } else {
-            const uint32_t alpha = a;
-            const uint32_t inv_alpha = 255u - alpha;
-            out.rgb[i * 3 + 0] = static_cast<uint8_t>((r * alpha + 255u * inv_alpha + 127u) / 255u);
-            out.rgb[i * 3 + 1] = static_cast<uint8_t>((g * alpha + 255u * inv_alpha + 127u) / 255u);
-            out.rgb[i * 3 + 2] = static_cast<uint8_t>((b * alpha + 255u * inv_alpha + 127u) / 255u);
-        }
-    }
-
-    stbi_image_free(rgba);
+    detail::composite_white(rgba.get(), w, h, static_cast<size_t>(w) * 4, out);
     return true;
 }
 
