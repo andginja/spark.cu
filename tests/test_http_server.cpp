@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1118,6 +1120,225 @@ int main(int argc, char** argv) {
         CHECK(j.at("request_success_total").as_int() == 5);
         srv_stop.stop();
         std::printf("[PASS] stop sequences (chat/completions/Anthropic, streaming + non-streaming)\n");
+    }
+
+    // 22. Chunked transfer-encoding overflow/framing hardening & detached-thread exception safety
+    {
+        auto send_all_fd = [](int fd, const std::string& data) -> bool {
+#ifdef MSG_NOSIGNAL
+            const int send_flags = MSG_NOSIGNAL;
+#else
+            const int send_flags = 0;
+#endif
+            size_t sent = 0;
+            while (sent < data.size()) {
+                ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, send_flags);
+                if (n <= 0) return false;
+                sent += static_cast<size_t>(n);
+            }
+            return true;
+        };
+        auto recv_all_fd = [](int fd) -> std::string {
+            std::string resp;
+            char buf[4096];
+            while (true) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            return resp;
+        };
+
+        std::mutex content_mu;
+        std::string last_user_content;
+        auto get_last_content = [&]() {
+            std::lock_guard<std::mutex> lk(content_mu);
+            return last_user_content;
+        };
+        std::atomic<bool> throw_next{false};
+        auto capture_gen = [&](const GenerationRequest& req,
+                               const TokenEmitFn& emit_token,
+                               GenerationStats& st) {
+            if (throw_next.exchange(false)) {
+                throw std::runtime_error("simulated handler exception");
+            }
+            {
+                std::lock_guard<std::mutex> lk(content_mu);
+                last_user_content.clear();
+                for (const auto& m : req.messages) {
+                    if (m.role == "user") last_user_content = m.content;
+                }
+            }
+            st.prompt_tokens = 4;
+            st.completion_tokens = 1;
+            st.finish_reason = "stop";
+            auto ids = tok.encode("OK");
+            if (!ids.empty()) emit_token(ids[0]);
+            emit_token(tok.special().eos);
+        };
+
+        HttpServerConfig ccfg;
+        ccfg.host = "127.0.0.1";
+        ccfg.port = 0;
+        ccfg.model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+        ccfg.read_timeout_ms = 2000;
+        HttpServer srv_c(ccfg, tok, capture_gen);
+        int cport = srv_c.start(&err);
+        CHECK(cport > 0);
+
+        auto send_raw_half_close = [&](const std::string& raw) -> std::string {
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) return {};
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(cport));
+            ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+                ::close(fd);
+                return {};
+            }
+            // Server may legitimately reject oversized/malformed framing and close before all bytes are pushed.
+            (void)send_all_fd(fd, raw);
+            ::shutdown(fd, SHUT_WR);
+            std::string resp = recv_all_fd(fd);
+            ::close(fd);
+            return resp;
+        };
+
+        // (a) size_t wraparound DoS payload (fffffffffffffffe\r\n) with and without SHUT_WR -> immediate 413
+        {
+            const std::string dos_req =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "fffffffffffffffe\r\n";
+            std::string r_eof = send_raw_half_close(dos_req);
+            CHECK(r_eof.find("413 Payload Too Large") != std::string::npos);
+
+            std::string r_live = raw_http_call(cport, dos_req);
+            CHECK(r_live.find("413 Payload Too Large") != std::string::npos);
+        }
+
+        // (a2) Malformed chunked syntax & framing -> immediate 400 Bad Request, server stays alive
+        const std::vector<std::string> bad_chunked = {
+            "-1\r\n",
+            "+5\r\nhello\r\n0\r\n\r\n",
+            "0x10\r\n0123456789abcdef\r\n0\r\n\r\n",
+            "5xyz\r\nhello\r\n0\r\n\r\n",
+            "4 \r\nabcd\r\n0\r\n\r\n",
+            "10000000000000000\r\n",
+            "4\r\nabcdXX0\r\n\r\n",
+            "0\r\nX-Big: " + std::string(70000, 'a') + "\r\n\r\n",
+            "5\r\nhi",
+        };
+        for (const auto& body : bad_chunked) {
+            std::string raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" + body;
+            std::string r = send_raw_half_close(raw);
+            CHECK(r.find("400 Bad Request") != std::string::npos);
+        }
+        CHECK(raw_http_call(cport, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").find("200 OK") != std::string::npos);
+
+        // (b1) Valid 4096-byte (0x1000) chunked body split across TCP sends + BWS before chunk-ext + trailer
+        {
+            const std::string prefix = "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"messages\":[{\"role\":\"user\",\"content\":\"";
+            const std::string suffix = "\"}]}";
+            const size_t pad_len = 4096 - prefix.size() - suffix.size();
+            const std::string json_body = prefix + std::string(pad_len, 'A') + suffix;
+            CHECK(json_body.size() == 4096);
+
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(fd >= 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(cport));
+            ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+            std::string part1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                "1000\r\n" + json_body.substr(0, 64);
+            std::string part2 = json_body.substr(64) + "\r\n0 ;ext=1\r\nX-Trailer: ok\r\n\r\n";
+            CHECK(send_all_fd(fd, part1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            CHECK(send_all_fd(fd, part2));
+
+            std::string resp = recv_all_fd(fd);
+            ::close(fd);
+            CHECK(resp.find("200 OK") != std::string::npos);
+            CHECK(get_last_content().size() == pad_len);
+        }
+
+        // (b2) Multi-chunk body containing literal "0\r\n\r\n" inside payload + CRLF split across TCP sends
+        {
+            const std::string c1 = "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",";
+            const std::string c2 = "\"max_tokens\":160\r\n\r\n,\"messages\":[{\"role\":\"user\",\"content\":\"split-ok\"}]}";
+            char h1[32], h2[32];
+            std::snprintf(h1, sizeof(h1), "%zx\r\n", c1.size());
+            std::snprintf(h2, sizeof(h2), "%zx\r\n", c2.size());
+
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(fd >= 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(cport));
+            ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+            std::string p1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                             "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                             std::string(h1) + c1 + "\r";
+            std::string p2 = "\n" + std::string(h2) + c2.substr(0, 24);
+            std::string p3 = c2.substr(24) + "\r\n0\r";
+            std::string p4 = "\n\r\n";
+            CHECK(send_all_fd(fd, p1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK(send_all_fd(fd, p2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK(send_all_fd(fd, p3));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK(send_all_fd(fd, p4));
+
+            std::string resp = recv_all_fd(fd);
+            ::close(fd);
+            CHECK(resp.find("200 OK") != std::string::npos);
+            CHECK(get_last_content() == "split-ok");
+        }
+
+        // (c) Detached-thread exception guard: throwing inside handler must not std::terminate() or hang stop()
+        {
+            throw_next.store(true);
+            std::string body = "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\","
+                               "\"messages\":[{\"role\":\"user\",\"content\":\"boom\"}]}";
+            std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            (void)raw_http_call(cport, req);
+            CHECK(raw_http_call(cport, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").find("200 OK") != std::string::npos);
+        }
+
+        srv_c.stop();
+
+        // (d) Multi-chunk decoded body exceeding max_body_bytes -> 413 Payload Too Large
+        {
+            HttpServerConfig lcfg;
+            lcfg.host = "127.0.0.1";
+            lcfg.port = 0;
+            lcfg.model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+            lcfg.max_body_bytes = 128;
+            lcfg.read_timeout_ms = 2000;
+            HttpServer srv_l(lcfg, tok, capture_gen);
+            int lport = srv_l.start(&err);
+            CHECK(lport > 0);
+
+            std::string chunk80(80, 'x');
+            std::string raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                              "50\r\n" + chunk80 + "\r\n50\r\n" + chunk80 + "\r\n0\r\n\r\n";
+            std::string r = raw_http_call(lport, raw);
+            CHECK(r.find("413 Payload Too Large") != std::string::npos);
+            srv_l.stop();
+        }
+        std::printf("[PASS] chunked transfer-encoding overflow/framing hardening & exception safety\n");
     }
 
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");

@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace chonk {
@@ -543,52 +544,100 @@ struct HttpRequest {
     std::string body;
 };
 
-bool decode_chunked_body(const std::string& raw, std::string& out) {
-    out.clear();
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        size_t crlf = raw.find("\r\n", pos);
-        if (crlf == std::string::npos) return false;
-        std::string size_str = raw.substr(pos, crlf - pos);
-        size_t semi = size_str.find(';');
-        if (semi != std::string::npos) size_str.resize(semi);
-        size_t chunk_len = 0;
-        try {
-            chunk_len = static_cast<size_t>(std::stoull(size_str, nullptr, 16));
-        } catch (...) {
-            return false;
+enum class ChunkedStatus {
+    Incomplete,
+    Complete,
+    Invalid,
+    TooLarge,
+};
+
+bool parse_chunk_size_hex(std::string_view sv, size_t& out_len) {
+    size_t semi = sv.find(';');
+    if (semi != std::string_view::npos) {
+        sv = sv.substr(0, semi);
+        // RFC 9112 §7.1.1 allows optional BWS (SP / HTAB) before ';'.
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+            sv.remove_suffix(1);
         }
-        pos = crlf + 2;
-        if (chunk_len == 0) return true;
-        if (pos + chunk_len + 2 > raw.size()) return false;
-        out.append(raw, pos, chunk_len);
-        pos += chunk_len + 2;
     }
-    return false;
+    if (sv.empty()) return false;
+    size_t val = 0;
+    for (char c : sv) {
+        size_t d = 0;
+        if (c >= '0' && c <= '9')      d = static_cast<size_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<size_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = static_cast<size_t>(c - 'A' + 10);
+        else return false;
+        if (val > (std::numeric_limits<size_t>::max() - d) / 16) return false;
+        val = val * 16 + d;
+    }
+    out_len = val;
+    return true;
 }
 
-bool chunked_body_complete(std::string_view raw) {
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        const size_t crlf = raw.find("\r\n", pos);
-        if (crlf == std::string_view::npos) return false;
-        size_t size_end = crlf;
-        const size_t semi = raw.find(';', pos);
-        if (semi != std::string_view::npos && semi < crlf) size_end = semi;
-        size_t chunk_len = 0;
-        try {
-            chunk_len = static_cast<size_t>(std::stoull(std::string(raw.substr(pos, size_end - pos)), nullptr, 16));
-        } catch (...) {
-            return false;
+struct ChunkedBodyDecoder {
+    size_t raw_pos = 0;
+    size_t trailer_bytes = 0;
+    bool in_trailers = false;
+
+    static constexpr size_t kMaxSizeLineBytes = 4096;
+    static constexpr size_t kMaxTrailerBytes  = 65536;
+
+    ChunkedStatus feed(const std::string& raw, std::string& out, size_t max_body_bytes) {
+        while (!in_trailers) {
+            size_t crlf = raw.find("\r\n", raw_pos);
+            if (crlf == std::string::npos) {
+                if (raw.size() - raw_pos > kMaxSizeLineBytes) return ChunkedStatus::Invalid;
+                return ChunkedStatus::Incomplete;
+            }
+            if (crlf - raw_pos > kMaxSizeLineBytes) return ChunkedStatus::Invalid;
+            size_t chunk_len = 0;
+            if (!parse_chunk_size_hex(std::string_view(raw.data() + raw_pos, crlf - raw_pos), chunk_len)) {
+                return ChunkedStatus::Invalid;
+            }
+            const size_t data_pos = crlf + 2;
+            if (chunk_len == 0) {
+                raw_pos = data_pos;
+                in_trailers = true;
+                break;
+            }
+            if (chunk_len > max_body_bytes || out.size() > max_body_bytes - chunk_len) {
+                return ChunkedStatus::TooLarge;
+            }
+            const size_t avail = raw.size() - data_pos;
+            if (avail < chunk_len || (avail - chunk_len) < 2) {
+                return ChunkedStatus::Incomplete;
+            }
+            if (raw[data_pos + chunk_len] != '\r' || raw[data_pos + chunk_len + 1] != '\n') {
+                return ChunkedStatus::Invalid;
+            }
+            out.append(raw, data_pos, chunk_len);
+            raw_pos = data_pos + chunk_len + 2;
         }
-        pos = crlf + 2;
-        if (chunk_len == 0) return true;
-        if (chunk_len > raw.size() - pos || pos + chunk_len + 2 > raw.size()) return false;
-        if (raw.substr(pos + chunk_len, 2) != "\r\n") return false;
-        pos += chunk_len + 2;
+
+        while (in_trailers) {
+            size_t crlf = raw.find("\r\n", raw_pos);
+            if (crlf == std::string::npos) {
+                const size_t rem = raw.size() - raw_pos;
+                if (rem > kMaxTrailerBytes || trailer_bytes > kMaxTrailerBytes - rem) {
+                    return ChunkedStatus::Invalid;
+                }
+                return ChunkedStatus::Incomplete;
+            }
+            const size_t line_bytes = (crlf - raw_pos) + 2;
+            if (line_bytes > kMaxTrailerBytes || trailer_bytes > kMaxTrailerBytes - line_bytes) {
+                return ChunkedStatus::Invalid;
+            }
+            trailer_bytes += line_bytes;
+            if (crlf == raw_pos) {
+                raw_pos = crlf + 2;
+                return ChunkedStatus::Complete;
+            }
+            raw_pos = crlf + 2;
+        }
+        return ChunkedStatus::Incomplete;
     }
-    return false;
-}
+};
 
 bool send_100_continue(int fd) {
     static constexpr std::string_view msg = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -698,19 +747,35 @@ bool read_http_request(int fd, HttpRequest& req, size_t max_body_bytes,
                        && to_lower_ascii(te_it->second).find("chunked") != std::string::npos);
 
     if (is_chunked) {
-        while (!chunked_body_complete(body_raw)) {
-            if (body_raw.size() > max_body_bytes) { if (status_out) *status_out = 413; return false; }
+        req.body.clear();
+        ChunkedBodyDecoder decoder;
+        size_t total_wire_bytes = body_raw.size();
+        const size_t max_wire_bytes =
+            (max_body_bytes <= (std::numeric_limits<size_t>::max() - 65536) / 2)
+                ? (max_body_bytes * 2 + 65536)
+                : std::numeric_limits<size_t>::max();
+        while (true) {
+            ChunkedStatus st = decoder.feed(body_raw, req.body, max_body_bytes);
+            if (st == ChunkedStatus::Complete) return true;
+            if (st == ChunkedStatus::TooLarge) { if (status_out) *status_out = 413; return false; }
+            if (st == ChunkedStatus::Invalid)  { if (status_out) *status_out = 400; return false; }
+            if (decoder.raw_pos > 0) {
+                body_raw.erase(0, decoder.raw_pos);
+                decoder.raw_pos = 0;
+            }
+            if (total_wire_bytes >= max_wire_bytes) { if (status_out) *status_out = 413; return false; }
             ssize_t n = read_chunk();
             if (n == -2) { if (status_out) *status_out = 408; return false; }
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) continue;
-                break;
+                if (status_out) *status_out = 400;
+                return false;
             }
-            body_raw.append(tmp, static_cast<size_t>(n));
+            const size_t got = static_cast<size_t>(n);
+            if (got > max_wire_bytes - total_wire_bytes) { if (status_out) *status_out = 413; return false; }
+            total_wire_bytes += got;
+            body_raw.append(tmp, got);
         }
-        if (!decode_chunked_body(body_raw, req.body)) { if (status_out) *status_out = 400; return false; }
-        if (req.body.size() > max_body_bytes) { if (status_out) *status_out = 413; return false; }
-        return true;
     }
 
     size_t content_length = 0;
@@ -1331,7 +1396,11 @@ void HttpServer::accept_loop() {
                 client_fds_.insert(cfd);
             }
             std::thread([this, cfd]() {
-                handle_client(cfd);
+                try {
+                    handle_client(cfd);
+                } catch (...) {
+                    // Never allow an uncaught exception in a detached worker thread to std::terminate() the server.
+                }
                 {
                     std::lock_guard<std::mutex> lk(client_fds_mutex_);
                     client_fds_.erase(cfd);

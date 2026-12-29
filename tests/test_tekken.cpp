@@ -428,6 +428,34 @@ int main(int argc, char** argv) {
                     (big.size() / 1e6) / (dec_ms / 1e3));
     }
 
+    // 8. Multi-threaded BPE thread-pool stress test (>8 KiB with partial lane count n_tasks == 2 < num_lanes_)
+    //    Single '\n' split guarantees >=1 idle worker even on 4-vCPU CI runners, alternating with full-lane
+    //    encodes to exercise idle-worker wakeup against task_fn_ cleanup under ThreadSanitizer.
+    {
+        std::string two_chunk(4500, 'a');
+        two_chunk += "\nT";
+        two_chunk.append(4499, 'b');
+        CHECK(two_chunk.size() > 8192);
+
+        std::string full_lanes;
+        for (int i = 0; i < 250; ++i) {
+            full_lanes += "Tekken parallel BPE lane synchronization test 1234567890 with UTF-8 café!\n";
+        }
+        CHECK(full_lanes.size() > 16384);
+
+        const auto ref_two = tok.encode(two_chunk);
+        const auto ref_full = tok.encode(full_lanes);
+        CHECK(tok.decode(ref_two) == two_chunk);
+        CHECK(tok.decode(ref_full) == full_lanes);
+        for (int iter = 0; iter < 128; ++iter) {
+            CHECK(tok.encode(two_chunk) == ref_two);
+            if ((iter & 3) == 0) {
+                CHECK(tok.encode(full_lanes) == ref_full);
+            }
+        }
+        std::printf("[PASS] TekkenBpeThreadPool partial-lane (n_chunks=2) & full-lane stress roundtrip (128 iters)\n");
+    }
+
     std::printf("ALL TEKKEN V15 TESTS PASSED!\n");
     return 0;
 }

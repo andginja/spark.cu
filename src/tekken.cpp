@@ -945,7 +945,11 @@ public:
             }
         }
 
-        task_fn_ = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_fn_ = nullptr;
+            n_tasks_ = 0u;
+        }
         busy_.store(false, std::memory_order_release);
     }
 
