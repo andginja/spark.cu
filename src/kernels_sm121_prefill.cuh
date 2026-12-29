@@ -15207,13 +15207,49 @@ inline bool launch_dsa_sparse_mqa_fp8_g4_union_v12_mxfp8(
     int q_row_stride = 4096,
     int kv_len = 0) {
     if (T_sparse <= 0) return true;
-    if (!O_e4m3_out || !O_sf_swiz_out) return false;
+    if (!Q_in || !kv_fp8 || !topk_indices || !topk_lens ||
+        !O_e4m3_out || !O_sf_swiz_out) return false;
+    if (M_pad < T_sparse || topk_stride <= 0 || q_row_stride < 4096) return false;
+    if ((reinterpret_cast<uintptr_t>(O_e4m3_out) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(O_sf_swiz_out) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(Q_in) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(kv_fp8) & 15u) != 0u) return false;
+
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    int major = 0, minor = 0, max_smem = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlock, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (major < 8 || (major == 8 && minor < 9)) return false;
+
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, dsa_sparse_mqa_fp8_g4_union_v12_kernel<true>) != cudaSuccess ||
+        attr.maxThreadsPerBlock < 512 ||
+        attr.sharedSizeBytes > static_cast<size_t>(max_smem)) {
+        cudaGetLastError();
+        return false;
+    }
+    int occ = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occ, dsa_sparse_mqa_fp8_g4_union_v12_kernel<true>, 512, 0) != cudaSuccess ||
+        occ < 1) {
+        cudaGetLastError();
+        return false;
+    }
+
     const int grid = (T_sparse + 3) / 4;
     dsa_sparse_mqa_fp8_g4_union_v12_kernel<true><<<grid, 512, 0, stream>>>(
         Q_in, kv_fp8, topk_indices, topk_lens, nullptr,
         topk_stride, T_sparse, kv_len, page_table, q_row_stride,
         O_e4m3_out, O_sf_swiz_out, M_pad);
-    return true;
+    return cudaGetLastError() == cudaSuccess;
 }
 
 } // namespace chonk::kernels
