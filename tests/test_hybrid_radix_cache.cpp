@@ -315,6 +315,214 @@ static int test_decoupled_gdp_pool_eviction_and_pinning() {
     return 0;
 }
 
+static int test_provided_kv_page_ids_validation() {
+    HybridRadixCacheConfig cfg;
+    cfg.page_size     = 64u;
+    cfg.max_kv_pages  = 8u;
+    cfg.max_gdp_slots = 8u;
+    HybridRadixCache cache(cfg);
+
+    std::vector<int32_t> prefix = make_seq(128, 4000); // 2 pages
+
+    // Duplicate provided IDs must be rejected cleanly and leave the cache untouched.
+    {
+        std::vector<int32_t> out{};
+        const uint64_t tip = cache.insert_prefix(prefix, {1, 1}, &out);
+        CHECK(tip == 0ull);
+        CHECK(out.empty());
+        CHECK(cache.stats().resident_kv_pages == 0u);
+    }
+
+    // Out-of-range IDs (negative and >= max_kv_pages) must be rejected cleanly.
+    {
+        std::vector<int32_t> out{};
+        CHECK(cache.insert_prefix(prefix, {-1, 2}, &out) == 0ull);
+        CHECK(out.empty());
+        CHECK(cache.insert_prefix(prefix, {2, 8}, &out) == 0ull);
+        CHECK(out.empty());
+        CHECK(cache.stats().resident_kv_pages == 0u);
+    }
+
+    // A non-empty provided list shorter than the full-page count is invalid.
+    {
+        std::vector<int32_t> out{};
+        CHECK(cache.insert_prefix(prefix, {2}, &out) == 0ull);
+        CHECK(out.empty());
+        CHECK(cache.stats().resident_kv_pages == 0u);
+    }
+
+    // Invalid checkpoint insertion must fail without consuming page IDs.
+    {
+        CHECK(cache.attach_gdp_checkpoint(prefix, GdpCheckpointKind::Manual, false, {4, 4}) == -1);
+        CHECK(cache.attach_gdp_checkpoint(prefix, GdpCheckpointKind::Manual, false, {4, 99}) == -1);
+        CHECK(cache.stats().resident_kv_pages == 0u);
+        CHECK(cache.stats().resident_gdp_slots == 0u);
+    }
+
+    // The rejected attempts must not corrupt the free pool or consume the IDs.
+    {
+        std::vector<int32_t> out{};
+        const uint64_t tip = cache.insert_prefix(prefix, {2, 3}, &out);
+        CHECK(tip != 0ull);
+        CHECK(out.size() == 2u);
+        CHECK(out[0] == 2 && out[1] == 3);
+        CHECK(cache.stats().resident_kv_pages == 2u);
+    }
+
+    // Extra trailing IDs beyond full_pages are ignored (free, duplicate, out-of-range).
+    {
+        std::vector<int32_t> out{};
+        const uint64_t same_tip = cache.insert_prefix(prefix, {2, 3, 6}, &out);
+        CHECK(same_tip != 0ull);
+        CHECK(out.size() == 2u && out[0] == 2 && out[1] == 3);
+        CHECK(cache.stats().resident_kv_pages == 2u);
+
+        std::vector<int32_t> prefix_two = make_seq(128, 4300);
+        std::vector<int32_t> out_two{};
+        CHECK(cache.insert_prefix(prefix_two, {4, 5, 4, 99}, &out_two) != 0ull);
+        CHECK(out_two.size() == 2u && out_two[0] == 4 && out_two[1] == 5);
+
+        std::vector<int32_t> one_page = make_seq(64, 4900);
+        std::vector<int32_t> out_one{};
+        CHECK(cache.insert_prefix(one_page, {6}, &out_one) != 0ull);
+        CHECK(out_one.size() == 1u && out_one[0] == 6);
+    }
+
+    // With fewer than page_size tokens there are no full pages to consume, so
+    // unused trailing provided IDs must not reject checkpoint attachment.
+    {
+        std::vector<int32_t> short_prefix = make_seq(10, 4500);
+        const int32_t sid = cache.attach_gdp_checkpoint(
+            short_prefix, GdpCheckpointKind::Manual, false, {99, 99});
+        CHECK(sid >= 0);
+    }
+
+    std::printf("[PASS] provided KV page ID validation (duplicates, range, short list, trailing IDs, atomic failure)\n");
+    return 0;
+}
+
+static int test_provided_kv_page_ids_ownership_and_eviction() {
+    HybridRadixCacheConfig cfg;
+    cfg.page_size     = 64u;
+    cfg.max_kv_pages  = 8u;
+    cfg.max_gdp_slots = 8u;
+
+    std::vector<int32_t> evicted_kv_ids;
+    HybridRadixEvictCallbacks cbs;
+    cbs.on_evict_kv_page = [&](int32_t id) { evicted_kv_ids.push_back(id); };
+    HybridRadixCache cache(cfg, cbs);
+
+    std::vector<int32_t> prefix_a = make_seq(128, 5000); // 2 pages
+    std::vector<int32_t> a_pages{};
+    const uint64_t a_tip = cache.insert_prefix(prefix_a, {2, 3}, &a_pages);
+    CHECK(a_tip != 0ull);
+    CHECK(a_pages.size() == 2u && a_pages[0] == 2 && a_pages[1] == 3);
+
+    // Idempotent re-insertion of an existing prefix with the same IDs is accepted.
+    {
+        std::vector<int32_t> out{};
+        const uint64_t tip = cache.insert_prefix(prefix_a, {2, 3}, &out);
+        CHECK(tip == a_tip);
+        CHECK(out == a_pages);
+    }
+
+    // Inserting the same prefix with an already-owned ID for a new page must fail
+    // atomically (no double ownership / second node on page ID 3).
+    {
+        std::vector<int32_t> prefix_b = make_seq(128, 7000);
+        std::vector<int32_t> out{};
+        const uint64_t tip = cache.insert_prefix(prefix_b, {3, 4}, &out);
+        CHECK(tip == 0ull);
+        CHECK(out.empty());
+        CHECK(cache.stats().resident_kv_pages == 2u);
+    }
+
+    // Shared-prefix insertion may pass the already-owned IDs of matched pages,
+    // and consumes the free ID for the new tail page.
+    std::vector<int32_t> prefix_long = prefix_a;
+    auto tail = make_seq(64, 9000);
+    prefix_long.insert(prefix_long.end(), tail.begin(), tail.end()); // 3 pages
+    {
+        std::vector<int32_t> out{};
+        const uint64_t tip = cache.insert_prefix(prefix_long, {2, 3, 4}, &out);
+        CHECK(tip != 0ull);
+        CHECK(out.size() == 3u);
+        CHECK(out[0] == 2 && out[1] == 3 && out[2] == 4);
+        CHECK(cache.stats().resident_kv_pages == 3u);
+    }
+
+    // Another branch sharing page 0 must reject a provided ID owned by page 1.
+    {
+        std::vector<int32_t> prefix_d(prefix_a.begin(), prefix_a.begin() + 64);
+        auto d_tail = make_seq(64, 13000);
+        prefix_d.insert(prefix_d.end(), d_tail.begin(), d_tail.end());
+        std::vector<int32_t> out{};
+        CHECK(cache.insert_prefix(prefix_d, {2, 3}, &out) == 0ull);
+        CHECK(out.empty());
+        CHECK(cache.stats().resident_kv_pages == 3u);
+
+        std::vector<int32_t> out_ok{};
+        CHECK(cache.insert_prefix(prefix_d, {2, 5}, &out_ok) != 0ull);
+        CHECK(out_ok.size() == 2u && out_ok[0] == 2 && out_ok[1] == 5);
+        CHECK(cache.stats().resident_kv_pages == 4u);
+    }
+
+    // Extra trailing IDs owned by other nodes must also be ignored beyond full_pages.
+    {
+        std::vector<int32_t> prefix_e = make_seq(128, 14000);
+        std::vector<int32_t> out{};
+        CHECK(cache.insert_prefix(prefix_e, {6, 7, 2, 3}, &out) != 0ull);
+        CHECK(out.size() == 2u && out[0] == 6 && out[1] == 7);
+        CHECK(cache.stats().resident_kv_pages == 6u);
+    }
+
+    // Eviction recycles page IDs and makes them available again for provided IDs.
+    HybridRadixCacheConfig tiny_cfg = cfg;
+    tiny_cfg.max_kv_pages = 2u;
+    HybridRadixCache tiny(tiny_cfg);
+    std::vector<int32_t> tiny_evicted;
+    HybridRadixEvictCallbacks tiny_cbs;
+    tiny_cbs.on_evict_kv_page = [&](int32_t id) { tiny_evicted.push_back(id); };
+    tiny.set_evict_callbacks(tiny_cbs);
+
+    std::vector<int32_t> one = make_seq(128, 15000);
+    std::vector<int32_t> two = make_seq(128, 17000);
+    std::vector<int32_t> out{};
+    CHECK(tiny.insert_prefix(one, {0, 1}, &out) != 0ull);
+    CHECK(out.size() == 2u && out[0] == 0 && out[1] == 1);
+
+    // Duplicate ownership attempt must fail and not add a duplicate free entry.
+    std::vector<int32_t> dup_out{};
+    CHECK(tiny.insert_prefix(two, {0, 1}, &dup_out) == 0ull);
+    CHECK(dup_out.empty());
+    CHECK(tiny.stats().resident_kv_pages == 2u);
+    CHECK(tiny.stats().kv_evictions == 0ull);
+
+    // Evict both pages, then re-use the recycled IDs for a new insertion.
+    CHECK(tiny.evict_kv_leaves(2u) == 2u);
+    CHECK(tiny.stats().resident_kv_pages == 0u);
+    CHECK(tiny_evicted.size() == 2u);
+
+    std::vector<int32_t> reused{};
+    CHECK(tiny.insert_prefix(two, {1, 0}, &reused) != 0ull);
+    CHECK(reused.size() == 2u && reused[0] == 1 && reused[1] == 0);
+    CHECK(tiny.stats().resident_kv_pages == 2u);
+
+    // After another full eviction, internal allocation must yield two distinct IDs
+    // (no duplicate free-list entries from the earlier failed aliasing attempt).
+    CHECK(tiny.evict_kv_leaves(2u) == 2u);
+    CHECK(tiny.stats().resident_kv_pages == 0u);
+    std::vector<int32_t> internal_out{};
+    CHECK(tiny.insert_prefix(one, {}, &internal_out) != 0ull);
+    CHECK(internal_out.size() == 2u);
+    CHECK(internal_out[0] != internal_out[1]);
+    CHECK(internal_out[0] >= 0 && internal_out[0] < 2);
+    CHECK(internal_out[1] >= 0 && internal_out[1] < 2);
+
+    std::printf("[PASS] provided KV page ID ownership, shared-prefix, and eviction reuse semantics\n");
+    return 0;
+}
+
 static int test_kv_disk_store_o_direct_and_parallel_pread() {
     char tmpl[] = "/tmp/spark_skv_direct_test_XXXXXX";
     char* tmp_dir = ::mkdtemp(tmpl);
@@ -398,6 +606,8 @@ int main() {
     if (test_120k_nearest_recurrent_ancestor_and_semantic_plan() != 0) return 1;
     if (test_first_diverge_token_forensics() != 0) return 1;
     if (test_decoupled_gdp_pool_eviction_and_pinning() != 0) return 1;
+    if (test_provided_kv_page_ids_validation() != 0) return 1;
+    if (test_provided_kv_page_ids_ownership_and_eviction() != 0) return 1;
     if (test_kv_disk_store_o_direct_and_parallel_pread() != 0) return 1;
     std::printf("ALL HYBRID RADIX CACHE & O_DIRECT SKV TESTS PASSED!\n");
     return 0;
