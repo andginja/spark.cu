@@ -1819,6 +1819,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
     };
 
     req.sampling.temperature = 0.0f;
+    req.sampling.min_p = 0.0f;
     if (const auto* v = get_num("temperature"))
         req.sampling.temperature = static_cast<float>(v->as_double(0.0));
     if (const auto* v = get_num("top_p"))
