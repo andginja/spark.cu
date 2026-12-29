@@ -1420,6 +1420,113 @@ int main(int argc, char** argv) {
         std::printf("[PASS] stop()/submit() and stop()/prompt-logprobs enqueue races never hang\n");
     }
 
+    // 15. submit_and_stream() racing stop() and client cancellation must return promptly
+    //     with finalized stats (RequestHandle::stream waits for scheduler finish_slot()).
+    {
+        SchedulerConfig cfg;
+        cfg.max_batch = 1;
+        cfg.pin_pcore = false;
+        cfg.burst_coalesce_max_us = 0;
+
+        // (a) Active streaming request when stop() is called.
+        {
+            MockBatchBackend backend(1, 2000);
+            std::vector<int32_t> plan;
+            for (int t = 0; t < 128; ++t) plan.push_back(9100 + t);
+            plan.push_back(2);
+            backend.set_plan_for_seed(1500, std::move(plan));
+            ContinuousBatchScheduler sched(backend, cfg);
+            sched.start();
+
+            std::vector<int32_t> received;
+            GenerationStats st;
+            std::atomic<bool> got_token{false};
+            std::atomic<bool> done{false};
+            std::thread client([&]() {
+                ScheduledRequest req;
+                req.request_id = "stream-stop-race";
+                req.prompt_ids = {1, 3, 4};
+                req.sampling.seed = 1500;
+                req.sampling.max_tokens = 256;
+                sched.submit_and_stream(std::move(req), [&](int32_t tok) {
+                    received.push_back(tok);
+                    got_token.store(true, std::memory_order_release);
+                    return true;
+                }, st);
+                done.store(true, std::memory_order_release);
+            });
+            const auto token_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!got_token.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < token_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(got_token.load(std::memory_order_acquire));
+            sched.stop();
+            const auto done_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!done.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < done_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const bool returned = done.load(std::memory_order_acquire);
+            if (returned) client.join(); else client.detach();
+            CHECK(returned);
+            CHECK(st.finish_reason == "error");
+            CHECK(!st.error.empty());
+        }
+
+        // (b) Client cancellation mid-stream via is_client_alive().
+        {
+            MockBatchBackend backend(1, 2000);
+            std::vector<int32_t> plan;
+            for (int t = 0; t < 128; ++t) plan.push_back(9200 + t);
+            plan.push_back(2);
+            backend.set_plan_for_seed(1501, std::move(plan));
+            ContinuousBatchScheduler sched(backend, cfg);
+            sched.start();
+
+            std::vector<int32_t> received;
+            GenerationStats st;
+            std::atomic<bool> alive{true};
+            std::atomic<bool> got_token{false};
+            std::atomic<bool> done{false};
+            std::thread client([&]() {
+                ScheduledRequest req;
+                req.request_id = "stream-cancel-stats";
+                req.prompt_ids = {1, 3, 4};
+                req.sampling.seed = 1501;
+                req.sampling.max_tokens = 256;
+                sched.submit_and_stream(std::move(req), [&](int32_t tok) {
+                    received.push_back(tok);
+                    got_token.store(true, std::memory_order_release);
+                    return true;
+                }, st, [&]() { return alive.load(std::memory_order_acquire); });
+                done.store(true, std::memory_order_release);
+            });
+            const auto token_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!got_token.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < token_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(got_token.load(std::memory_order_acquire));
+            alive.store(false, std::memory_order_release);
+            const auto done_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!done.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < done_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const bool returned = done.load(std::memory_order_acquire);
+            if (returned) client.join(); else client.detach();
+            CHECK(returned);
+            sched.stop();
+            CHECK(st.cancelled == true);
+            CHECK(st.finish_reason == "stop");
+            CHECK(st.error.empty());
+            CHECK(received.size() >= 1);
+            CHECK(st.completion_tokens == static_cast<int32_t>(received.size()));
+        }
+        std::printf("[PASS] submit_and_stream() stop/cancel races return finalized stats promptly\n");
+    }
+
     std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");
     return 0;
 }
