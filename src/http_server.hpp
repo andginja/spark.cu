@@ -17,11 +17,13 @@
 namespace chonk {
 
 struct SamplingParams {
-    float temperature = 0.7f;
-    float top_p       = 0.95f;
-    float min_p       = 0.0f;
+    // Mistral 5 Nano chat defaults; 49152 leaves headroom above the 32768 max
+    // Think-Guard budget under the 0.75*max_tokens cap.
+    float temperature = 1.0f;
+    float top_p       = 1.0f;
+    float min_p       = 0.005f;
     int32_t top_k     = 0;
-    int32_t max_tokens = 4096;
+    int32_t max_tokens = 49152;
     int64_t seed      = -1;
     bool ignore_eos   = false;
     std::vector<std::string> stop;

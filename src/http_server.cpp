@@ -2210,24 +2210,24 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     };
 
     if (const auto* v = get_num("temperature"))
-        req.sampling.temperature = static_cast<float>(v->as_double(0.7));
+        req.sampling.temperature = static_cast<float>(v->as_double(1.0));
     if (const auto* v = get_num("top_p"))
-        req.sampling.top_p = static_cast<float>(v->as_double(0.95));
+        req.sampling.top_p = static_cast<float>(v->as_double(1.0));
     if (const auto* v = get_num("min_p"))
-        req.sampling.min_p = static_cast<float>(v->as_double(0.0));
+        req.sampling.min_p = static_cast<float>(v->as_double(0.005));
     if (const auto* v = get_num("top_k"))
         req.sampling.top_k = static_cast<int32_t>(v->as_int(0));
 
     bool explicit_max_tokens = false;
     if (const auto* v = root.get("max_completion_tokens"); v && v->is_number()) {
-        req.sampling.max_tokens = static_cast<int32_t>(v->as_int(4096));
+        req.sampling.max_tokens = static_cast<int32_t>(v->as_int(49152));
         explicit_max_tokens = true;
     } else if (const auto* v2 = root.get("max_tokens"); v2 && v2->is_number()) {
-        req.sampling.max_tokens = static_cast<int32_t>(v2->as_int(4096));
+        req.sampling.max_tokens = static_cast<int32_t>(v2->as_int(49152));
         explicit_max_tokens = true;
     } else if (sp_obj && sp_obj->is_object()) {
         if (const auto* v3 = sp_obj->get("max_new_tokens"); v3 && v3->is_number()) {
-            req.sampling.max_tokens = static_cast<int32_t>(v3->as_int(4096));
+            req.sampling.max_tokens = static_cast<int32_t>(v3->as_int(49152));
             explicit_max_tokens = true;
         }
     }
@@ -2607,11 +2607,11 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
 
     // Sampling
     if (const auto* v = root.get("max_tokens"); v && v->is_number())
-        req.sampling.max_tokens = static_cast<int32_t>(v->as_int(4096));
+        req.sampling.max_tokens = static_cast<int32_t>(v->as_int(49152));
     if (const auto* v = root.get("temperature"); v && v->is_number())
-        req.sampling.temperature = static_cast<float>(v->as_double(0.7));
+        req.sampling.temperature = static_cast<float>(v->as_double(1.0));
     if (const auto* v = root.get("top_p"); v && v->is_number())
-        req.sampling.top_p = static_cast<float>(v->as_double(0.95));
+        req.sampling.top_p = static_cast<float>(v->as_double(1.0));
     if (const auto* v = root.get("top_k"); v && v->is_number())
         req.sampling.top_k = static_cast<int32_t>(v->as_int(0));
     if (const auto* v = root.get("stop_sequences"); v && v->is_array()) {
