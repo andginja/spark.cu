@@ -865,10 +865,12 @@ private:
         if (out_has_provided) *out_has_provided = has_provided;
         if (!has_provided) return true;
         if (provided_kv_page_ids.size() < full_pages) return false;
+        if (full_pages == 0u) return true;
 
         std::unordered_map<int32_t, uint8_t> seen;
-        seen.reserve(provided_kv_page_ids.size());
-        for (int32_t id : provided_kv_page_ids) {
+        seen.reserve(full_pages);
+        for (uint32_t p = 0u; p < full_pages; ++p) {
+            const int32_t id = provided_kv_page_ids[p];
             if (id < 0 || static_cast<uint32_t>(id) >= cfg_.max_kv_pages) return false;
             if (!seen.emplace(id, 1u).second) return false;
         }

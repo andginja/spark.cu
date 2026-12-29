@@ -369,7 +369,35 @@ static int test_provided_kv_page_ids_validation() {
         CHECK(cache.stats().resident_kv_pages == 2u);
     }
 
-    std::printf("[PASS] provided KV page ID validation (duplicates, range, short list, atomic failure)\n");
+    // Extra trailing IDs beyond full_pages are ignored (free, duplicate, out-of-range).
+    {
+        std::vector<int32_t> out{};
+        const uint64_t same_tip = cache.insert_prefix(prefix, {2, 3, 6}, &out);
+        CHECK(same_tip != 0ull);
+        CHECK(out.size() == 2u && out[0] == 2 && out[1] == 3);
+        CHECK(cache.stats().resident_kv_pages == 2u);
+
+        std::vector<int32_t> prefix_two = make_seq(128, 4300);
+        std::vector<int32_t> out_two{};
+        CHECK(cache.insert_prefix(prefix_two, {4, 5, 4, 99}, &out_two) != 0ull);
+        CHECK(out_two.size() == 2u && out_two[0] == 4 && out_two[1] == 5);
+
+        std::vector<int32_t> one_page = make_seq(64, 4900);
+        std::vector<int32_t> out_one{};
+        CHECK(cache.insert_prefix(one_page, {6}, &out_one) != 0ull);
+        CHECK(out_one.size() == 1u && out_one[0] == 6);
+    }
+
+    // With fewer than page_size tokens there are no full pages to consume, so
+    // unused trailing provided IDs must not reject checkpoint attachment.
+    {
+        std::vector<int32_t> short_prefix = make_seq(10, 4500);
+        const int32_t sid = cache.attach_gdp_checkpoint(
+            short_prefix, GdpCheckpointKind::Manual, false, {99, 99});
+        CHECK(sid >= 0);
+    }
+
+    std::printf("[PASS] provided KV page ID validation (duplicates, range, short list, trailing IDs, atomic failure)\n");
     return 0;
 }
 
@@ -437,6 +465,15 @@ static int test_provided_kv_page_ids_ownership_and_eviction() {
         CHECK(cache.insert_prefix(prefix_d, {2, 5}, &out_ok) != 0ull);
         CHECK(out_ok.size() == 2u && out_ok[0] == 2 && out_ok[1] == 5);
         CHECK(cache.stats().resident_kv_pages == 4u);
+    }
+
+    // Extra trailing IDs owned by other nodes must also be ignored beyond full_pages.
+    {
+        std::vector<int32_t> prefix_e = make_seq(128, 14000);
+        std::vector<int32_t> out{};
+        CHECK(cache.insert_prefix(prefix_e, {6, 7, 2, 3}, &out) != 0ull);
+        CHECK(out.size() == 2u && out[0] == 6 && out[1] == 7);
+        CHECK(cache.stats().resident_kv_pages == 6u);
     }
 
     // Eviction recycles page IDs and makes them available again for provided IDs.
