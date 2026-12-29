@@ -9,6 +9,7 @@
 #include "scratch_vram_budget.hpp"
 #include "vmm_slab.hpp"
 #include "dflash_batch_state.hpp"
+#include "graph_cache_state.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -1018,6 +1019,39 @@ public:
     static constexpr int kMaxMtpBatchSlots = 32; // V8: Up to 32 concurrent sequences in 1-Graph Batched MTP (B=1..8 k<=3, B=9..32 k=1)
     static constexpr int kMaxVerifySlots = 32;   // V8: Supports up to K=31 Suffix Big-Jump / DFlash2 verify tokens!
     static constexpr int kKvPageSize = 64;
+    // Bounded CUDA-Graph cache cardinalities for variant-keyed graphs (all lazily allocated).
+    static constexpr int kBatchM1GraphVariants        = 8;
+    static constexpr int kDflashDraftGraphVariants    = 16;
+    static constexpr int kDflashFusedGraphVariants    = 128;
+    static constexpr int kDflashTreeGraphVariants     = 1280;
+    static constexpr int kMtpC1FusedGraphVariants     = 16;
+    static constexpr int kMtpC1FusedSampleVariants    = 4;
+    static constexpr int kMtpC1SampleGpuVariants      = 16;
+    static constexpr int kMtpC1Tree5Variants          = 16;
+    static constexpr int kMtpC1Tree6Variants          = 4;
+    static constexpr int kMtpC1MorphVariants          = 16;
+    static constexpr int kMtpC1DynMorphVariants       = 256;
+    static constexpr int kDflashV10BlkVariants        = 13;  // M_blk 4..12
+    static constexpr int kPeagle3MVariants            = 9;   // M 2..8
+    // Small bounded key->graph cache used where a graph depends on slot plus a
+    // handful of runtime-selected variants (tiers/DoSA/forks/flags).
+    template <int Cap>
+    struct GraphVariantCache {
+        cudaGraphExec_t exec[Cap] = {};
+        int key[Cap] = {};
+        int next = 0;
+        int acquire(int k) {
+            for (int i = 0; i < Cap; ++i) {
+                if (exec[i] != nullptr && key[i] == k) return i;
+            }
+            for (int i = 0; i < Cap; ++i) {
+                if (exec[i] == nullptr) return i;
+            }
+            const int i = next;
+            next = (next + 1) % Cap;
+            return i;
+        }
+    };
 
     int alloc_slot();                        // Allocate an active sequence slot in 0..15 (-1 if full)
     void free_slot(int slot);                // Free slot & decrement ref-counts on its KV pages
@@ -1984,10 +2018,9 @@ private:
         float*   d_slot_probs = nullptr;        // [12]
         int32_t* d_sched_mver = nullptr;        // [1]
         // Zero-Host-Sync CUDA 13 Graphs: per-T_sync tiny draft graphs + 1 shared 4-way IF verify graph!
-        cudaGraphExec_t g_draft[kMaxVerifySlots + 1] = {};
-        int g_draft_key[kMaxVerifySlots + 1] = {};
-        cudaGraphExec_t g_verify_4way = nullptr;
-        int g_verify_4way_key = -1;
+        GraphVariantCache<4> g_draft[kMaxBatchSlots][kMaxVerifySlots + 1];
+        cudaGraphExec_t g_verify_4way[kMaxBatchSlots][2] = {};
+        int g_verify_4way_key[kMaxBatchSlots][2] = {};
     };
     DFlashV10State dflash_v10_;
     void ensure_prefill_s2_col_tmp();
@@ -2116,27 +2149,27 @@ private:
     int g_batch_mtp3_key_[kMaxMtpBatchSlots + 1][4] = {};
     cudaGraphExec_t g_batch_mtp3_sample_[kMaxMtpBatchSlots + 1][4] = {};// [B=1..32][k=1..3] stochastic Top-512 1-Graph Fused MTP!
     int g_batch_mtp3_sample_key_[kMaxMtpBatchSlots + 1][4] = {};
-    cudaGraphExec_t g_batch_m1_[kMaxBatchSlots + 1] = {};            // [B=1..64] non-MTP batched decode!
-    int g_batch_m1_key_[kMaxBatchSlots + 1] = {};
+    cudaGraphExec_t g_batch_m1_[kMaxBatchSlots + 1][kBatchM1GraphVariants] = {}; // [B=1..64][p_common variant]
+    int g_batch_m1_key_[kMaxBatchSlots + 1][kBatchM1GraphVariants] = {};
+    int g_batch_m1_next_[kMaxBatchSlots + 1] = {};
     // V3/V5 C1 Dynamic MTP / Prompt-Lookup / DFlash2 Captured Graphs + Pinned Confidence Readback!
-    cudaGraphExec_t g_trunk_verify_c1_[kMaxVerifySlots + 1] = {}; // [M_ver=2..16]
-    int g_trunk_verify_c1_key_[kMaxVerifySlots + 1] = {};
-    cudaGraphExec_t g_trunk_verify_c1_sample_[kMaxVerifySlots + 1] = {}; // [M_ver=2..16] stochastic Top-512
-    int g_trunk_verify_c1_sample_key_[kMaxVerifySlots + 1] = {};
-    cudaGraphExec_t g_mtp_c1_sync_[kMaxVerifySlots + 1] = {};     // [n_sync=1..16]
-    int g_mtp_c1_sync_key_[kMaxVerifySlots + 1] = {};
-    cudaGraphExec_t g_mtp_c1_step1_ = nullptr;
-    int g_mtp_c1_step1_key_ = -1;
-    // Zero-sync 1-Graph Fused C1 MTP-3/4/5/6 (slot-aware, T_sync=1..16, 0 intermediate host syncs!)
-    cudaGraphExec_t g_mtp_c1_fused_[4][kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_fused_key_[4][kMaxVerifySlots + 1] = {};
-    cudaGraphExec_t g_mtp_c1_fused_sample_[4][kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_fused_sample_key_[4][kMaxVerifySlots + 1] = {};
-    // V4 Track C: Zero-sync 1-Graph 5-Node & 6-Node Speculative Trees (slot-aware, T_sync=1..16)
-    cudaGraphExec_t g_mtp_c1_tree5_[kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_tree5_key_[kMaxVerifySlots + 1] = {};
-    cudaGraphExec_t g_mtp_c1_tree6_[kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_tree6_key_[kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_trunk_verify_c1_[kMaxBatchSlots][kMaxVerifySlots + 1] = {}; // [slot][M_ver]
+    int g_trunk_verify_c1_key_[kMaxBatchSlots][kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_trunk_verify_c1_sample_[kMaxBatchSlots][kMaxVerifySlots + 1] = {}; // [slot][M_ver] stochastic
+    int g_trunk_verify_c1_sample_key_[kMaxBatchSlots][kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_mtp_c1_sync_[kMaxBatchSlots][2][kMaxVerifySlots + 1] = {}; // [slot][allow_shortlist][n_sync]
+    int g_mtp_c1_sync_key_[kMaxBatchSlots][2][kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_mtp_c1_step1_[kMaxBatchSlots][2] = {};
+    int g_mtp_c1_step1_key_[kMaxBatchSlots][2] = {};
+    // Zero-sync 1-Graph Fused C1 MTP-3/4/5/6 (slot + variant aware, T_sync=1..16)
+    GraphVariantCache<4> g_mtp_c1_fused_[kMaxBatchSlots][4][kMaxVerifySlots + 1];
+    cudaGraphExec_t g_mtp_c1_fused_sample_[kMaxBatchSlots][4][kMaxVerifySlots + 1][kMtpC1FusedSampleVariants] = {};
+    int g_mtp_c1_fused_sample_key_[kMaxBatchSlots][4][kMaxVerifySlots + 1][kMtpC1FusedSampleVariants] = {};
+    // V4 Track C: Zero-sync 1-Graph 5-Node & 6-Node Speculative Trees (slot + variant aware)
+    cudaGraphExec_t g_mtp_c1_tree5_[kMaxBatchSlots][kMaxVerifySlots + 1][kMtpC1Tree5Variants] = {};
+    int g_mtp_c1_tree5_key_[kMaxBatchSlots][kMaxVerifySlots + 1][kMtpC1Tree5Variants] = {};
+    cudaGraphExec_t g_mtp_c1_tree6_[kMaxBatchSlots][kMaxVerifySlots + 1][kMtpC1Tree6Variants] = {};
+    int g_mtp_c1_tree6_key_[kMaxBatchSlots][kMaxVerifySlots + 1][kMtpC1Tree6Variants] = {};
     // V5 Native DFlash2 Weights, KV Cache, Scratch & Captured Draft Graphs!
     DFlashWeights dflash_w_;
     int dflash_cache_slot_ = -1;
@@ -2184,12 +2217,12 @@ private:
     int32_t* d_dflash_ctx_len_dev_ = nullptr;       // [1] device ctx_len for 1-graph fused [Ingest -> Draft -> Verify]
     __half*  d_dflash_x_h_ = nullptr;               // [16 * 15360] dedicated FP16 scratch for fc NVFP4 ingest
     void*    d_dflash_sample_params_ = nullptr;     // opaque DFlashSampleParamsGpu* [1] for CUDA-graphed T>0
-    cudaGraphExec_t g_dflash_draft_[kMaxVerifySlots + 1] = {}; // [B=2..16] captured draft graph!
-    int g_dflash_draft_key_[kMaxVerifySlots + 1] = {};
+    cudaGraphExec_t g_dflash_draft_[kMaxVerifySlots + 1][4][kDflashDraftGraphVariants] = {}; // [B][slot][variant]
+    int g_dflash_draft_key_[kMaxVerifySlots + 1][4][kDflashDraftGraphVariants] = {};
     cudaGraphExec_t g_dflash_ingest_[17] = {};       // [T_sync=1..16] captured DFlash2 tap ingest graph (device pos!)
     int g_dflash_ingest_key_[17] = {};
-    cudaGraphExec_t g_dflash_fused_[17][17] = {};   // [B=2..16][T_sync=0..16] 1-graph fused [Ingest+Draft+Verify]!
-    int g_dflash_fused_key_[17][17] = {};
+    cudaGraphExec_t g_dflash_fused_[17][4][kDflashFusedGraphVariants] = {}; // [B][slot][variant]
+    int g_dflash_fused_key_[17][4][kDflashFusedGraphVariants] = {};
     // V11 Tree-DFlash2 device metadata & captured 1-graph [Draft -> BuildTree16 -> TrunkTree16Verify]
     void*     d_dflash_tree_slot_meta_ = nullptr;        // [4] DFlashTreeSlotMeta
     void*     d_dflash_tree_build_meta_ = nullptr;       // [1] DFlashTreeBuildMeta
@@ -2204,8 +2237,7 @@ private:
     int8_t*   d_dflash_multistem_parents_ = nullptr;     // [24]
     void*     d_dflash_multistem_meta_ = nullptr;        // [1] DFlash3MultiStemMeta
     float*    d_dflash_eagle_p0_ = nullptr;              // [1]
-    cudaGraphExec_t g_dflash_tree_fused_[17][2] = {};    // [B=2..16][has_eagle_alt=0..1]
-    int g_dflash_tree_fused_key_[17][2] = {};
+    GraphVariantCache<8> g_dflash_tree_fused_[17][4][2]; // [B][slot][has_eagle_alt] bounded variant cache
     // V12 Front 1 Phase 3: Lazily-allocated Multi-Slot FP8 DFlash2 KV Cache, Scratch & Captured Graphs (B=2..8, M<=32)
     bool     dflash_batch_alloc_ = false;
     DFlashConfOut* d_dflash_batch_conf_ = nullptr; // [kMaxDflashBatchSlots] per-slot confidence summaries
@@ -2296,16 +2328,14 @@ private:
     float*    d_peagle3_min_prob_ = nullptr;      // [1]
     int32_t*  d_peagle3_run_p2_ = nullptr;        // [1]
     __nv_bfloat16* d_peagle3_h_out_ = nullptr;    // [8 * 3072]
-    cudaGraphExec_t g_mtp_c1_fused_sample_gpu_[4][kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_fused_sample_gpu_key_[4][kMaxVerifySlots + 1] = {};
-    cudaGraphExec_t g_mtp_c1_tree5_sample_gpu_[kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_tree5_sample_gpu_key_[kMaxVerifySlots + 1] = {};
-    cudaGraphExec_t g_mtp_c1_bushy_tree5_sample_gpu_[kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_bushy_tree5_sample_gpu_key_[kMaxVerifySlots + 1] = {};
-    cudaGraphExec_t g_mtp_c1_morph_[kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_morph_key_[kMaxVerifySlots + 1] = {};
-    cudaGraphExec_t g_mtp_c1_dyn_morph_[kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_dyn_morph_key_[kMaxVerifySlots + 1] = {};
+    GraphVariantCache<4> g_mtp_c1_fused_sample_gpu_[kMaxBatchSlots][4][kMaxVerifySlots + 1];
+    cudaGraphExec_t g_mtp_c1_tree5_sample_gpu_[kMaxBatchSlots][kMaxVerifySlots + 1][kMtpC1SampleGpuVariants] = {};
+    int g_mtp_c1_tree5_sample_gpu_key_[kMaxBatchSlots][kMaxVerifySlots + 1][kMtpC1SampleGpuVariants] = {};
+    cudaGraphExec_t g_mtp_c1_bushy_tree5_sample_gpu_[kMaxBatchSlots][kMaxVerifySlots + 1][kMtpC1SampleGpuVariants] = {};
+    int g_mtp_c1_bushy_tree5_sample_gpu_key_[kMaxBatchSlots][kMaxVerifySlots + 1][kMtpC1SampleGpuVariants] = {};
+    cudaGraphExec_t g_mtp_c1_morph_[kMaxBatchSlots][kMaxVerifySlots + 1][kMtpC1MorphVariants] = {};
+    int g_mtp_c1_morph_key_[kMaxBatchSlots][kMaxVerifySlots + 1][kMtpC1MorphVariants] = {};
+    GraphVariantCache<8> g_mtp_c1_dyn_morph_[kMaxBatchSlots][kMaxVerifySlots + 1];
     float* d_dyn_morph_p_cum_ = nullptr;          // [4] cumulative draft stats {P3, E_c3, ...} for 3-way Renewal-Reward Dyn-Morph
     // Wave 7B: 3-Tier FR-Spec + Per-Slot Dynamic Context OOV-512 Exact FP8 Rescore
     static constexpr int kSlotOovCap = chonk::kDraftOovCap;
@@ -2327,11 +2357,11 @@ private:
     int      slot_band1_cnt_[kMaxBatchSlots] = {};
     bool     slot_use_band1_tier_[kMaxBatchSlots] = {};
     void     sync_slot_oov_to_device(int slot, int active_v_scan);
-    cudaGraphExec_t g_mtp_c1_while_[kMaxVerifySlots + 1] = {};
-    int g_mtp_c1_while_key_[kMaxVerifySlots + 1] = {};
-    cudaGraphExec_t g_peagle3_p_draft_ = nullptr;
-    cudaGraph_t     g_peagle3_p_graph_ = nullptr;
-    int g_peagle3_p_key_ = -1;
+    cudaGraphExec_t g_mtp_c1_while_[kMaxBatchSlots][2][kMaxVerifySlots + 1][7] = {}; // [slot][allow][n_sync][max_k_draft]
+    int g_mtp_c1_while_key_[kMaxBatchSlots][2][kMaxVerifySlots + 1][7] = {};
+    cudaGraphExec_t g_peagle3_p_draft_[kMaxBatchSlots][kPeagle3MVariants][2] = {};
+    cudaGraph_t     g_peagle3_p_graph_[kMaxBatchSlots][kPeagle3MVariants][2] = {};
+    int g_peagle3_p_key_[kMaxBatchSlots][kPeagle3MVariants][2] = {};
     // Output & MTP scratch
     __nv_bfloat16* d_final_hidden_ = nullptr;  // [T, 3072]
     // V7 3-Tap Zero-Init Residual EAGLE-3 (taps at canonical blocks {2, 20, 39}; 0 bytes when absent!)
