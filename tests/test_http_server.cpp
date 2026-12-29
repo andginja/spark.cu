@@ -1120,6 +1120,66 @@ int main(int argc, char** argv) {
         std::printf("[PASS] stop sequences (chat/completions/Anthropic, streaming + non-streaming)\n");
     }
 
+    // 10. Chat and Anthropic defaults when the request omits sampling/token limits.
+    {
+        HttpServerConfig defcfg;
+        defcfg.host = "127.0.0.1";
+        defcfg.port = 0;
+        defcfg.max_model_len = 1048576;
+        GenerationRequest last_default;
+        std::mutex default_mu;
+        auto default_gen = [&](const GenerationRequest& req,
+                               const TokenEmitFn& emit_token,
+                               GenerationStats& st) {
+            {
+                std::lock_guard<std::mutex> lk(default_mu);
+                last_default = req;
+            }
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            for (int32_t id : tok.encode("OK")) {
+                ++st.completion_tokens;
+                if (!emit_token(id)) break;
+            }
+            emit_token(tok.special().eos);
+            st.finish_reason = "stop";
+        };
+        auto check_defaults = [&]() -> int {
+            CHECK(last_default.sampling.temperature > 0.999f && last_default.sampling.temperature < 1.001f);
+            CHECK(last_default.sampling.top_p > 0.999f && last_default.sampling.top_p < 1.001f);
+            CHECK(last_default.sampling.min_p > 0.0049f && last_default.sampling.min_p < 0.0051f);
+            CHECK(last_default.sampling.max_tokens == 49152);
+            return 0;
+        };
+
+        HttpServer srv_def(defcfg, tok, default_gen);
+        int port_def = srv_def.start(&err);
+        CHECK(port_def > 0);
+        auto post_def = [&](const char* path, const std::string& body) {
+            std::string req = std::string("POST ") + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(port_def, req);
+        };
+
+        auto r_chat = post_def("/v1/chat/completions",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r_chat.find("200 OK") != std::string::npos);
+        {
+            std::lock_guard<std::mutex> lk(default_mu);
+            CHECK(check_defaults() == 0);
+        }
+
+        auto r_msg = post_def("/v1/messages",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r_msg.find("200 OK") != std::string::npos);
+        {
+            std::lock_guard<std::mutex> lk(default_mu);
+            CHECK(check_defaults() == 0);
+        }
+        srv_def.stop();
+        std::printf("[PASS] Chat/Anthropic default sampling & max_tokens contract\n");
+    }
+
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");
     return 0;
 }
