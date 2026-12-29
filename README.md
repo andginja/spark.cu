@@ -54,6 +54,14 @@ make -j
 
 > **Arch target:** Defaults to `ARCH=sm_121a` (NVIDIA DGX Spark GB10, native Blackwell `W4A4` Tensor Cores). For RTX 50 / RTX PRO 6000 Blackwell (`sm_120a`), pass `make -j ARCH=sm_120a`.
 
+**Optional WebP, AVIF and HEIC input:** Install `pkg-config`, `libwebp-dev`, `libheif-dev`
+(libheif 1.13+), and the libheif AV1 and HEVC decoders (Ubuntu 24.04:
+`libheif-plugin-aomdec` and `libheif-plugin-libde265`). Run `make IMAGE_CODECS=1 test_vision_host`
+and `make -B IMAGE_CODECS=1 engine` (force a rebuild when switching modes).
+Detection uses the image bytes, not the URL or MIME label. This supports still WebP
+and the primary HEIF image, up to 64 Mi pixels and 16,384 pixels per side.
+Without this option, the bundled stb decoder needs no additional libraries.
+
 ### 2. Download Model + Drafters (Recommended `v12-crown` Setup · `0 B` Extra Quant Files)
 
 `spark.cu` is a single standalone engine that natively runs both **DFlash2** (`1.1 GB` parallel block-diffusion drafter) and **3-Tap EAGLE-3** (`209 MB` sequential drafter) inside our own CUDA 13 kernels, dynamically morphing between them token-by-token with exact target verification:
