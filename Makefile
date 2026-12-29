@@ -239,8 +239,26 @@ $(BUILD_DIR)/bench_mxfp4_fp8: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(
 $(BUILD_DIR)/bench_mxfp4_fp8_exact: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCC_EXACT) $< -o $@
 
-$(BUILD_DIR)/spark-cu: $(SRC_DIR)/main.cpp $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(CORE_SRCS) $(HOST_SRCS) $(SRC_DIR)/model.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/http_server.hpp $(CORE_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(SRC_DIR)/main.cpp $(CORE_SRCS) $(HOST_SRCS) -lcublas -lcublasLt -o $@
+# Incremental engine build: one object per source, linked at the end (so -j can
+# compile the sources in parallel and a small edit rebuilds one object only).
+ENGINE_HOST_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/eng_%.o,$(CORE_SRCS) $(HOST_SRCS))
+ENGINE_CUDA_OBJS := $(BUILD_DIR)/eng_model.o $(BUILD_DIR)/eng_vision.o $(BUILD_DIR)/eng_main.o
+ENGINE_COMMON_HDRS := $(SRC_DIR)/model.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/http_server.hpp $(CORE_HDRS)
+
+$(BUILD_DIR)/spark-cu: $(ENGINE_HOST_OBJS) $(ENGINE_CUDA_OBJS)
+	$(NVCC) $(NVCCFLAGS) $(ENGINE_HOST_OBJS) $(ENGINE_CUDA_OBJS) -lcublas -lcublasLt -o $@
+
+$(BUILD_DIR)/eng_%.o: $(SRC_DIR)/%.cpp $(CORE_HDRS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -isystem $(CUDA_INC) -c $< -o $@
+
+$(BUILD_DIR)/eng_model.o: $(SRC_DIR)/model.cu $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/eng_vision.o: $(SRC_DIR)/vision.cu $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/eng_main.o: $(SRC_DIR)/main.cpp $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/bench_prefill_v2: $(TEST_DIR)/bench_prefill_v2.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -lcublas -lcublasLt -o $@
