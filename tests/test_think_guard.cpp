@@ -204,7 +204,7 @@ int main() {
         // Two more occurrences (6 total) should still trigger the guard.
         for (int rep = 4; rep < 6 && !fired; ++rep) {
             auto sep = tg.on_token(9000 + rep);
-            if (sep.force_close_think) fired = true;
+            if (sep.force_close_think && sep.trigger == GuardTrigger::ThinkRepetition) fired = true;
             for (int t = 0; t < 16 && !fired; ++t) {
                 auto act = tg.on_token(7000 + t);
                 if (act.force_close_think && act.trigger == GuardTrigger::ThinkRepetition) fired = true;

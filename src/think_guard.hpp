@@ -98,7 +98,7 @@ struct ThinkGuardConfig {
     int32_t think_rep_min_period = 2;
     int32_t think_rep_max_period = 64;
     int32_t think_rep_repeats = 4;     // K consecutive repeats of period P
-    int32_t think_rep_ngram = 16;      // non-contiguous 16-gram K repeats in think window
+    int32_t think_rep_ngram = 16;      // non-contiguous n-gram length (repeat count: think_rep_ngram_repeats)
     int32_t think_rep_ngram_repeats = 6; // K window ngram repeats; 6 avoids URL/citation false positives
 
     // Visible output repetition detector (`visible_rep` -> force_stop, disabled in [TOOL_CALLS])
