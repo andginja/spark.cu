@@ -1049,12 +1049,13 @@ public:
     static constexpr int kPeagle3MVariants            = 9;   // M 2..8
     // Small bounded key->graph cache used where a graph depends on slot plus a
     // handful of runtime-selected variants (tiers/DoSA/forks/flags).
+    static constexpr uint64_t kGraphKeyInvalid = ~0ULL;
     template <int Cap>
     struct GraphVariantCache {
         cudaGraphExec_t exec[Cap] = {};
-        int key[Cap] = {};
+        uint64_t key[Cap] = {};
         int next = 0;
-        int acquire(int k) {
+        int acquire(uint64_t k) {
             for (int i = 0; i < Cap; ++i) {
                 if (exec[i] != nullptr && key[i] == k) return i;
             }
@@ -2390,6 +2391,10 @@ private:
     cudaGraphExec_t g_mtp_round0_sample_[4][4] = {};      // [depth_idx][allow/fast]
     cudaGraphExec_t g_mtp_round_sample_[4][kMaxVerifySlots + 1][4] = {};
     void destroy_graphs();
+    // Slot-indexed graph execs are released when a slot is freed, except for the
+    // prewarmed slots below, so resident graph memory tracks active slots only.
+    static constexpr int kPrewarmGraphSlots = 2;
+    void release_slot_graphs(int slot);
 
     // Internal helpers
     void* gpu_alloc(size_t bytes);

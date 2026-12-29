@@ -1705,7 +1705,7 @@ void NemoChonkEngine::destroy_graphs() {
                 auto& wc = g_mtp_c1_while_[sl][al][i];
                 for (int v = 0; v < kMtpC1WhileGraphVariants; ++v) {
                     destroy_exec(wc.exec[v]);
-                    wc.key[v] = -1;
+                    wc.key[v] = kGraphKeyInvalid;
                 }
                 wc.next = 0;
             }
@@ -1736,10 +1736,10 @@ void NemoChonkEngine::destroy_graphs() {
                 destroy_exec(g_mtp_c1_tree6_[sl][m][v]);
             }
             auto& dmc = g_mtp_c1_dyn_morph_[sl][m];
-            for (int v = 0; v < kMtpC1DynMorphVariants; ++v) {
-                destroy_exec(dmc.exec[v]);
-                dmc.key[v] = -1;
-            }
+                for (int v = 0; v < kMtpC1DynMorphVariants; ++v) {
+                    destroy_exec(dmc.exec[v]);
+                    dmc.key[v] = kGraphKeyInvalid;
+                }
             dmc.next = 0;
             for (int mb = 0; mb < kDflashV10DraftBlkVals; ++mb) {
                 for (int al = 0; al < 2; ++al) {
@@ -1787,6 +1787,76 @@ void NemoChonkEngine::destroy_graphs() {
         }
     }
     scratch_ctrl_.on_graphs_destroyed(had_any_graph, scratch_teardown_);
+}
+
+void NemoChonkEngine::release_slot_graphs(int slot) {
+    if (slot < 0 || slot >= kMaxBatchSlots) return;
+    auto destroy_exec = [](cudaGraphExec_t& g) {
+        if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    };
+    auto destroy_cache = [&](auto& cache) {
+        for (int v = 0; v < static_cast<int>(sizeof(cache.exec) / sizeof(cache.exec[0])); ++v) {
+            destroy_exec(cache.exec[v]);
+            cache.key[v] = kGraphKeyInvalid;
+            cache.next = 0;
+        }
+    };
+    for (int m = 0; m <= kMaxVerifySlots; ++m) {
+        for (int v = 0; v < kTrunkVerifyGraphVariants; ++v) {
+            destroy_exec(g_trunk_verify_c1_[slot][m][v]);
+            destroy_exec(g_trunk_verify_c1_sample_[slot][m][v]);
+        }
+        for (int d = 0; d < 4; ++d) {
+            for (int v = 0; v < kMtpC1FusedGraphVariants; ++v) destroy_exec(g_mtp_c1_fused_[slot][d][m][v]);
+            for (int v = 0; v < kMtpC1FusedSampleVariants; ++v) destroy_exec(g_mtp_c1_fused_sample_[slot][d][m][v]);
+            for (int v = 0; v < kMtpC1SampleGpuVariants; ++v) destroy_exec(g_mtp_c1_fused_sample_gpu_[slot][d][m][v]);
+        }
+        for (int v = 0; v < kMtpC1SampleGpuVariants; ++v) {
+            destroy_exec(g_mtp_c1_tree5_sample_gpu_[slot][m][v]);
+            destroy_exec(g_mtp_c1_bushy_tree5_sample_gpu_[slot][m][v]);
+        }
+        for (int v = 0; v < kMtpC1Tree5Variants; ++v) {
+            destroy_exec(g_mtp_c1_tree5_[slot][m][v]);
+            destroy_exec(g_mtp_c1_morph_[slot][m][v]);
+        }
+        for (int v = 0; v < kMtpC1Tree6Variants; ++v) destroy_exec(g_mtp_c1_tree6_[slot][m][v]);
+        destroy_cache(g_mtp_c1_dyn_morph_[slot][m]);
+        if (slot < 4) {
+            for (int v = 0; v < kDflashDraftGraphVariants; ++v) destroy_exec(g_dflash_draft_[m][slot][v]);
+            if (m <= 16) {
+                for (int v = 0; v < kDflashFusedGraphVariants; ++v) destroy_exec(g_dflash_fused_[m][slot][v]);
+                for (int ea = 0; ea < 2; ++ea) {
+                    for (int v = 0; v < kDflashTreeGraphVariants; ++v) destroy_exec(g_dflash_tree_fused_[m][slot][ea][v]);
+                }
+            }
+        }
+        for (int mb = 0; mb < kDflashV10DraftBlkVals; ++mb) {
+            for (int al = 0; al < 2; ++al) {
+                for (int dl = 0; dl < 2; ++dl) destroy_exec(dflash_v10_.g_draft[slot][m][mb][al][dl]);
+            }
+        }
+    }
+    for (int al = 0; al < 2; ++al) {
+        destroy_exec(g_mtp_c1_step1_[slot][al]);
+        g_mtp_c1_step1_key_[slot][al] = -1;
+        for (int i = 0; i <= kMaxVerifySlots; ++i) {
+            destroy_exec(g_mtp_c1_sync_[slot][al][i]);
+            g_mtp_c1_sync_key_[slot][al][i] = -1;
+            destroy_cache(g_mtp_c1_while_[slot][al][i]);
+        }
+        destroy_exec(dflash_v10_.g_verify_4way[slot][al]);
+        dflash_v10_.g_verify_4way_key[slot][al] = -1;
+    }
+    for (int mi = 0; mi < kPeagle3MVariants; ++mi) {
+        for (int al = 0; al < 2; ++al) {
+            destroy_exec(g_peagle3_p_draft_[slot][mi][al]);
+            if (g_peagle3_p_graph_[slot][mi][al]) {
+                cudaGraphDestroy(g_peagle3_p_graph_[slot][mi][al]);
+                g_peagle3_p_graph_[slot][mi][al] = nullptr;
+            }
+            g_peagle3_p_key_[slot][mi][al] = -1;
+        }
+    }
 }
 
 void NemoChonkEngine::free_gdp_chunk_ws() {
@@ -6187,6 +6257,7 @@ int NemoChonkEngine::alloc_slot() {
 void NemoChonkEngine::free_slot(int slot) {
     if (slot < 0 || slot >= kMaxBatchSlots) return;
     reset_slot(slot);
+    if (slot >= kPrewarmGraphSlots) release_slot_graphs(slot);
     slot_in_use_[slot] = false;
 }
 
@@ -17569,16 +17640,18 @@ bool NemoChonkEngine::dflash_ingest_batch_pending_to_single(int slot, int n_toke
     const size_t row_elems = static_cast<size_t>(5) * dflash_w_.dim;
     const __nv_bfloat16* slot_taps =
         d_slot_dflash_taps_ + static_cast<size_t>(slot) * kDflashBatchTapStride * row_elems;
-    CHONK_CUDA_CHECK(cudaMemcpyAsync(
-        d_dflash_taps_, slot_taps,
-        static_cast<size_t>(n_tokens) * row_elems * sizeof(__nv_bfloat16),
-        cudaMemcpyDeviceToDevice, stream_));
     if (dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == pos_start) {
+        CHONK_CUDA_CHECK(cudaMemcpyAsync(
+            d_dflash_taps_, slot_taps,
+            static_cast<size_t>(n_tokens) * row_elems * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, stream_));
         dflash_ingest_taps_on_stream(d_dflash_taps_, n_tokens, pos_start, nullptr);
         dflash_cache_ctx_len_ = pos_start + n_tokens;
         return true;
     }
-    dflash_batch_ingest_slot_taps_chunked(slot, d_dflash_taps_, n_tokens, pos_start);
+    // Not aligned with the single-slot cache: only mirror the taps into the slot's
+    // batch pool straight from the pool (no bounce through d_dflash_taps_).
+    dflash_batch_ingest_slot_taps_chunked(slot, slot_taps, n_tokens, pos_start);
     if (dflash_cache_slot_ == slot) {
         dflash_cache_slot_ = -1;
         dflash_cache_ctx_len_ = 0;
@@ -17745,7 +17818,6 @@ void NemoChonkEngine::step_dflash_draft_c1(
     } else {
         cudaGraphExec_t& g_ref = g_dflash_draft_[B][slot][draft_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
@@ -18005,7 +18077,6 @@ void NemoChonkEngine::step_dflash_fused_c1(
     } else {
         auto& g_ref = g_dflash_fused_[B][slot][fused_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
@@ -18080,9 +18151,9 @@ void NemoChonkEngine::free_dflash_batch() {
             auto& sc = g_dflash_batch_sample_[b][blk];
             for (int v = 0; v < 8; ++v) {
                 if (bc.exec[v]) { cudaGraphExecDestroy(bc.exec[v]); bc.exec[v] = nullptr; }
-                bc.key[v] = 0;
+                bc.key[v] = kGraphKeyInvalid;
                 if (sc.exec[v]) { cudaGraphExecDestroy(sc.exec[v]); sc.exec[v] = nullptr; }
-                sc.key[v] = 0;
+                sc.key[v] = kGraphKeyInvalid;
             }
             bc.next = 0;
             sc.next = 0;
@@ -18619,11 +18690,10 @@ void NemoChonkEngine::step_dflash_batch(
         emit_dflash_batch_body(need_sample);
     } else {
         auto& gcache = need_sample ? g_dflash_batch_sample_[B][blk] : g_dflash_batch_[B][blk];
-        const int cache_key = static_cast<int>(key ^ (key >> 32));
-        const int gidx = gcache.acquire(cache_key);
+        const int gidx = gcache.acquire(key);
         cudaGraphExec_t& g_ref = gcache.exec[gidx];
-        int& k_ref = gcache.key[gidx];
-        if (g_ref == nullptr || k_ref != cache_key) {
+        uint64_t& k_ref = gcache.key[gidx];
+        if (g_ref == nullptr || k_ref != key) {
             if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
@@ -18640,7 +18710,7 @@ void NemoChonkEngine::step_dflash_batch(
             CHONK_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
             CHONK_CUDA_CHECK(cudaGraphInstantiate(&g_ref, graph, nullptr, nullptr, 0));
             cudaGraphDestroy(graph);
-            k_ref = cache_key;
+            k_ref = key;
         }
         CHONK_CUDA_CHECK(cudaGraphLaunch(g_ref, stream_));
     }
@@ -19060,7 +19130,6 @@ void NemoChonkEngine::step_dflash_tree_fused_c1(
     } else {
         cudaGraphExec_t& g_ref = g_dflash_tree_fused_[B][slot][ea_idx][tree_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
@@ -19216,7 +19285,6 @@ void NemoChonkEngine::step_mtp_fused_c1(
     } else {
         cudaGraphExec_t& g_ref = g_mtp_c1_fused_[slot][d_idx][T_sync][fused_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
@@ -19339,7 +19407,6 @@ void NemoChonkEngine::step_mtp_fused_c1_sample(
     } else {
         cudaGraphExec_t& g_ref = g_mtp_c1_fused_sample_[slot][d_idx][T_sync][fused_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
@@ -19496,7 +19563,6 @@ int NemoChonkEngine::step_mtp_fused_c1_sample_gpu(
     } else {
         cudaGraphExec_t& g_ref = g_mtp_c1_fused_sample_gpu_[slot][d_idx][T_sync][gpu_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
@@ -19674,7 +19740,6 @@ int NemoChonkEngine::step_mtp_tree5_c1_sample_gpu(
     } else {
         cudaGraphExec_t& g_ref = g_mtp_c1_tree5_sample_gpu_[slot][T_sync][gpu_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
@@ -19831,7 +19896,6 @@ int NemoChonkEngine::step_mtp_bushy_tree5_c1_sample_gpu(
     } else {
         cudaGraphExec_t& g_ref = g_mtp_c1_bushy_tree5_sample_gpu_[slot][T_sync][gpu_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
@@ -20741,7 +20805,6 @@ void NemoChonkEngine::step_mtp_morph_c1(
     } else {
         cudaGraphExec_t& g_ref = g_mtp_c1_morph_[slot][T_sync][morph_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
             cudaGraph_t main_graph = nullptr;
@@ -20836,13 +20899,13 @@ void NemoChonkEngine::step_mtp_while_c1(
     const int D = cfg_.dim;
     const int thresh_q = static_cast<int>(conf_thresh * 1000.0f + 0.5f);
     const int allow_idx = allow_shortlist ? 1 : 0;
-    const int key = (slot << 14) | allow_idx | ((max_k_draft & 7) << 1) | ((thresh_q & 0x3FF) << 4);
+    const uint64_t key = static_cast<uint64_t>((slot << 14) | allow_idx | ((max_k_draft & 7) << 1) | ((thresh_q & 0x3FF) << 4));
     auto* d_conf_ptr = static_cast<DraftConfOut*>(d_draft_conf_);
 
     auto& while_cache = g_mtp_c1_while_[slot][allow_idx][n_sync];
     const int while_idx = while_cache.acquire(key);
     cudaGraphExec_t& while_g = while_cache.exec[while_idx];
-    int& while_k = while_cache.key[while_idx];
+    uint64_t& while_k = while_cache.key[while_idx];
     if (while_g == nullptr || while_k != key) {
         if (while_g) { cudaGraphExecDestroy(while_g); while_g = nullptr; }
         CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -21150,7 +21213,6 @@ void NemoChonkEngine::step_mtp_tree5_c1(
     } else {
         cudaGraphExec_t& g_ref = g_mtp_c1_tree5_[slot][T_sync][tree5_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
@@ -21274,7 +21336,6 @@ void NemoChonkEngine::step_mtp_tree6_c1(
     } else {
         cudaGraphExec_t& g_ref = g_mtp_c1_tree6_[slot][T_sync][tree6_var];
         if (g_ref == nullptr) {
-            if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             cudaGraph_t graph = nullptr;
             CHONK_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
@@ -24246,7 +24307,7 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
     const int dyn_morph_var = (allow_shortlist ? 1 : 0) | (fast_lm5 ? 2 : 0) | (fast_lm7 ? 4 : 0) |
                               (lat_tier ? 8 : 0) | (b1_tier ? 16 : 0) | (enable_c11 ? 32 : 0) |
                               (fast_lm12 ? 64 : 0) | (cap_df_in_morph ? 128 : 0);
-    const int key = (slot << 9) | dyn_morph_var;
+    const uint64_t key = static_cast<uint64_t>((slot << 9) | dyn_morph_var);
 
     if (opts_.use_gdp_v8) {
         detail_v9_gdp::check_cluster2_supported();
@@ -24533,7 +24594,7 @@ void NemoChonkEngine::step_mtp_dyn_morph_c1(
         auto& gcache = g_mtp_c1_dyn_morph_[slot][T_sync];
         const int gidx = gcache.acquire(key);
         cudaGraphExec_t& g_ref = gcache.exec[gidx];
-        int& k_ref = gcache.key[gidx];
+        uint64_t& k_ref = gcache.key[gidx];
         if (g_ref == nullptr || k_ref != key) {
             if (g_ref) { cudaGraphExecDestroy(g_ref); g_ref = nullptr; }
             CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));

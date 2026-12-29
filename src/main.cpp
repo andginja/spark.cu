@@ -2866,7 +2866,7 @@ public:
                 sd.kv_pos + 7 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 5 < eng_.options().max_seq_len) {
                 const int max_rem = effective_max_emit_tokens(sd);
-                if (ss.dflash_pending_ingest > 0 &&
+                if (ss.dflash_pending_ingest > 0 && !ss.dflash_pending_batch &&
                     eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
                     if (ss.dflash_staged_taps + ss.dflash_pending_ingest >= 512) {
                         eng_.dflash_flush_staged_taps(
@@ -3578,14 +3578,14 @@ public:
             if (B == 1 && eng_.dflash_loaded()) {
                 const auto& sd0 = active_slots[0];
                 auto& ss0 = slots_[sd0.slot_id];
-                if (ss0.dflash_staged_taps > 0 &&
+                if (ss0.dflash_staged_taps > 0 && !ss0.dflash_pending_batch &&
                     eng_.dflash_slot_ready(sd0.slot_id, sd0.kv_pos - ss0.dflash_pending_ingest - ss0.dflash_staged_taps)) {
                     eng_.dflash_flush_staged_taps(
                         sd0.slot_id, ss0.dflash_staged_taps,
                         sd0.kv_pos - ss0.dflash_pending_ingest - ss0.dflash_staged_taps);
                     ss0.dflash_staged_taps = 0;
                 }
-                if (ss0.dflash_pending_ingest > 0 &&
+                if (ss0.dflash_pending_ingest > 0 && !ss0.dflash_pending_batch &&
                     eng_.dflash_slot_ready(sd0.slot_id, sd0.kv_pos - ss0.dflash_pending_ingest)) {
                     eng_.dflash_ingest_from_last_taps(
                         sd0.slot_id, ss0.dflash_pending_ingest, sd0.kv_pos - ss0.dflash_pending_ingest);

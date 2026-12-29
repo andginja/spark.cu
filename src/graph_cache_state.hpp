@@ -14,22 +14,6 @@ constexpr int quantize_cascade_p_common_pages(int p_common) {
     return q;
 }
 
-// Batched MTP graph key: external suffix/override drafts are applied by an
-// always-launched device-count kernel, so override toggles never change the key.
-constexpr int cascade_p_common_bucket_index(int p_common) {
-    const int q = quantize_cascade_p_common_pages(p_common);
-    if (q < 4) return 0;
-    int idx = 1; // 4 pages -> bucket 1
-    while ((4 << (idx - 1)) < q) ++idx;
-    return idx;
-}
-
-constexpr int batch_mtp_graph_key(bool allow_shortlist, int k_draft, bool fast_lm,
-                                       int sync_stride) {
-    return (allow_shortlist ? 1 : 0) | (k_draft << 1) | (fast_lm ? 16 : 0) |
-           ((sync_stride & 7) << 5);
-}
-
 constexpr int dflash_fused_graph_variant(bool allow_shortlist, bool use_shortlist_lm,
                                               bool fast_lm, bool lat_tier, bool b1_tier,
                                               bool need_sample, bool use_dosa_long) {

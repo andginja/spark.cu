@@ -6,8 +6,6 @@
 #include <cstdio>
 
 using chonk::batch_dflash_router_allows;
-using chonk::batch_mtp_graph_key;
-using chonk::cascade_p_common_bucket_index;
 using chonk::dflash_v10_draft_blk_index;
 using chonk::mtp3_graph_variant;
 using chonk::trunk_verify_graph_variant;
@@ -72,19 +70,9 @@ int main() {
     }
 
     // Graph cache key/index policy regression:
-    // - suffix override toggles cannot change the batched MTP graph key
     // - cascade p_common buckets reduce graph churn while staying bounded
     // - DFlash fused/tree variant indices are stable and within cache bounds
     {
-        const int k_greedy = batch_mtp_graph_key(true, 2, true, 3);
-        // No n_draft_override/any_ext input exists in this key by construction;
-        // suffix-toggle calls are byte-identical at the key level.
-        static_assert(batch_mtp_graph_key(true, 2, true, 3) ==
-                      batch_mtp_graph_key(true, 2, true, 3));
-        assert(batch_mtp_graph_key(true, 2, true, 3) == k_greedy);
-        const int k_sample_allow0 = batch_mtp_graph_key(false, 2, true, 3);
-        assert(k_sample_allow0 != k_greedy);
-
         assert(quantize_cascade_p_common_pages(0) == 0);
         assert(quantize_cascade_p_common_pages(3) == 0);
         assert(quantize_cascade_p_common_pages(4) == 4);
@@ -97,12 +85,25 @@ int main() {
         for (int p = 4; p < 4096; ++p) {
             const int q = quantize_cascade_p_common_pages(p);
             assert(q >= 4 && q <= p && (q & (q - 1)) == 0);
-            assert(cascade_p_common_bucket_index(p) <= 14);
         }
-        assert(cascade_p_common_bucket_index(0) == 0);
-        assert(cascade_p_common_bucket_index(4) == 1);
-        assert(cascade_p_common_bucket_index(8) == 2);
-        assert(cascade_p_common_bucket_index(16384) == 13);
+        // The batched-M1 key is (flags | (p_common << 8)); the page range reachable at
+        // max_seq_len (up to 2M tokens = 32768 pages of 64) must map to at most the 16
+        // p_common buckets the M1 variant cache is sized for.
+        constexpr int kMaxPages = (2 << 20) / 64;
+        int buckets[16] = {};
+        int n_buckets = 0;
+        for (int p = 0; p <= kMaxPages; ++p) {
+            const int q = quantize_cascade_p_common_pages(p);
+            int i = 0;
+            while (i < n_buckets && buckets[i] != q) ++i;
+            if (i == n_buckets) {
+                assert(n_buckets < 16);
+                buckets[n_buckets++] = q;
+            }
+            const int key = q << 8;
+            assert(key >= 0 && key < (1 << 24));
+        }
+        assert(n_buckets <= 16);
 
         const int f0 = dflash_fused_graph_variant(true, true, true, false, false, false, false);
         const int f1 = dflash_fused_graph_variant(true, true, true, true, false, false, false);
