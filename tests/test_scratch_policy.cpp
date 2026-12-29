@@ -624,6 +624,76 @@ void test_dflash_flush_staged_taps_after_dyn_morph() {
     std::printf("[PASS] Test 10: DFlash staged tap flush (T=513) after DynMorph (T=5) grows/rebinds Prefill with 0 graph destroys\n");
 }
 
+void test_unaligned_prefill_chunk_aligned_to_16() {
+    // Non-16-aligned --max-seq-len / --prefill-chunk (e.g. 5000, 8300, 1000, 70) must allocate
+    // a 16-aligned Prefill scratch cap >= ((T + 15) & ~15) so padded-M cublasLt GEMMs never OOB.
+    const struct {
+        int T;
+        int eff_chunk;
+        int expected_cap;
+    } cases[] = {
+        {70,   70,   80},
+        {1000, 1000, 1008},
+        {5000, 5000, 5008},
+        {8300, 8300, 8304},
+        {5000, 5003, 5008},
+    };
+    for (const auto& tc : cases) {
+        chonk::DualScratchController ctrl;
+        CHECK(apply_scratch(ctrl, 64, tc.eff_chunk).need_decode_alloc);
+        const auto p = apply_scratch(ctrl, tc.T, tc.eff_chunk);
+        CHECK(p.target_pool == chonk::ScratchPool::Prefill);
+        CHECK(p.need_prefill_realloc);
+        CHECK((p.active_scratch_cap & 15) == 0);
+        CHECK(p.active_scratch_cap >= ((tc.T + 15) & ~15));
+        CHECK(p.active_scratch_cap == tc.expected_cap);
+        CHECK(ctrl.prefill_cap == tc.expected_cap);
+
+        // Repeat call and T > eff_chunk must be idempotent (zero redundant reallocs).
+        const auto p_rep = apply_scratch(ctrl, tc.T, tc.eff_chunk);
+        CHECK(!p_rep.need_prefill_realloc);
+        CHECK(p_rep.active_scratch_cap == tc.expected_cap);
+        const auto p_over = apply_scratch(ctrl, tc.T + 1000, tc.eff_chunk);
+        CHECK(!p_over.need_prefill_realloc);
+        CHECK(p_over.active_scratch_cap == tc.expected_cap);
+        CHECK(ctrl.prefill_realloc_count == 1);
+    }
+
+    // Multi-step geometric growth + decode round-trip into an unaligned ceiling (eff_chunk = 5000 -> 5008).
+    {
+        chonk::DualScratchController ctrl;
+        CHECK(apply_scratch(ctrl, 64, 5000).need_decode_alloc);
+        CHECK(apply_scratch(ctrl, 65, 5000).active_scratch_cap == 128);
+        CHECK(apply_scratch(ctrl, 1000, 5000).active_scratch_cap == 1024);
+        CHECK(apply_scratch(ctrl, 4096, 5000).active_scratch_cap == 4096);
+        const auto p_top = apply_scratch(ctrl, 4500, 5000);
+        CHECK(p_top.need_prefill_realloc && p_top.active_scratch_cap == 5008);
+        const auto p_same = apply_scratch(ctrl, 5000, 5000);
+        CHECK(!p_same.need_prefill_realloc && p_same.active_scratch_cap == 5008);
+        const auto p_dec = apply_scratch(ctrl, 4, 5000);
+        CHECK(p_dec.target_pool == chonk::ScratchPool::Decode && p_dec.active_scratch_cap == 64);
+        const auto p_rebind = apply_scratch(ctrl, 5000, 5000);
+        CHECK(!p_rebind.need_prefill_realloc && p_rebind.rebind_active_ptrs && p_rebind.active_scratch_cap == 5008);
+        CHECK(ctrl.graph_destroy_count == 0);
+    }
+
+    // Overflow-safe upper bound at INT_MAX: 16-aligned and idempotent on repeat calls.
+    {
+        chonk::DualScratchController ctrl;
+        const auto p = apply_scratch(ctrl, INT_MAX, INT_MAX);
+        CHECK(p.target_pool == chonk::ScratchPool::Prefill);
+        CHECK(p.need_prefill_realloc);
+        CHECK((p.active_scratch_cap & 15) == 0);
+        CHECK(p.active_scratch_cap == (INT_MAX & ~15));
+        const auto p2 = apply_scratch(ctrl, INT_MAX, INT_MAX);
+        CHECK(!p2.need_prefill_realloc);
+        CHECK(p2.active_scratch_cap == (INT_MAX & ~15));
+        CHECK(ctrl.prefill_realloc_count == 1);
+    }
+
+    std::printf("[PASS] Test 11: Unaligned eff_chunk rounds Prefill scratch cap up to multiple of 16\n");
+}
+
 } // namespace
 
 int main() {
@@ -637,6 +707,7 @@ int main() {
     test_oom_exception_safety();
     test_cli_multiturn_mtp_no_trunk_uaf();
     test_dflash_flush_staged_taps_after_dyn_morph();
+    test_unaligned_prefill_chunk_aligned_to_16();
     std::printf("ALL SCRATCH POLICY TESTS PASSED!\n");
     return 0;
 }

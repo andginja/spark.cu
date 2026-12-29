@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace chonk {
 
@@ -191,7 +192,8 @@ struct DualScratchController {
         ScratchPlan plan;
         plan.need_fixed_alloc = !fixed_allocated;
 
-        const int safe_eff_chunk = (eff_chunk > 0) ? eff_chunk : kDecodeScratchCap;
+        constexpr int kMaxAligned16 = std::numeric_limits<int>::max() & ~15;
+        const int safe_eff_chunk = (eff_chunk > 0) ? std::min(eff_chunk, kMaxAligned16) : kDecodeScratchCap;
         const int req = std::min(std::max(T, 1), safe_eff_chunk);
         const ScratchPool target = (req <= kDecodeScratchCap) ? ScratchPool::Decode : ScratchPool::Prefill;
         plan.target_pool = target;
@@ -210,8 +212,11 @@ struct DualScratchController {
         }
 
         if (prefill_cap == 0 || req > prefill_cap) {
-            const int min_prefill_cap = std::min(kDecodeScratchCap * 2, safe_eff_chunk);
-            const int next_cap = next_geometric_scratch_cap(req, prefill_cap, min_prefill_cap, safe_eff_chunk);
+            // Round the prefill upper bound up to a multiple of 16 so padded-M cublasLt GEMMs
+            // (M_pad = (M + 15) & ~15) never overrun scratch rows when eff_chunk is not 16-aligned.
+            const int aligned_eff_chunk = (safe_eff_chunk + 15) & ~15;
+            const int min_prefill_cap = std::min(kDecodeScratchCap * 2, aligned_eff_chunk);
+            const int next_cap = next_geometric_scratch_cap(req, prefill_cap, min_prefill_cap, aligned_eff_chunk);
             plan.need_prefill_realloc = true;
             plan.new_cap = next_cap;
             plan.sync_before_free = (prefill_cap > 0);

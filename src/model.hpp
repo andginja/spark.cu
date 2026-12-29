@@ -2446,10 +2446,11 @@ private:
                               const uint8_t* d_ext_qmma_x_sf_swiz = nullptr,
                               const uint8_t* ext_nv4_e2m1 = nullptr,
                               const void* ext_nv4_scales = nullptr,
-                              const float* ext_nv4_gscale = nullptr);
+                              const float* ext_nv4_gscale = nullptr,
+                              int y_row_cap = -1);
     void run_linear_f32_on_stream(const LinearWeight& lw, const __nv_bfloat16* X, float* Y, int M,
                                   cudaStream_t s, __half* fp8_x_h, float* int4_gsum);
-    void run_linear(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, bool apply_act = false, bool reuse_x = false, bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr, const uint8_t* d_ext_qmma_x_sf_swiz = nullptr, const uint8_t* ext_nv4_e2m1 = nullptr, const void* ext_nv4_scales = nullptr, const float* ext_nv4_gscale = nullptr);
+    void run_linear(const LinearWeight& lw, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, bool apply_act = false, bool reuse_x = false, bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr, const uint8_t* d_ext_qmma_x_sf_swiz = nullptr, const uint8_t* ext_nv4_e2m1 = nullptr, const void* ext_nv4_scales = nullptr, const float* ext_nv4_gscale = nullptr, int y_row_cap = -1);
     void run_ffn_pair(const LinearWeight& w1, const LinearWeight& w2,
                       const __nv_bfloat16* X, __nv_bfloat16* mid, __nv_bfloat16* Y, int M,
                       bool reuse_qmma_x = false, const uint32_t* d_ext_wht16_amax = nullptr,
@@ -2458,7 +2459,7 @@ private:
                       const void* ext_nv4_scales = nullptr,
                       const float* ext_nv4_gscale = nullptr);
     void run_linear_f32(const LinearWeight& lw, const __nv_bfloat16* X, float* Y, int M);
-    void run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, bool save_ckpts, bool allow_ring = true, const uint32_t* d_ext_wht16_amax = nullptr, const uint8_t* ext_nv4_e2m1 = nullptr, const void* ext_nv4_scales = nullptr, const float* ext_nv4_gscale = nullptr);
+    void run_gdp(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out, int T, bool save_ckpts, bool allow_ring = true, const uint32_t* d_ext_wht16_amax = nullptr, const uint8_t* ext_nv4_e2m1 = nullptr, const void* ext_nv4_scales = nullptr, const float* ext_nv4_gscale = nullptr, int out_row_cap = -1);
     void run_gdp_tree(int layer_slot, int seq_slot, const __nv_bfloat16* x_in, __nv_bfloat16* out,
                       int T, uint32_t packed_parents);
     void run_gdp_batch(int layer_slot, int B, int T_per_seq, const __nv_bfloat16* x_in, __nv_bfloat16* out, bool save_ckpts);
