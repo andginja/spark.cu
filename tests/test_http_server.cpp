@@ -1864,6 +1864,13 @@ int main(int argc, char** argv) {
         auto j = json::parse(http_body(r));
         CHECK(j.at("error").at("type").as_string() == "invalid_request_error");
         CHECK(j.at("error").at("message").as_string().find("decode_image_rgb") != std::string::npos);
+        // Non-streaming and streaming error payloads carry the same code.
+        CHECK(j.at("error").at("code").as_string() == "invalid_request");
+
+        auto rc = post8("/v1/completions",
+                        "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"prompt\":\"Ping\",\"max_tokens\":16}");
+        CHECK(rc.find("400 Bad Request") != std::string::npos);
+        CHECK(json::parse(http_body(rc)).at("error").at("type").as_string() == "invalid_request_error");
 
         auto ra = post8("/v1/messages", chat_body);
         CHECK(ra.find("400 Bad Request") != std::string::npos);
@@ -1880,8 +1887,110 @@ int main(int argc, char** argv) {
         CHECK(ras.find("200 OK") != std::string::npos);
         CHECK(ras.find("\"type\":\"invalid_request_error\"") != std::string::npos);
 
+        // A bare base64 payload (no data: prefix) is still inlinable input, not a remote URL.
+        const std::string bare_b64_body =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,"
+            "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\","
+            "\"image_url\":{\"url\":\"iVBORw0KGgo=\"}}]}]}";
+        auto rb = post8("/v1/chat/completions", bare_b64_body);
+        CHECK(rb.find("400 Bad Request") != std::string::npos);
+        CHECK(http_body(rb).find("decode_image_rgb") != std::string::npos);
+
         srv8.stop();
         std::printf("[PASS] malformed image client errors map to HTTP 400 + invalid_request_error\n");
+    }
+
+    // 16c. Backend failures keep HTTP 500 / server_error (api_error) on every endpoint and mode.
+    {
+        HttpServerConfig ccfg;
+        ccfg.host = "127.0.0.1";
+        ccfg.port = 0;
+        ccfg.model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+        auto server_error_gen = [&](const GenerationRequest& req,
+                                   const TokenEmitFn&,
+                                   GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.error = "Out of GPU memory for image embeddings";
+            st.finish_reason = "error";
+        };
+        HttpServer srv9(ccfg, tok, server_error_gen);
+        int port9 = srv9.start(&err);
+        CHECK(port9 > 0);
+        auto post9 = [&](const std::string& path, const std::string& body) {
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(port9, req);
+        };
+        const std::string msgs = "\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}]";
+        const std::string chat_body =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16," + msgs + "}";
+        const std::string stream_body =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,\"stream\":true," + msgs + "}";
+
+        auto r = post9("/v1/chat/completions", chat_body);
+        CHECK(r.find("500 Internal Server Error") != std::string::npos);
+        CHECK(json::parse(http_body(r)).at("error").at("code").as_string() == "internal_error");
+
+        auto ra = post9("/v1/messages", chat_body);
+        CHECK(ra.find("500 Internal Server Error") != std::string::npos);
+        CHECK(json::parse(http_body(ra)).at("error").at("type").as_string() == "api_error");
+
+        auto rs = post9("/v1/chat/completions", stream_body);
+        CHECK(rs.find("200 OK") != std::string::npos);
+        CHECK(rs.find("\"type\":\"server_error\"") != std::string::npos);
+        CHECK(rs.find("\"code\":\"internal_error\"") != std::string::npos);
+
+        auto ras = post9("/v1/messages", stream_body);
+        CHECK(ras.find("200 OK") != std::string::npos);
+        CHECK(ras.find("\"type\":\"api_error\"") != std::string::npos);
+
+        srv9.stop();
+        std::printf("[PASS] backend failures keep HTTP 500 + server_error/api_error\n");
+    }
+
+    // 16d. Remote image URLs are never fetched: rejected with an explicit HTTP 400 before scheduling.
+    {
+        HttpServerConfig ccfg;
+        ccfg.host = "127.0.0.1";
+        ccfg.port = 0;
+        ccfg.model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+        std::atomic<int> remote_gen_calls{0};
+        auto remote_gen = [&](const GenerationRequest&,
+                              const TokenEmitFn&,
+                              GenerationStats& st) {
+            remote_gen_calls.fetch_add(1);
+            st.error = "unexpected: remote image reached the backend";
+            st.finish_reason = "error";
+        };
+        HttpServer srv10(ccfg, tok, remote_gen);
+        int port10 = srv10.start(&err);
+        CHECK(port10 > 0);
+        auto post10 = [&](const std::string& path, const std::string& body) {
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(port10, req);
+        };
+
+        auto r = post10("/v1/chat/completions",
+                        "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,"
+                        "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\","
+                        "\"image_url\":{\"url\":\"https://example.com/cat.png\"}}]}]}");
+        CHECK(r.find("400 Bad Request") != std::string::npos);
+        CHECK(http_body(r).find("remote image URLs are not supported") != std::string::npos);
+
+        auto ra = post10("/v1/messages",
+                         "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,"
+                         "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\","
+                         "\"source\":{\"type\":\"url\",\"url\":\"https://example.com/cat.png\"}}]}]}");
+        CHECK(ra.find("400 Bad Request") != std::string::npos);
+        CHECK(json::parse(http_body(ra)).at("error").at("type").as_string() == "invalid_request_error");
+        CHECK(http_body(ra).find("remote image URLs are not supported") != std::string::npos);
+
+        CHECK(remote_gen_calls.load() == 0);
+        srv10.stop();
+        std::printf("[PASS] remote image URLs rejected with HTTP 400 before generation\n");
     }
 
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");

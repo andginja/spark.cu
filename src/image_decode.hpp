@@ -8092,6 +8092,18 @@ inline bool decode_image_rgb(const uint8_t* raw_bytes, size_t nbytes,
 }
 
 // -----------------------------------------------------------------------------
+// Classify an error string produced above: malformed or unsupported client input
+// (bad base64 / data URI / undecodable image) as opposed to a backend or CUDA failure.
+// Client-input errors carry one of these stable prefixes; add new client-input error
+// prefixes here so they surface as HTTP 400 instead of HTTP 500.
+// -----------------------------------------------------------------------------
+inline bool image_error_is_client_input(std::string_view err) {
+    return err.rfind("decode_image_rgb:", 0) == 0 ||
+           err.rfind("parse_data_uri:", 0) == 0 ||
+           err.rfind("decode_base64:", 0) == 0;
+}
+
+// -----------------------------------------------------------------------------
 // Exact Pixtral / mistral_common grid calculation & placeholder token builder
 // -----------------------------------------------------------------------------
 inline PixtralGridInfo compute_pixtral_grid(int src_w, int src_h,

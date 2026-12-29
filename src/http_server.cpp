@@ -464,11 +464,15 @@ void send_http_response(int fd, int status_code, const char* status_text,
 }
 
 void send_json_error(int fd, int status, const char* status_text,
-                     const char* err_type, std::string_view msg) {
+                     const char* err_type, std::string_view msg, const char* code = nullptr) {
     std::string body = "{\"error\":{\"message\":";
     append_json_escaped(body, msg);
     body += ",\"type\":";
     append_json_escaped(body, err_type);
+    if (code) {
+        body += ",\"code\":";
+        append_json_escaped(body, code);
+    }
     body += "}}";
     send_http_response(fd, status, status_text, "application/json", body);
 }
@@ -483,11 +487,23 @@ void send_anthropic_error(int fd, int status, const char* status_text,
     send_http_response(fd, status, status_text, "application/json", body);
 }
 
+// OpenAI error `type`/`code` of a failed generation, shared by the HTTP and SSE error payloads
+// so streaming and non-streaming clients receive the same classification.
+const char* openai_generation_error_type(const GenerationStats& stats) {
+    return stats.client_error ? "invalid_request_error" : "server_error";
+}
+
+const char* openai_generation_error_code(const GenerationStats& stats) {
+    return stats.client_error ? "invalid_request" : "internal_error";
+}
+
 void send_generation_json_error(int fd, const GenerationStats& stats) {
     if (stats.client_error) {
-        send_json_error(fd, 400, "Bad Request", "invalid_request_error", stats.error);
+        send_json_error(fd, 400, "Bad Request", openai_generation_error_type(stats), stats.error,
+                        openai_generation_error_code(stats));
     } else {
-        send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
+        send_json_error(fd, 500, "Internal Server Error", openai_generation_error_type(stats), stats.error,
+                        openai_generation_error_code(stats));
     }
 }
 
@@ -500,10 +516,9 @@ void send_generation_anthropic_error(int fd, const GenerationStats& stats) {
 }
 
 std::string openai_stream_error_payload(const GenerationStats& stats) {
-    const char* err_type = stats.client_error ? "invalid_request_error" : "server_error";
-    const char* err_code = stats.client_error ? "invalid_request" : "internal_error";
     return "{\"error\":{\"message\":" + json_quote(stats.error) +
-           ",\"type\":\"" + err_type + "\",\"code\":\"" + err_code + "\"}}";
+           ",\"type\":\"" + openai_generation_error_type(stats) +
+           "\",\"code\":\"" + openai_generation_error_code(stats) + "\"}}";
 }
 
 std::string anthropic_stream_error_payload(const GenerationStats& stats) {
@@ -935,6 +950,18 @@ void collect_prompt_images(const std::vector<ChatMessage>& messages,
             out_images.push_back(messages[sp.message_index].images[sp.image_index]);
         }
     }
+}
+
+// Images are never fetched over the network: only base64 data URIs and bare base64 payloads are
+// decoded. A URL scheme (which cannot occur inside base64) therefore marks an unsupported image.
+// Returns a rejection message for the first such image, or nullptr when every image is inlinable.
+const char* remote_image_url_error(const std::vector<ImageAttachment>& images) {
+    for (const auto& img : images) {
+        if (img.data_base64.empty() && img.url.find("://") != std::string::npos) {
+            return "remote image URLs are not supported; inline the image as a base64 data URI";
+        }
+    }
+    return nullptr;
 }
 
 // Parse OpenAI/Anthropic reasoning effort & thinking_budget fields cleanly.
@@ -2422,6 +2449,10 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     req.prompt_ids = std::move(formatted.tokens);
     req.image_spans = std::move(formatted.image_spans);
     collect_prompt_images(req.messages, req.image_spans, req.images);
+    if (const char* remote = remote_image_url_error(req.images)) {
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", remote);
+        return;
+    }
 
     const int32_t limit = cfg_.max_model_len;
     const int32_t prompt_toks = static_cast<int32_t>(req.prompt_ids.size());
@@ -2896,6 +2927,10 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     req.prompt_ids = std::move(formatted.tokens);
     req.image_spans = std::move(formatted.image_spans);
     collect_prompt_images(req.messages, req.image_spans, req.images);
+    if (const char* remote = remote_image_url_error(req.images)) {
+        send_anthropic_error(fd, 400, "Bad Request", "invalid_request_error", remote);
+        return;
+    }
 
     // Resolve Anthropic `cache_control: {"type": "ephemeral"}` block boundaries (zero PII).
     const std::vector<uint32_t> resolved_cc_toks =

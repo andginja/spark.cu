@@ -50,6 +50,7 @@ jobs:
           ./build/test_kv_headroom
           ./build/test_draft_context
           ./build/test_batched_suffix
+          ./build/test_vision_host
           if [ -n "${TEKKEN_JSON:-}" ] && [ -f "${TEKKEN_JSON}" ]; then
             ./build/test_tekken "$TEKKEN_JSON"
             ./build/test_http_server "$TEKKEN_JSON"

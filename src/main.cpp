@@ -13,6 +13,10 @@
 #include "prefill_chunk.hpp"
 #include "content_hint.hpp"
 #include "cpu_affinity.hpp"
+// image_decode.hpp carries nvcc-only pragmas that the host pass of this unit would warn about.
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#include "image_decode.hpp"
+#pragma GCC diagnostic warning "-Wunknown-pragmas"
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -1161,14 +1165,6 @@ static void run_verify_vision(const std::string& model_dir, const std::string& p
         compare_and_report("vision_embeds", ref_f32, got_f32);
     }
     cudaStreamDestroy(st);
-}
-
-// Malformed or unsupported image payloads are client errors; decoder/parser failures are
-// reported with stable prefixes from image_decode.hpp (including optional codec paths).
-static bool vision_error_is_client_input(const std::string& verr) {
-    return verr.rfind("decode_image_rgb:", 0) == 0 ||
-           verr.rfind("parse_data_uri:", 0) == 0 ||
-           verr.rfind("decode_base64:", 0) == 0;
 }
 
 // ============================================================================
@@ -3790,7 +3786,7 @@ private:
         }
         if (!ok) {
             err = "Vision encode failed: " + verr;
-            client_error = vision_error_is_client_input(verr);
+            client_error = chonk::image_error_is_client_input(verr);
         }
         return ok;
     }
