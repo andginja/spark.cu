@@ -367,6 +367,11 @@ void test_number_overflow_and_as_int_ranges() {
     CHECK(parse_throws("1e309"));
     CHECK(parse_throws("-1e309"));
     CHECK(!parse_throws("1e308"));
+    // Underflow below the representable double range is rejected as well.
+    CHECK(parse_throws("1e-400"));
+    CHECK(parse_throws("-1e-400"));
+    CHECK(parse_throws("1e-999"));
+    CHECK(!parse_throws("1e-300"));
 
     // Integer overflow is rejected instead of silently clamping.
     CHECK(parse_throws("9223372036854775808"));

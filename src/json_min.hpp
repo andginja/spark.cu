@@ -324,7 +324,7 @@ private:
         if (is_float) {
             v.type = Type::Float;
             v.f_val = std::strtod(tmp.c_str(), &end);
-            if (end != tmp.c_str() + tmp.size() || !std::isfinite(v.f_val)) {
+            if (end != tmp.c_str() + tmp.size() || errno == ERANGE || !std::isfinite(v.f_val)) {
                 throw std::runtime_error("json: number out of range at offset " + std::to_string(start));
             }
         } else {
