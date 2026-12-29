@@ -8,6 +8,7 @@
 #include "scratch_policy.hpp"
 #include "scratch_vram_budget.hpp"
 #include "vmm_slab.hpp"
+#include "dflash_batch_state.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -1187,7 +1188,7 @@ public:
     void dflash_stage_last_taps(int slot, int n_tokens, int staged_off, int alt_row = -1);
     void dflash_flush_staged_taps(int slot, int n_staged, int pos_start);
     void dflash_flush_staged_taps_to_batch(int slot, int n_staged, int pos_start);
-    void dflash_ingest_batch_pending_to_single(int slot, int n_tokens, int pos_start);
+    bool dflash_ingest_batch_pending_to_single(int slot, int n_tokens, int pos_start);
     void step_dflash_draft_c1(
         int slot,
         int32_t anchor_tok,

@@ -1222,4 +1222,16 @@ struct HybridDrafterController {
     }
 };
 
+// Batched DFlash routing mirrors C1 hybrid gating: allow the initial round to
+// seed controller state, then honor prefer_dflash/cooldown (including demotion
+// return from on_dflash_round) instead of keeping a demoted batch sticky.
+inline bool batch_dflash_router_allows(const DualDrafterState& st,
+                                       bool hybrid_dflash,
+                                       bool multistem_tree) {
+    if (!hybrid_dflash && !multistem_tree) return true;
+    if (st.prefer_dflash) return true;
+    if (multistem_tree && st.dflash_cooldown == 0) return true;
+    return st.dflash_total_rounds == 0;
+}
+
 }  // namespace chonk

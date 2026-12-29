@@ -17544,12 +17544,12 @@ void NemoChonkEngine::dflash_ingest_from_last_taps_to_batch(int slot, int n_toke
     }
 }
 
-void NemoChonkEngine::dflash_ingest_batch_pending_to_single(int slot, int n_tokens, int pos_start) {
-    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_tokens <= 0) return;
-    if (slot >= kMaxDflashBatchSlots || n_tokens > kDflashBatchTapStride) return;
-    if (n_tokens > dflash_tap_cap_) return;
-    if (!dflash_batch_alloc_ || d_slot_dflash_taps_ == nullptr) return;
-    if (pos_start < 0 || pos_start + n_tokens > dflash_max_ctx_) return;
+bool NemoChonkEngine::dflash_ingest_batch_pending_to_single(int slot, int n_tokens, int pos_start) {
+    if (!dflash_w_.loaded) return false;
+    if (!dflash_batch_single_migration_supported(slot, n_tokens, kDflashBatchTapStride)) return false;
+    if (n_tokens > dflash_tap_cap_) return false;
+    if (!dflash_batch_alloc_ || d_slot_dflash_taps_ == nullptr) return false;
+    if (pos_start < 0 || pos_start + n_tokens > dflash_max_ctx_) return false;
     const size_t row_elems = static_cast<size_t>(5) * dflash_w_.dim;
     const __nv_bfloat16* slot_taps =
         d_slot_dflash_taps_ + static_cast<size_t>(slot) * kDflashBatchTapStride * row_elems;
@@ -17560,13 +17560,14 @@ void NemoChonkEngine::dflash_ingest_batch_pending_to_single(int slot, int n_toke
     if (dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == pos_start) {
         dflash_ingest_taps_on_stream(d_dflash_taps_, n_tokens, pos_start, nullptr);
         dflash_cache_ctx_len_ = pos_start + n_tokens;
-        return;
+        return true;
     }
     dflash_batch_ingest_slot_taps_chunked(slot, d_dflash_taps_, n_tokens, pos_start);
     if (dflash_cache_slot_ == slot) {
         dflash_cache_slot_ = -1;
         dflash_cache_ctx_len_ = 0;
     }
+    return true;
 }
 
 void NemoChonkEngine::step_dflash_draft_c1(

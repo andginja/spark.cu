@@ -44,7 +44,7 @@ CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetens
                $(SRC_DIR)/env_utils.hpp $(SRC_DIR)/content_hint.hpp $(SRC_DIR)/mxfp8_chunk.hpp \
                $(SRC_DIR)/prefill_chunk.hpp $(SRC_DIR)/batched_suffix.hpp \
                $(SRC_DIR)/scratch_policy.hpp $(SRC_DIR)/scratch_vram_budget.hpp $(SRC_DIR)/mtp_adaptive.hpp \
-               $(SRC_DIR)/stop_sequences.hpp $(SRC_DIR)/hybrid_radix_cache.hpp
+               $(SRC_DIR)/stop_sequences.hpp $(SRC_DIR)/hybrid_radix_cache.hpp $(SRC_DIR)/dflash_batch_state.hpp
 KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
                $(SRC_DIR)/kernels_gdp.cuh $(SRC_DIR)/kernels_dsa.cuh $(SRC_DIR)/kernels_misc.cuh \
                $(SRC_DIR)/kernels_sm121_prefill.cuh $(SRC_DIR)/prefill_fp8.cuh $(SRC_DIR)/prefill_nvfp4.cuh \
@@ -64,11 +64,11 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
         test_spec_tree test_suffix_automaton test_scratch_policy test_scratch_vram_budget test_json_min test_think_guard test_stop_sequences test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
         test_topk_equiv test_v107_wr_race test_router_bias_fix test_v11_env_chunk test_affq4_lm_head test_v11_prefill_wave2c test_v11_prefill_12k test_v11_prefill_125k test_v11_tree_dflash_dosa test_v11_entropy_k16 test_v11_decode_b16 test_v11_fitq_hmma_m16 test_v11_fitq_races test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer test_gemv_bf16_m32 test_c32_lm_moe \
         test_v12_evict test_v12_prefix_plan test_v12_sam_tree test_hybrid_radix_cache \
-        test_dflash2_head_dim clean
+        test_dflash_batch_state test_dflash2_head_dim clean
 
 all: engine
 
-host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_stop_sequences $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_v12_evict $(BUILD_DIR)/test_v12_prefix_plan $(BUILD_DIR)/test_v12_sam_tree $(BUILD_DIR)/test_hybrid_radix_cache
+host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_stop_sequences $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_v12_evict $(BUILD_DIR)/test_v12_prefix_plan $(BUILD_DIR)/test_v12_sam_tree $(BUILD_DIR)/test_hybrid_radix_cache $(BUILD_DIR)/test_dflash_batch_state
 
 cuda: bench engine
 
@@ -117,6 +117,8 @@ test_v12_sam_tree: $(BUILD_DIR)/test_v12_sam_tree
 	./$(BUILD_DIR)/test_v12_sam_tree
 test_hybrid_radix_cache: $(BUILD_DIR)/test_hybrid_radix_cache
 	./$(BUILD_DIR)/test_hybrid_radix_cache
+test_dflash_batch_state: $(BUILD_DIR)/test_dflash_batch_state
+	./$(BUILD_DIR)/test_dflash_batch_state
 test_dflash2_head_dim: $(BUILD_DIR)/test_dflash2_head_dim
 	./$(BUILD_DIR)/test_dflash2_head_dim
 test_gemv_bf16_m32: $(BUILD_DIR)/test_gemv_bf16_m32
@@ -174,6 +176,9 @@ $(BUILD_DIR)/test_v12_sam_tree: $(TEST_DIR)/test_v12_sam_tree.cpp $(SRC_DIR)/suf
 $(BUILD_DIR)/test_hybrid_radix_cache: $(TEST_DIR)/test_hybrid_radix_cache.cpp $(SRC_DIR)/hybrid_radix_cache.hpp $(SRC_DIR)/kv_disk_store.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_hybrid_radix_cache.cpp $(LDFLAGS) -o $@
 
+$(BUILD_DIR)/test_dflash_batch_state: $(TEST_DIR)/test_dflash_batch_state.cpp $(SRC_DIR)/dflash_batch_state.hpp $(SRC_DIR)/mtp_adaptive.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_dflash_batch_state.cpp $(LDFLAGS) -o $@
+
 $(BUILD_DIR)/test_dflash2_head_dim: $(TEST_DIR)/test_dflash2_head_dim.cu $(SRC_DIR)/kernels_dflash2.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
@@ -196,7 +201,7 @@ $(BUILD_DIR)/test_stop_sequences: $(TEST_DIR)/test_stop_sequences.cpp $(SRC_DIR)
 
 TEKKEN_JSON ?= $(firstword $(wildcard ../meta/tekken.json) $(wildcard models/NemoChonk-Nano-95B-A7B-Preview/tekken.json))
 
-test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_stop_sequences $(BUILD_DIR)/test_v12_evict $(BUILD_DIR)/test_v12_prefix_plan $(BUILD_DIR)/test_v12_sam_tree $(BUILD_DIR)/test_hybrid_radix_cache
+test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_http_server $(BUILD_DIR)/test_scheduler $(BUILD_DIR)/test_suffix_automaton $(BUILD_DIR)/test_prefix_plan $(BUILD_DIR)/test_kv_headroom $(BUILD_DIR)/test_draft_context $(BUILD_DIR)/test_batched_suffix $(BUILD_DIR)/test_mtp_adaptive $(BUILD_DIR)/test_v11_env_chunk $(BUILD_DIR)/test_scratch_policy $(BUILD_DIR)/test_scratch_vram_budget $(BUILD_DIR)/test_json_min $(BUILD_DIR)/test_think_guard $(BUILD_DIR)/test_stop_sequences $(BUILD_DIR)/test_v12_evict $(BUILD_DIR)/test_v12_prefix_plan $(BUILD_DIR)/test_v12_sam_tree $(BUILD_DIR)/test_hybrid_radix_cache $(BUILD_DIR)/test_dflash_batch_state
 	./$(BUILD_DIR)/test_loader
 	./$(BUILD_DIR)/test_suffix_automaton
 	./$(BUILD_DIR)/test_prefix_plan
@@ -214,6 +219,7 @@ test_host: $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_tekken $(BUILD_DIR)/test_h
 	./$(BUILD_DIR)/test_v12_prefix_plan
 	./$(BUILD_DIR)/test_v12_sam_tree
 	./$(BUILD_DIR)/test_hybrid_radix_cache
+	./$(BUILD_DIR)/test_dflash_batch_state
 	@if [ -n "$(TEKKEN_JSON)" ] && [ -f "$(TEKKEN_JSON)" ]; then \
 	  ./$(BUILD_DIR)/test_tekken "$(TEKKEN_JSON)" && \
 	  ./$(BUILD_DIR)/test_http_server "$(TEKKEN_JSON)" && \

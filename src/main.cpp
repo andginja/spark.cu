@@ -1933,15 +1933,18 @@ public:
             const auto& sd0 = active_slots[0];
             auto& ss0 = slots_[sd0.slot_id];
             if (ss0.dflash_pending_batch) {
-                if (ss0.dflash_pending_ingest > 0) {
-                    const int pending = ss0.dflash_pending_ingest;
-                    const int staged = ss0.dflash_staged_taps;
-                    eng_.dflash_ingest_batch_pending_to_single(
+                bool migrated = true;
+                const int pending = ss0.dflash_pending_ingest;
+                const int staged = ss0.dflash_staged_taps;
+                if (pending > 0) {
+                    migrated = eng_.dflash_ingest_batch_pending_to_single(
                         sd0.slot_id, pending, sd0.kv_pos - pending - staged);
                 }
-                ss0.dflash_pending_ingest = 0;
-                ss0.dflash_staged_taps = 0;
-                ss0.dflash_pending_batch = false;
+                if (chonk::dflash_batch_collapse_clears_pending(pending, migrated)) {
+                    ss0.dflash_pending_ingest = 0;
+                    ss0.dflash_staged_taps = 0;
+                    ss0.dflash_pending_batch = false;
+                }
             }
         }
 
@@ -3312,6 +3315,16 @@ public:
                                          ss.dflash_staged_taps > df_max_ctx)) {
                     can_batch_dflash = false;
                 }
+                const bool batch_hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
+                                                  mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
+                                                  sd.sampling.temperature <= 0.0f &&
+                                                  eng_.options().spec_tree_nodes == 0 &&
+                                                  !eng_.options().mtp_while &&
+                                                  eng_.options().max_mtp_depth < 2);
+                if (!chonk::batch_dflash_router_allows(ss.hybrid_ctrl.state, batch_hybrid_dflash,
+                                                        df_multistem_v12)) {
+                    can_batch_dflash = false;
+                }
             }
             if (can_batch_dflash) {
                 constexpr int kMaxDfB   = chonk::NemoChonkEngine::kMaxDflashBatchSlots;
@@ -3471,12 +3484,24 @@ public:
                         ss.hybrid_ctrl.fixed_block = df_fixed_block;
                         ss.hybrid_ctrl.hybrid_dflash = hybrid_dflash;
                         ss.hybrid_ctrl.probe_sum_limit = batch_probe_sum_limit;
+                        if (ss.hybrid_ctrl.state.dflash_total_rounds == 0 &&
+                            !ss.hybrid_ctrl.state.prefer_dflash &&
+                            (hybrid_dflash || (df_multistem_v12 && ss.use_mtp && eng_.options().load_mtp))) {
+                            ss.hybrid_ctrl.state.prefer_dflash = true;
+                        }
                         const auto& df_conf = df_out[b].conf;
-                        ss.hybrid_ctrl.on_dflash_round(
+                        const bool demote_df = ss.hybrid_ctrl.on_dflash_round(
                             n_acc, df_blk,
                             df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15,
                             df_conf.top1_probs, df_conf.valid_len, df_round_ms);
                         ss.sync_from_hybrid_ctrl();
+                        if (demote_df) {
+                            // Honor batched demotion on the next routing loop: prefer_dflash is now
+                            // false/cooldown active. Keep pending batch taps in the slot pool so a
+                            // later C1 collapse can migrate them (or batch can resume cleanly).
+                            ss.dflash_pending_batch = true;
+                            ss.dflash_staged_taps = 0;
+                        }
                     }
 
                     chonk::BatchStepOutput bo;
