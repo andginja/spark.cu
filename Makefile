@@ -16,6 +16,12 @@ TEST_DIR  := tests
 CXXFLAGS  := -std=c++17 -O3 -Wall -Wextra -pthread -I$(SRC_DIR)
 LDFLAGS   := -pthread
 
+# Opt-in so the default build stays self-contained.
+ifeq ($(IMAGE_CODECS),1)
+    IMAGE_FLAGS := -DCHONK_IMAGE_CODECS $(shell pkg-config --cflags libwebp libheif)
+    IMAGE_LIBS  := $(shell pkg-config --libs libwebp libheif)
+endif
+
 # CUDA build modes:
 #   Default (EXACT=0): IEEE-accurate Blackwell sm_121a (-O3, hardware fmaf, NO --use_fast_math
 #                      so tanhf in clamped_relu2 stays exact on GB10!)
@@ -230,7 +236,12 @@ $(BUILD_DIR)/bench_mxfp4_fp8_exact: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS
 	$(NVCC) $(NVCC_EXACT) $< -o $@
 
 $(BUILD_DIR)/spark-cu: $(SRC_DIR)/main.cpp $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(CORE_SRCS) $(HOST_SRCS) $(SRC_DIR)/model.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/http_server.hpp $(CORE_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(SRC_DIR)/main.cpp $(CORE_SRCS) $(HOST_SRCS) -lcublas -lcublasLt -o $@
+	$(NVCC) $(NVCCFLAGS) $(IMAGE_FLAGS) $(SRC_DIR)/model.cu $(SRC_DIR)/vision.cu $(SRC_DIR)/main.cpp $(CORE_SRCS) $(HOST_SRCS) -lcublas -lcublasLt $(IMAGE_LIBS) -o $@
+
+.PHONY: test_vision_host
+test_vision_host: | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(IMAGE_FLAGS) $(TEST_DIR)/test_vision_host.cpp $(IMAGE_LIBS) -o $(BUILD_DIR)/test_vision_host
+	./$(BUILD_DIR)/test_vision_host
 
 $(BUILD_DIR)/bench_prefill_v2: $(TEST_DIR)/bench_prefill_v2.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -lcublas -lcublasLt -o $@
