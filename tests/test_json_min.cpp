@@ -1,8 +1,10 @@
 #include "../src/json_min.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -314,6 +316,97 @@ void test_strict_grammar_and_depth() {
     std::printf("[PASS] Test 6: strict JSON grammar, control chars, trailing data and depth limit\n");
 }
 
+void test_empty_container_depth_regression() {
+    constexpr int kCount = 400; // > kMaxDepth=256 flat empty containers
+
+    std::string arr_of_arrs = "[";
+    std::string arr_of_objs = "[";
+    std::string mixed;
+    for (int i = 0; i < kCount; ++i) {
+        if (i > 0) {
+            arr_of_arrs.push_back(',');
+            arr_of_objs.push_back(',');
+            mixed.push_back(',');
+        }
+        arr_of_arrs += "[]";
+        arr_of_objs += "{}";
+        mixed += (i % 2 == 0) ? "[]" : "{}";
+    }
+    arr_of_arrs.push_back(']');
+    arr_of_objs.push_back(']');
+
+    auto a = chonk::json::parse(arr_of_arrs);
+    CHECK(a.is_array() && a.as_array().size() == static_cast<size_t>(kCount));
+    for (const auto& v : a.as_array()) CHECK(v.is_array());
+
+    auto o = chonk::json::parse(arr_of_objs);
+    CHECK(o.is_array() && o.as_array().size() == static_cast<size_t>(kCount));
+    for (const auto& v : o.as_array()) CHECK(v.is_object());
+
+    auto m = chonk::json::parse("{\"items\":[" + arr_of_arrs + "," + arr_of_objs + "]}");
+    CHECK(m.at("items").as_array().size() == 2);
+
+    auto mixed_arr = chonk::json::parse("[" + mixed + "]");
+    CHECK(mixed_arr.as_array().size() == static_cast<size_t>(kCount));
+
+    // Depth accounting still returns to the root level: a 300-deep value still fails.
+    std::string deep = "[" + arr_of_arrs + ",";
+    for (int i = 0; i < 300; ++i) deep.push_back('[');
+    deep.push_back('0');
+    for (int i = 0; i < 300; ++i) deep.push_back(']');
+    deep.push_back(']');
+    CHECK(parse_throws(deep));
+
+    std::printf("[PASS] Test 7: flat empty containers do not leak parser depth\n");
+}
+
+void test_number_overflow_and_as_int_ranges() {
+    // Non-finite / overflowing floating-point literals are rejected.
+    CHECK(parse_throws("1e999"));
+    CHECK(parse_throws("-1e999"));
+    CHECK(parse_throws("1e309"));
+    CHECK(parse_throws("-1e309"));
+    CHECK(!parse_throws("1e308"));
+    // Underflow below the representable double range is rejected as well.
+    CHECK(parse_throws("1e-400"));
+    CHECK(parse_throws("-1e-400"));
+    CHECK(parse_throws("1e-999"));
+    CHECK(!parse_throws("1e-300"));
+
+    // Integer overflow is rejected instead of silently clamping.
+    CHECK(parse_throws("9223372036854775808"));
+    CHECK(parse_throws("-9223372036854775809"));
+    CHECK(chonk::json::parse("9223372036854775807").as_int() == std::numeric_limits<int64_t>::max());
+    CHECK(chonk::json::parse("-9223372036854775808").as_int() == std::numeric_limits<int64_t>::min());
+
+    // In-range float-to-int conversions truncate toward zero.
+    CHECK(chonk::json::parse("42.9").as_int() == 42);
+    CHECK(chonk::json::parse("-42.9").as_int() == -42);
+
+    // Out-of-range and non-finite floats fall back to the caller's default.
+    constexpr int64_t kDef = -7;
+    CHECK(chonk::json::parse("1e30").as_int(kDef) == kDef);
+    CHECK(chonk::json::parse("-1e30").as_int(kDef) == kDef);
+    CHECK(chonk::json::parse("9223372036854775808.0").as_int(kDef) == kDef);
+
+    chonk::json::Value v;
+    v.type = chonk::json::Type::Float;
+    v.f_val = std::numeric_limits<double>::infinity();
+    CHECK(v.as_int(kDef) == kDef);
+    v.f_val = -std::numeric_limits<double>::infinity();
+    CHECK(v.as_int(kDef) == kDef);
+    v.f_val = std::numeric_limits<double>::quiet_NaN();
+    CHECK(v.as_int(kDef) == kDef);
+    v.f_val = 9223372036854775808.0; // 2^63, just past INT64_MAX
+    CHECK(v.as_int(kDef) == kDef);
+    v.f_val = -9223372036854775808.0; // -2^63 == INT64_MIN
+    CHECK(v.as_int(kDef) == std::numeric_limits<int64_t>::min());
+    v.f_val = 1.9;
+    CHECK(v.as_int(kDef) == 1);
+
+    std::printf("[PASS] Test 8: number overflow/inf rejection and as_int range casts\n");
+}
+
 } // namespace
 
 int main() {
@@ -323,6 +416,8 @@ int main() {
     test_bmp_boundaries_and_malformed_escapes();
     test_json_round_trip();
     test_strict_grammar_and_depth();
+    test_empty_container_depth_regression();
+    test_number_overflow_and_as_int_ranges();
     std::printf("ALL JSON_MIN TESTS PASSED!\n");
     return 0;
 }

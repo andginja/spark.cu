@@ -1,8 +1,11 @@
 #pragma once
 
 #include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -45,7 +48,13 @@ struct Value {
 
     int64_t as_int(int64_t def = 0) const {
         if (type == Type::Int) return i_val;
-        if (type == Type::Float) return static_cast<int64_t>(f_val);
+        if (type == Type::Float) {
+            if (!std::isfinite(f_val)) return def;
+            const double lo = static_cast<double>(std::numeric_limits<int64_t>::min());
+            const double hi = -lo;
+            if (f_val < lo || f_val >= hi) return def;
+            return static_cast<int64_t>(f_val);
+        }
         return def;
     }
 
@@ -310,12 +319,20 @@ private:
         }
         std::string tmp(data_ + start, pos_ - start);
         Value v;
+        errno = 0;
+        char* end = nullptr;
         if (is_float) {
             v.type = Type::Float;
-            v.f_val = std::strtod(tmp.c_str(), nullptr);
+            v.f_val = std::strtod(tmp.c_str(), &end);
+            if (end != tmp.c_str() + tmp.size() || errno == ERANGE || !std::isfinite(v.f_val)) {
+                throw std::runtime_error("json: number out of range at offset " + std::to_string(start));
+            }
         } else {
             v.type = Type::Int;
-            v.i_val = std::strtoll(tmp.c_str(), nullptr, 10);
+            v.i_val = std::strtoll(tmp.c_str(), &end, 10);
+            if (end != tmp.c_str() + tmp.size() || errno == ERANGE) {
+                throw std::runtime_error("json: number out of range at offset " + std::to_string(start));
+            }
         }
         return v;
     }
@@ -328,6 +345,7 @@ private:
         skip_ws();
         if (peek() == ']') {
             ++pos_;
+            --depth_;
             return v;
         }
         while (true) {
@@ -349,6 +367,7 @@ private:
         skip_ws();
         if (peek() == '}') {
             ++pos_;
+            --depth_;
             return v;
         }
         while (true) {
