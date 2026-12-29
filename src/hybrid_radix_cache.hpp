@@ -302,8 +302,11 @@ public:
     // pages (length must be >= full pages of `tokens`); otherwise physical page IDs
     // are allocated from the internal `[0 .. max_kv_pages - 1]` free pool (evicting
     // unpinned LRU leaves automatically if needed).
-    // Returns the deepest RadixNode ID reached (0 if fewer than `page_size` tokens
-    // or if KV pool is 100% pinned and cannot evict).
+    // Provided IDs must be in `[0 .. max_kv_pages - 1]`, unique, and not already
+    // owned by another node; invalid provided IDs fail cleanly (return 0 / -1 for
+    // `attach_gdp_checkpoint`) without mutating the tree or free list.
+    // Returns the deepest RadixNode ID reached (0 if fewer than `page_size` tokens,
+    // if provided IDs are invalid, or if KV pool is 100% pinned and cannot evict).
     uint64_t insert_prefix(const std::vector<int32_t>& tokens,
                            const std::vector<int32_t>& provided_kv_page_ids = {},
                            std::vector<int32_t>* out_kv_page_ids = nullptr) {
@@ -695,6 +698,7 @@ private:
         gdp_ckpts_.clear();
         free_kv_pages_.clear();
         free_gdp_slots_.clear();
+        kv_page_owned_.assign(cfg_.max_kv_pages, 0u);
         next_node_id_  = 1ull;
         lru_clock_     = 1ull;
         kv_evictions_  = 0ull;
@@ -809,7 +813,11 @@ private:
         }
 
         if (victim.kv_page_id >= 0) {
-            free_kv_pages_.push_back(victim.kv_page_id);
+            const size_t kv_idx = static_cast<size_t>(victim.kv_page_id);
+            if (kv_idx < kv_page_owned_.size() && kv_page_owned_[kv_idx] != 0u) {
+                kv_page_owned_[kv_idx] = 0u;
+                free_kv_pages_.push_back(victim.kv_page_id);
+            }
             if (cbs_.on_evict_kv_page) cbs_.on_evict_kv_page(victim.kv_page_id);
         }
         ++kv_evictions_;
@@ -848,6 +856,51 @@ private:
         return sid;
     }
 
+    bool validate_provided_kv_page_ids_locked(
+        const int32_t* tokens,
+        uint32_t full_pages,
+        const std::vector<int32_t>& provided_kv_page_ids,
+        bool* out_has_provided) const {
+        const bool has_provided = !provided_kv_page_ids.empty();
+        if (out_has_provided) *out_has_provided = has_provided;
+        if (!has_provided) return true;
+        if (provided_kv_page_ids.size() < full_pages) return false;
+
+        std::unordered_map<int32_t, uint8_t> seen;
+        seen.reserve(provided_kv_page_ids.size());
+        for (int32_t id : provided_kv_page_ids) {
+            if (id < 0 || static_cast<uint32_t>(id) >= cfg_.max_kv_pages) return false;
+            if (!seen.emplace(id, 1u).second) return false;
+        }
+
+        const uint32_t P = cfg_.page_size;
+        uint64_t scan_id = 0ull;
+        bool still_matching = true;
+        for (uint32_t p = 0u; p < full_pages; ++p) {
+            const int32_t* page_ptr = tokens + static_cast<size_t>(p) * P;
+            bool matched = false;
+            if (still_matching) {
+                const auto& cur = nodes_.at(scan_id);
+                const RadixHash128 h = detail_radix::chain_page_hash(cur.chain_hash, page_ptr, P);
+                auto cit = cur.children.find(h);
+                if (cit != cur.children.end()) {
+                    const auto& child = nodes_.at(cit->second);
+                    if (child.tokens.size() == P &&
+                        std::memcmp(child.tokens.data(), page_ptr, P * sizeof(int32_t)) == 0) {
+                        scan_id = cit->second;
+                        matched = true;
+                    }
+                }
+            }
+            if (!matched) {
+                still_matching = false;
+                const int32_t id = provided_kv_page_ids[p];
+                if (kv_page_owned_[static_cast<size_t>(id)] != 0u) return false;
+            }
+        }
+        return true;
+    }
+
     uint64_t insert_prefix_locked(const int32_t* tokens,
                                   size_t num_tokens,
                                   const std::vector<int32_t>& provided_kv_page_ids,
@@ -859,9 +912,14 @@ private:
         const uint32_t full_pages = static_cast<uint32_t>(num_tokens / P);
         if (out_kv_page_ids) out_kv_page_ids->reserve(full_pages);
 
+        bool has_provided = false;
+        if (!validate_provided_kv_page_ids_locked(
+                tokens, full_pages, provided_kv_page_ids, &has_provided)) {
+            return 0ull;
+        }
+
         uint64_t cur_id = 0ull;
         const uint64_t tick = ++lru_clock_;
-        const bool has_provided = (!provided_kv_page_ids.empty() && provided_kv_page_ids.size() >= full_pages);
 
         // Temporarily pin the growing ancestor chain so inserting a deep prefix
         // never evicts its own freshly-created ancestor pages under tight budgets.
@@ -901,12 +959,14 @@ private:
             int32_t kv_id = -1;
             if (has_provided) {
                 kv_id = provided_kv_page_ids[p];
-                // Keep free_kv_pages_ consistent if caller provided an internal ID.
+                // Consume the caller-provided page from the internal free pool. The
+                // pre-validation above guarantees the ID is valid, unique and free.
                 auto fit = std::find(free_kv_pages_.begin(), free_kv_pages_.end(), kv_id);
                 if (fit != free_kv_pages_.end()) {
                     *fit = free_kv_pages_.back();
                     free_kv_pages_.pop_back();
                 }
+                kv_page_owned_[static_cast<size_t>(kv_id)] = 1u;
             } else {
                 if (free_kv_pages_.empty()) {
                     if (!evict_one_kv_leaf_locked() || free_kv_pages_.empty()) {
@@ -916,6 +976,9 @@ private:
                 }
                 kv_id = free_kv_pages_.back();
                 free_kv_pages_.pop_back();
+                if (static_cast<size_t>(kv_id) < kv_page_owned_.size()) {
+                    kv_page_owned_[static_cast<size_t>(kv_id)] = 1u;
+                }
             }
 
             const uint64_t new_id = next_node_id_++;
@@ -956,6 +1019,10 @@ private:
 
         const uint32_t P = cfg_.page_size;
         const uint32_t full_pages = static_cast<uint32_t>(prefix_len / P);
+        if (!validate_provided_kv_page_ids_locked(
+                prefix_tokens, full_pages, provided_kv_page_ids, nullptr)) {
+            return -1;
+        }
         const uint64_t anchor_id = insert_prefix_locked(prefix_tokens, prefix_len, provided_kv_page_ids, nullptr);
         const auto& anchor = nodes_.at(anchor_id);
         // If KV pool was completely pinned and couldn't accommodate all full pages, fail cleanly.
@@ -1020,6 +1087,7 @@ private:
     std::unordered_map<int32_t, GdpCheckpoint> gdp_ckpts_;
     std::vector<int32_t> free_kv_pages_;
     std::vector<int32_t> free_gdp_slots_;
+    std::vector<uint8_t> kv_page_owned_;
 
     uint64_t next_node_id_  = 1ull;
     uint64_t lru_clock_     = 1ull;
