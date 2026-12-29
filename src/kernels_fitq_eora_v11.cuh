@@ -794,6 +794,9 @@ __global__ void __launch_bounds__(256, 4) fitq_v11_dense_prep_z_kernel(
     const int k_u4 = K >> 3;
     __shared__ float s_wsum[8][8];
 
+    // Wait for preceding PDL producer's global stores to X_in before reading.
+    v11_pdl_wait(enable_pdl);
+
     // Process up to 8 tokens per pass (1 single pass over V_r for ALL decode/spec M <= 8!)
     for (int m0 = 0; m0 < M; m0 += 8) {
         const int mc = (M - m0 < 8) ? (M - m0) : 8;
@@ -1949,6 +1952,9 @@ __global__ void __launch_bounds__(128, 4) fitq_v11_moe_w1_prep_x_kernel(
     __shared__ uint4 s_x[96]; // 1.5 KiB (8 CTAs/SM!)
     __shared__ float s_z[16];
     __shared__ float s_xsq;
+
+    // Wait for preceding PDL producer's global stores to X_lat_h before reading.
+    v11_pdl_wait(enable_pdl);
 
     if (tid < 96) {
         const uint4* x4 = reinterpret_cast<const uint4*>(X_lat_h);
@@ -3623,7 +3629,7 @@ __global__ void __launch_bounds__(192, 5) moe_w2_left_wht64_colsp_v11_kernel(
     // Cross-sub unified `kg4` compaction buffers (all 4 subs compacted into 1 list [0..nnz_tot)!)
     __shared__ uint8_t  s_sub_k[4][32];
     __shared__ float    s_sub_v[4][4][32];
-    __shared__ uint8_t  s_sub_nnz[4];
+    __shared__ uint8_t  s_sub_nnz[2][4];
     __shared__ uint8_t  s_act_k[128];
     __shared__ float    s_act_v[4][128];
     __shared__ int32_t  s_nnz_tot;
@@ -3736,6 +3742,7 @@ __global__ void __launch_bounds__(192, 5) moe_w2_left_wht64_colsp_v11_kernel(
         const int sl0 = s_slot[0], sl1 = s_slot[1], sl2 = s_slot[2], sl3 = s_slot[3];
 
         for (int kg4 = kg4_beg; kg4 < kg4_end; ++kg4) {
+            const int sbuf = kg4 & 1;
             // 1. 4-warp parallel exact `clamped_relu2` compaction across sub=0..3!
             if (warp_id < 4) {
                 const int sub = warp_id;
@@ -3779,22 +3786,22 @@ __global__ void __launch_bounds__(192, 5) moe_w2_left_wht64_colsp_v11_kernel(
                         if (cnt >= 4) s_sub_v[sub][3][pos] = (hv3 > tau_eff) ? hv3 : 0.0f;
                     }
                 }
-                if (lane == 0) s_sub_nnz[sub] = static_cast<uint8_t>(__popc(mask));
+                if (lane == 0) s_sub_nnz[sbuf][sub] = static_cast<uint8_t>(__popc(mask));
             }
             __syncthreads();
 
             // Cross-`sub` merge into contiguous [0..nnz_tot) (parallel across warp 0..3!)
-            const int n0 = static_cast<int>(s_sub_nnz[0]);
-            const int n1 = static_cast<int>(s_sub_nnz[1]);
-            const int n2 = static_cast<int>(s_sub_nnz[2]);
-            const int n3 = static_cast<int>(s_sub_nnz[3]);
+            const int n0 = static_cast<int>(s_sub_nnz[sbuf][0]);
+            const int n1 = static_cast<int>(s_sub_nnz[sbuf][1]);
+            const int n2 = static_cast<int>(s_sub_nnz[sbuf][2]);
+            const int n3 = static_cast<int>(s_sub_nnz[sbuf][3]);
             const int nnz_tot = n0 + n1 + n2 + n3;
             if (nnz_tot == 0) continue;
 
             if (warp_id < 4) {
                 const int sub = warp_id;
                 const int off = (sub == 0) ? 0 : ((sub == 1) ? n0 : ((sub == 2) ? (n0 + n1) : (n0 + n1 + n2)));
-                const int ns  = static_cast<int>(s_sub_nnz[sub]);
+                const int ns  = static_cast<int>(s_sub_nnz[sbuf][sub]);
                 if (lane < ns) {
                     const int dst = off + lane;
                     s_act_k[dst]    = s_sub_k[sub][lane];
@@ -4017,7 +4024,7 @@ __global__ void __launch_bounds__(128, 4) shared_w2_left_wht64_colsp_v11_kernel(
 
     __shared__ uint8_t  s_sub_k[4][32];
     __shared__ float    s_sub_v[4][4][32];
-    __shared__ uint8_t  s_sub_nnz[4];
+    __shared__ uint8_t  s_sub_nnz[2][4];
     __shared__ uint8_t  s_act_k[128];
     __shared__ float    s_act_v[4][128];
     __shared__ uint32_t s_col_w[4][B_WORDS];
@@ -4034,6 +4041,7 @@ __global__ void __launch_bounds__(128, 4) shared_w2_left_wht64_colsp_v11_kernel(
         }
 
         for (int kg4 = 0; kg4 < kg4_n; ++kg4) {
+            const int sbuf = kg4 & 1;
             const int sub = warp_id;
             const int kg  = (kg4 << 2) + sub;
             uint32_t mask = 0u;
@@ -4065,15 +4073,15 @@ __global__ void __launch_bounds__(128, 4) shared_w2_left_wht64_colsp_v11_kernel(
                     if (mc >= 4) s_sub_v[sub][3][pos] = (hv3 > tau_eff) ? hv3 : 0.0f;
                 }
             }
-            if (lane == 0) s_sub_nnz[sub] = static_cast<uint8_t>(__popc(mask));
+            if (lane == 0) s_sub_nnz[sbuf][sub] = static_cast<uint8_t>(__popc(mask));
             __syncthreads();
 
-            const int n0 = s_sub_nnz[0], n1 = s_sub_nnz[1], n2 = s_sub_nnz[2], n3 = s_sub_nnz[3];
+            const int n0 = s_sub_nnz[sbuf][0], n1 = s_sub_nnz[sbuf][1], n2 = s_sub_nnz[sbuf][2], n3 = s_sub_nnz[sbuf][3];
             const int nnz_tot = n0 + n1 + n2 + n3;
             if (nnz_tot == 0) continue;
 
             const int off = (sub == 0) ? 0 : ((sub == 1) ? n0 : ((sub == 2) ? (n0 + n1) : (n0 + n1 + n2)));
-            if (lane < static_cast<int>(s_sub_nnz[sub])) {
+            if (lane < static_cast<int>(s_sub_nnz[sbuf][sub])) {
                 const int dst = off + lane;
                 s_act_k[dst]    = s_sub_k[sub][lane];
                 s_act_v[0][dst] = s_sub_v[sub][0][lane];
@@ -5373,7 +5381,7 @@ __global__ void __launch_bounds__(192, 5) moe_w2_left_wht64_colsp_mixed_v11_kern
 
     __shared__ uint8_t  s_sub_k[4][32];
     __shared__ float    s_sub_v[4][4][32];
-    __shared__ uint8_t  s_sub_nnz[4];
+    __shared__ uint8_t  s_sub_nnz[2][4];
     __shared__ uint8_t  s_act_k[128];
     __shared__ float    s_act_v[4][128];
 
@@ -5497,6 +5505,7 @@ __global__ void __launch_bounds__(192, 5) moe_w2_left_wht64_colsp_mixed_v11_kern
         const int sl0 = s_slot[0], sl1 = s_slot[1], sl2 = s_slot[2], sl3 = s_slot[3];
 
         for (int kg4 = kg4_beg; kg4 < kg4_end; ++kg4) {
+            const int sbuf = kg4 & 1;
             if (warp_id < 4) {
                 const int sub = warp_id;
                 const int kg  = (kg4 << 2) + sub;
@@ -5530,21 +5539,21 @@ __global__ void __launch_bounds__(192, 5) moe_w2_left_wht64_colsp_mixed_v11_kern
                         if (cnt >= 4) s_sub_v[sub][3][pos] = (hv3 > tau_eff) ? hv3 : 0.0f;
                     }
                 }
-                if (lane == 0) s_sub_nnz[sub] = static_cast<uint8_t>(__popc(mask));
+                if (lane == 0) s_sub_nnz[sbuf][sub] = static_cast<uint8_t>(__popc(mask));
             }
             __syncthreads();
 
-            const int n0 = static_cast<int>(s_sub_nnz[0]);
-            const int n1 = static_cast<int>(s_sub_nnz[1]);
-            const int n2 = static_cast<int>(s_sub_nnz[2]);
-            const int n3 = static_cast<int>(s_sub_nnz[3]);
+            const int n0 = static_cast<int>(s_sub_nnz[sbuf][0]);
+            const int n1 = static_cast<int>(s_sub_nnz[sbuf][1]);
+            const int n2 = static_cast<int>(s_sub_nnz[sbuf][2]);
+            const int n3 = static_cast<int>(s_sub_nnz[sbuf][3]);
             const int nnz_tot = n0 + n1 + n2 + n3;
             if (nnz_tot == 0) continue;
 
             if (warp_id < 4) {
                 const int sub = warp_id;
                 const int off = (sub == 0) ? 0 : ((sub == 1) ? n0 : ((sub == 2) ? (n0 + n1) : (n0 + n1 + n2)));
-                const int ns  = static_cast<int>(s_sub_nnz[sub]);
+                const int ns  = static_cast<int>(s_sub_nnz[sbuf][sub]);
                 if (lane < ns) {
                     const int dst = off + lane;
                     s_act_k[dst]    = s_sub_k[sub][lane];
@@ -5838,7 +5847,7 @@ __global__ void __launch_bounds__(128, 4) shared_w2_left_wht64_colsp_splitk_v11_
 
     __shared__ uint8_t  s_sub_k[4][32];
     __shared__ float    s_sub_v[4][MAX_C][32];
-    __shared__ uint8_t  s_sub_nnz[4];
+    __shared__ uint8_t  s_sub_nnz[2][4];
     __shared__ uint8_t  s_act_k[128];
     __shared__ float    s_act_v[MAX_C][128];
     __shared__ alignas(16) uint32_t s_col_w[2][8][TILE_W];
@@ -5854,6 +5863,7 @@ __global__ void __launch_bounds__(128, 4) shared_w2_left_wht64_colsp_splitk_v11_
         }
 
         for (int kg4 = kg4_beg; kg4 < kg4_end; ++kg4) {
+            const int sbuf = kg4 & 1;
             const int sub = warp_id;
             const int kg  = (kg4 << 2) + sub;
             uint32_t mask = 0u;
@@ -5891,15 +5901,15 @@ __global__ void __launch_bounds__(128, 4) shared_w2_left_wht64_colsp_splitk_v11_
                     }
                 }
             }
-            if (lane == 0) s_sub_nnz[sub] = static_cast<uint8_t>(__popc(mask));
+            if (lane == 0) s_sub_nnz[sbuf][sub] = static_cast<uint8_t>(__popc(mask));
             __syncthreads();
 
-            const int n0 = s_sub_nnz[0], n1 = s_sub_nnz[1], n2 = s_sub_nnz[2], n3 = s_sub_nnz[3];
+            const int n0 = s_sub_nnz[sbuf][0], n1 = s_sub_nnz[sbuf][1], n2 = s_sub_nnz[sbuf][2], n3 = s_sub_nnz[sbuf][3];
             const int nnz_tot = n0 + n1 + n2 + n3;
             if (nnz_tot == 0) continue;
 
             const int off = (sub == 0) ? 0 : ((sub == 1) ? n0 : ((sub == 2) ? (n0 + n1) : (n0 + n1 + n2)));
-            if (lane < static_cast<int>(s_sub_nnz[sub])) {
+            if (lane < static_cast<int>(s_sub_nnz[sbuf][sub])) {
                 const int dst = off + lane;
                 s_act_k[dst] = s_sub_k[sub][lane];
 #pragma unroll
