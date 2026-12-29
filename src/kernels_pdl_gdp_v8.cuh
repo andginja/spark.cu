@@ -8380,6 +8380,12 @@ inline cudaError_t launch_gdp_prefill_cluster2_fp8_t32_v12(
     const __nv_bfloat16* const eff_ab        = (ab != nullptr) ? ab : (qkvz + 18432);
     const int                  eff_ab_stride = (ab != nullptr) ? ab_stride : qkvz_stride;
     const bool direct_ext = (S_state_fp16 != nullptr) || (y_e4m3_out != nullptr);
+    if (qkvz_hi != nullptr &&
+        (ab == nullptr || T < 3 || (qkvz_stride & 7) != 0 || (qkvz_hi_stride & 7) != 0 ||
+         ((reinterpret_cast<uintptr_t>(qkvz) & 15u) != 0u) ||
+         ((reinterpret_cast<uintptr_t>(qkvz_hi) & 15u) != 0u))) {
+        return cudaErrorInvalidValue;
+    }
     if (qkvz_hi == nullptr &&
         (T < 3 || (!direct_ext && T < static_cast<int>(CHUNK_T)) || (qkvz_stride & 7) != 0 ||
          ((reinterpret_cast<uintptr_t>(qkvz) & 15u) != 0u) ||
@@ -8391,6 +8397,11 @@ inline cudaError_t launch_gdp_prefill_cluster2_fp8_t32_v12(
             S_state, conv_q, conv_k, conv_v,
             S_state, conv_q, conv_k, conv_v,
             y_out, T, 0u, nullptr, enable_pdl, stream, qkvz_stride, eff_ab_stride);
+    }
+
+    const uint32_t u_snap_tok = (snap_at_tok > 0 && snap_at_tok <= T) ? static_cast<uint32_t>(snap_at_tok) : 0u;
+    if ((u_snap_tok & 31u) != 0u) {
+        return cudaErrorInvalidValue;
     }
 
     int dev = 0;
@@ -8407,7 +8418,6 @@ inline cudaError_t launch_gdp_prefill_cluster2_fp8_t32_v12(
     const uint32_t total_chunks32  = (uT + CHUNK_T32 - 1u) >> 5;
     const uint32_t eff_y_sf_stride = static_cast<uint32_t>((y_sf_T_stride >= T) ? y_sf_T_stride : T);
     const uint32_t pdl_mode        = enable_pdl ? 1u : 0u;
-    const uint32_t u_snap_tok      = (snap_at_tok > 0 && snap_at_tok <= T) ? static_cast<uint32_t>(snap_at_tok) : 0u;
     __half* const  eff_S_snap      = (u_snap_tok > 0u) ? d_S_snap_out : nullptr;
 
     GdpCluster2ParamsV11 params{};

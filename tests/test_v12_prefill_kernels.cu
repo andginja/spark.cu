@@ -786,6 +786,51 @@ bool run_suite_c_gdp_fp8_t32(std::mt19937& rng) {
         all_ok &= ok;
     }
 
+    {
+        __half* d_S_snap = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_S_snap, kSElems * sizeof(__half)));
+
+        st_fp8.upload(hS0, hcq0, hck0, hcv0);
+        const cudaError_t snap_bad = launch_gdp_prefill_cluster2_fp8_t32_v12(
+            d_qkvz, d_ab, w.q_conv_w, w.k_conv_w, w.v_conv_w, w.A_log, w.dt_bias, w.o_norm_w,
+            st_fp8.S, st_fp8.cq, st_fp8.ck, st_fp8.cv, d_y_fp8,
+            100, true, nullptr, kQkvzStride, kAbStride, 37, d_S_snap);
+        if (snap_bad != cudaErrorInvalidValue) {
+            printf("  [FAIL] non-32-aligned V12 T32 snapshot snap_at_tok=37: got err=%d (%s)\n",
+                   static_cast<int>(snap_bad), cudaGetErrorString(snap_bad));
+            all_ok = false;
+        } else {
+            printf("  [PASS] V12 T32 rejects non-32-aligned snap_at_tok=37 (cudaErrorInvalidValue)\n");
+        }
+
+        st_fp8.upload(hS0, hcq0, hck0, hcv0);
+        const cudaError_t snap_good = launch_gdp_prefill_cluster2_fp8_t32_v12(
+            d_qkvz, d_ab, w.q_conv_w, w.k_conv_w, w.v_conv_w, w.A_log, w.dt_bias, w.o_norm_w,
+            st_fp8.S, st_fp8.cq, st_fp8.ck, st_fp8.cv, d_y_fp8,
+            100, true, nullptr, kQkvzStride, kAbStride, 64, d_S_snap);
+        if (snap_good != cudaSuccess) {
+            printf("  [FAIL] 32-aligned V12 T32 snapshot snap_at_tok=64: got err=%d (%s)\n",
+                   static_cast<int>(snap_good), cudaGetErrorString(snap_good));
+            all_ok = false;
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        const cudaError_t hi_bad = launch_gdp_prefill_cluster2_fp8_t32_v12(
+            d_qkvz, nullptr, w.q_conv_w, w.k_conv_w, w.v_conv_w, w.A_log, w.dt_bias, w.o_norm_w,
+            st_fp8.S, st_fp8.cq, st_fp8.ck, st_fp8.cv, d_y_fp8,
+            64, true, nullptr, kQkvzStride, kAbStride, -1, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, false,
+            d_qkvz, 9216);
+        if (hi_bad != cudaErrorInvalidValue) {
+            printf("  [FAIL] qkvz_hi with ab==nullptr: got err=%d (%s)\n",
+                   static_cast<int>(hi_bad), cudaGetErrorString(hi_bad));
+            all_ok = false;
+        } else {
+            printf("  [PASS] V12 T32 rejects qkvz_hi with ab==nullptr (cudaErrorInvalidValue)\n");
+        }
+        cudaFree(d_S_snap);
+    }
+
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
     cudaFree(d_qkvz); cudaFree(d_ab);
