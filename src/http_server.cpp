@@ -483,6 +483,35 @@ void send_anthropic_error(int fd, int status, const char* status_text,
     send_http_response(fd, status, status_text, "application/json", body);
 }
 
+void send_generation_json_error(int fd, const GenerationStats& stats) {
+    if (stats.client_error) {
+        send_json_error(fd, 400, "Bad Request", "invalid_request_error", stats.error);
+    } else {
+        send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
+    }
+}
+
+void send_generation_anthropic_error(int fd, const GenerationStats& stats) {
+    if (stats.client_error) {
+        send_anthropic_error(fd, 400, "Bad Request", "invalid_request_error", stats.error);
+    } else {
+        send_anthropic_error(fd, 500, "Internal Server Error", "api_error", stats.error);
+    }
+}
+
+std::string openai_stream_error_payload(const GenerationStats& stats) {
+    const char* err_type = stats.client_error ? "invalid_request_error" : "server_error";
+    const char* err_code = stats.client_error ? "invalid_request" : "internal_error";
+    return "{\"error\":{\"message\":" + json_quote(stats.error) +
+           ",\"type\":\"" + err_type + "\",\"code\":\"" + err_code + "\"}}";
+}
+
+std::string anthropic_stream_error_payload(const GenerationStats& stats) {
+    const char* err_type = stats.client_error ? "invalid_request_error" : "api_error";
+    return "{\"type\":\"error\",\"error\":{\"type\":\"" + std::string(err_type) +
+           "\",\"message\":" + json_quote(stats.error) + "}}";
+}
+
 bool begin_sse_response(int fd, std::string_view extra_headers = {}) {
     if (extra_headers.empty()) {
         static constexpr const char kSseHdr[] =
@@ -2062,7 +2091,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         if (client_gone) return;
 
         if (!stats.error.empty()) {
-            send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
+            send_generation_json_error(fd, stats);
             return;
         }
 
@@ -2161,9 +2190,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
 
     if (!stats.error.empty()) {
         if (client_ok) {
-            std::string err_payload =
-                "{\"error\":{\"message\":" + json_quote(stats.error) +
-                ",\"type\":\"server_error\",\"code\":\"internal_error\"}}";
+            std::string err_payload = openai_stream_error_payload(stats);
             send_sse_data(fd, err_payload);
             send_sse_data(fd, "[DONE]");
         }
@@ -2465,7 +2492,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         if (client_gone) return;
 
         if (!stats.error.empty()) {
-            send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
+            send_generation_json_error(fd, stats);
             return;
         }
 
@@ -2590,9 +2617,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
     if (!stats.error.empty()) {
         if (client_ok) {
-            std::string err_payload =
-                "{\"error\":{\"message\":" + json_quote(stats.error) +
-                ",\"type\":\"server_error\",\"code\":\"internal_error\"}}";
+            std::string err_payload = openai_stream_error_payload(stats);
             send_sse_data(fd, err_payload);
             send_sse_data(fd, "[DONE]");
         }
@@ -2945,7 +2970,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         if (client_gone) return;
 
         if (!stats.error.empty()) {
-            send_anthropic_error(fd, 500, "Internal Server Error", "api_error", stats.error);
+            send_generation_anthropic_error(fd, stats);
             return;
         }
 
@@ -3129,9 +3154,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
 
     if (!stats.error.empty()) {
         if (client_ok) {
-            std::string err_payload =
-                "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":" +
-                json_quote(stats.error) + "}}";
+            std::string err_payload = anthropic_stream_error_payload(stats);
             send_anthropic_sse(fd, "error", err_payload);
         }
         return;

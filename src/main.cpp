@@ -1163,6 +1163,14 @@ static void run_verify_vision(const std::string& model_dir, const std::string& p
     cudaStreamDestroy(st);
 }
 
+// Malformed or unsupported image payloads are client errors; decoder/parser failures are
+// reported with stable prefixes from image_decode.hpp (including optional codec paths).
+static bool vision_error_is_client_input(const std::string& verr) {
+    return verr.rfind("decode_image_rgb:", 0) == 0 ||
+           verr.rfind("parse_data_uri:", 0) == 0 ||
+           verr.rfind("decode_base64:", 0) == 0;
+}
+
 // ============================================================================
 // Production Continuous-Batched (B = 1..16) Backend bridging NemoChonkEngine +
 // PixtralVisionEncoder into ContinuousBatchScheduler & HttpServer!
@@ -1661,7 +1669,7 @@ public:
                 if (!vision_ || !vision_->is_loaded()) {
                     res.ok = false; res.error = "Vision encoder not loaded (remove --no-vision)"; return res;
                 }
-                if (!expand_images(prompt_ids, images, eff_ids, key_ids, prompt_imgs, res.error)) {
+                if (!expand_images(prompt_ids, images, eff_ids, key_ids, prompt_imgs, res.error, res.client_error)) {
                     res.ok = false; return res;
                 }
             }
@@ -1696,7 +1704,7 @@ public:
             const auto prefill_to = [&](int end, bool compute_logits, bool skip_tail, bool need_full_hidden = true) {
                 DeviceEmbeds embeds;
                 std::vector<int32_t> img_positions;
-                if (!collect_image_embeds(prompt_imgs, images, kv_start, end, embeds, img_positions, res.error)) return false;
+                if (!collect_image_embeds(prompt_imgs, images, kv_start, end, embeds, img_positions, res.error, res.client_error)) return false;
                 eng_.prefill_slot(
                     slot_id,
                     eff_ids.data() + kv_start,
@@ -3768,7 +3776,9 @@ private:
         ~DeviceEmbeds() { if (ptr) cudaFree(ptr); }
     };
 
-    bool encode_image(const chonk::ImageAttachment& img, chonk::EncodedImage& enc, std::string& err) {
+    bool encode_image(const chonk::ImageAttachment& img, chonk::EncodedImage& enc, std::string& err,
+                      bool& client_error) {
+        client_error = false;
         std::string verr;
         bool ok = false;
         if (!img.data_base64.empty()) {
@@ -3778,14 +3788,18 @@ private:
         } else if (!img.url.empty()) {
             ok = vision_->encode_data_uri(img.url, enc, eng_.stream(), &verr);
         }
-        if (!ok) err = "Vision encode failed: " + verr;
+        if (!ok) {
+            err = "Vision encode failed: " + verr;
+            client_error = vision_error_is_client_input(verr);
+        }
         return ok;
     }
 
     // Images seen before are expanded from their remembered layout, so a cached image is never encoded again.
     bool expand_images(const std::vector<int32_t>& prompt_ids, const std::vector<chonk::ImageAttachment>& images,
                        std::vector<int32_t>& eff_ids, std::vector<int32_t>& key_ids,
-                       std::vector<PromptImage>& out, std::string& err) {
+                       std::vector<PromptImage>& out, std::string& err, bool& client_error) {
+        client_error = false;
         if (image_layouts_.size() > 1024) image_layouts_.clear();
         std::vector<const std::vector<int32_t>*> layouts;
         for (const auto& img : images) {
@@ -3793,7 +3807,7 @@ private:
             pi.digest = chonk::digest_image(img.data_base64.empty() ? img.url : img.data_base64);
             auto it = image_layouts_.find(pi.digest);
             if (it == image_layouts_.end()) {
-                if (!encode_image(img, pi.enc, err)) return false;
+                if (!encode_image(img, pi.enc, err, client_error)) return false;
                 it = image_layouts_.emplace(pi.digest, pi.enc.placeholder_tokens).first;
             }
             layouts.push_back(&it->second);
@@ -3834,7 +3848,8 @@ private:
     // Gather embeddings of all [IMG] tokens in [begin, end); `positions` are relative to `begin`.
     bool collect_image_embeds(std::vector<PromptImage>& imgs, const std::vector<chonk::ImageAttachment>& images,
                               int begin, int end, DeviceEmbeds& out, std::vector<int32_t>& positions,
-                              std::string& err) {
+                              std::string& err, bool& client_error) {
+        client_error = false;
         struct Range { size_t img; size_t first; size_t count; };
         std::vector<Range> ranges;
         for (size_t i = 0; i < imgs.size(); ++i) {
@@ -3842,7 +3857,7 @@ private:
             const size_t lo = std::lower_bound(p.begin(), p.end(), begin) - p.begin();
             const size_t hi = std::lower_bound(p.begin(), p.end(), end) - p.begin();
             if (lo == hi) continue;
-            if (imgs[i].enc.d_embeds == nullptr && !encode_image(images[i], imgs[i].enc, err)) return false;
+            if (imgs[i].enc.d_embeds == nullptr && !encode_image(images[i], imgs[i].enc, err, client_error)) return false;
             if (static_cast<size_t>(imgs[i].enc.n_tokens) != p.size()) {
                 err = "Vision encode failed: image layout mismatch";
                 return false;

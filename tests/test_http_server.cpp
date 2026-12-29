@@ -1829,6 +1829,61 @@ int main(int argc, char** argv) {
         std::printf("[PASS] cancelled tool-call responses remain counted as cancelled, not tool_calls\n");
     }
 
+    // 16b. Malformed image client errors map to HTTP 400 / invalid_request_error
+    //      instead of 500 / server_error (non-streaming and streaming error events).
+    {
+        HttpServerConfig ccfg;
+        ccfg.host = "127.0.0.1";
+        ccfg.port = 0;
+        ccfg.model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+        auto client_error_gen = [&](const GenerationRequest& req,
+                                    const TokenEmitFn&,
+                                    GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.error = "Vision encode failed: decode_image_rgb: stb_image failed: bad image";
+            st.client_error = true;
+            st.finish_reason = "error";
+        };
+        HttpServer srv8(ccfg, tok, client_error_gen);
+        int port8 = srv8.start(&err);
+        CHECK(port8 > 0);
+        auto post8 = [&](const std::string& path, const std::string& body) {
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(port8, req);
+        };
+        const std::string msgs = "\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}]";
+        const std::string chat_body =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16," + msgs + "}";
+        const std::string stream_body =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":16,\"stream\":true," + msgs + "}";
+
+        auto r = post8("/v1/chat/completions", chat_body);
+        CHECK(r.find("400 Bad Request") != std::string::npos);
+        auto j = json::parse(http_body(r));
+        CHECK(j.at("error").at("type").as_string() == "invalid_request_error");
+        CHECK(j.at("error").at("message").as_string().find("decode_image_rgb") != std::string::npos);
+
+        auto ra = post8("/v1/messages", chat_body);
+        CHECK(ra.find("400 Bad Request") != std::string::npos);
+        auto ja = json::parse(http_body(ra));
+        CHECK(ja.at("type").as_string() == "error");
+        CHECK(ja.at("error").at("type").as_string() == "invalid_request_error");
+
+        auto rs = post8("/v1/chat/completions", stream_body);
+        CHECK(rs.find("200 OK") != std::string::npos);
+        CHECK(rs.find("\"type\":\"invalid_request_error\"") != std::string::npos);
+        CHECK(rs.find("\"code\":\"invalid_request\"") != std::string::npos);
+
+        auto ras = post8("/v1/messages", stream_body);
+        CHECK(ras.find("200 OK") != std::string::npos);
+        CHECK(ras.find("\"type\":\"invalid_request_error\"") != std::string::npos);
+
+        srv8.stop();
+        std::printf("[PASS] malformed image client errors map to HTTP 400 + invalid_request_error\n");
+    }
+
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");
     return 0;
 }

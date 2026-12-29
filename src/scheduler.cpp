@@ -498,7 +498,7 @@ void ContinuousBatchScheduler::fail_slot(ActiveSlot& slot, const std::string& er
 }
 
 void ContinuousBatchScheduler::cancel_prefilling_slot(
-    PrefillingSlot& ps, const char* reason, bool cancelled, const std::string& err) {
+    PrefillingSlot& ps, const char* reason, bool cancelled, const std::string& err, bool client_error) {
     if (ps.done) return;
     ps.done = true;
 
@@ -516,6 +516,7 @@ void ContinuousBatchScheduler::cancel_prefilling_slot(
         if (!err.empty()) {
             st->error = err;
             st->stats.error = err;
+            st->stats.client_error = client_error;
         }
         st->stats.prompt_tokens = ps.prompt_tokens;
         st->stats.cached_prefix_tokens = std::max<int32_t>(0, ps.cached_prefix_tokens);
@@ -855,7 +856,8 @@ void ContinuousBatchScheduler::scheduler_loop() {
             // An ok=false result must carry a visible error: a silent failure would surface
             // to the client as a 200 with zero tokens and no explanation.
             cancel_prefilling_slot(ps, "error", false,
-                                   pr.error.empty() ? std::string("prefill failed (no details)") : pr.error);
+                                   pr.error.empty() ? std::string("prefill failed (no details)") : pr.error,
+                                   pr.client_error);
             return this_len;
         }
 
@@ -1098,6 +1100,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                                     std::lock_guard<std::mutex> lk(st->mu);
                                     st->error = perr;
                                     st->stats.error = perr;
+                                    st->stats.client_error = pr.client_error;
                                     st->stats.prompt_tokens = p_len;
                                     st->stats.prefill_ms = pms;
                                     st->stats.finish_reason = "error";
@@ -1256,6 +1259,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                         std::lock_guard<std::mutex> lk(next_st->mu);
                         next_st->error = perr;
                         next_st->stats.error = perr;
+                        next_st->stats.client_error = pr.client_error;
                         next_st->stats.prompt_tokens = p_len;
                         next_st->stats.prefill_ms = prefill_ms;
                         next_st->stats.finish_reason = "error";
