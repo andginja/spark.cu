@@ -14,6 +14,7 @@
 #include "content_hint.hpp"
 #include "cpu_affinity.hpp"
 
+#include <memory>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 
@@ -4781,7 +4782,8 @@ int main(int argc, char** argv) {
             opts.max_seq_len = 131072;
         }
 
-        chonk::NemoChonkEngine eng;
+        auto eng_storage = std::make_unique<chonk::NemoChonkEngine>();
+        chonk::NemoChonkEngine& eng = *eng_storage;
         eng.load(model_dir, opts);
 
         if (!dump_teacher_3tap_tokens.empty()) {
