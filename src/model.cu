@@ -1,5 +1,6 @@
 #include "model.hpp"
 #include "env_utils.hpp"
+#include "vision_positions_policy.hpp"
 #include "prefix_plan.hpp"
 #include "mtp_adaptive.hpp"
 #include "kernels_mxfp4.cuh"
@@ -1815,6 +1816,7 @@ void NemoChonkEngine::free_scratch() {
     f(d_batch_sync_toks_); f(d_batch_verify_toks_); f(d_batch_target_toks_);
     f(d_batch_ext_draft_toks_); f(d_batch_ext_draft_n_);
     f(d_batch_bias_tok_); f(d_batch_bias_val_); f(d_img_positions_); f(d_batch_sync_h_in_);
+    d_img_positions_cap_ = 0;
     f(d_moe_pf_offsets_); f(d_moe_pf_tile_offsets_);
     f(d_moe_pf_num_tiles_v8_);
     f(d_qmma_w_sf_T_); f(d_wr_wht16_amax_); f(d_wr_nv4_gscale_);
@@ -5703,7 +5705,6 @@ void NemoChonkEngine::ensure_fixed_scratch() {
     alloc_t(d_batch_ext_draft_n_, kMaxMtpBatchSlots);
     alloc_t(d_batch_bias_tok_, kMaxBatchSlots);
     alloc_t(d_batch_bias_val_, kMaxBatchSlots);
-    alloc_t(d_img_positions_, 8192);
     alloc_t(d_batch_sync_h_in_, static_cast<size_t>(kMaxBatchSlots) * D);
     alloc_t(d_moe_pf_offsets_, 513);
     alloc_t(d_moe_pf_tile_offsets_, 513);
@@ -13635,6 +13636,47 @@ void NemoChonkEngine::run_trunk_body_batch_on_stream(int B, int T_per_seq, bool 
     }
 }
 
+// Grow-on-demand device buffer for vision [IMG] positions: the inject kernel grids
+// over n_img_tokens and range-checks each chunk itself, so no fixed 8192 cap is needed.
+void NemoChonkEngine::ensure_img_positions_capacity(int n_img_tokens) {
+    const chonk::VisionPositionsPlan plan =
+        chonk::plan_vision_positions_capacity(n_img_tokens, d_img_positions_cap_);
+    if (!plan.need_realloc) return;
+
+    if (plan.sync_before_free) {
+        if (stream_ != nullptr) {
+            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        } else {
+            CHONK_CUDA_CHECK(cudaDeviceSynchronize());
+        }
+    }
+
+    if (d_img_positions_ != nullptr) {
+        int32_t* old = d_img_positions_;
+        // Detach before cudaFree so a rare free failure cannot leave a stale pointer for teardown.
+        d_img_positions_ = nullptr;
+        d_img_positions_cap_ = 0;
+        const cudaError_t free_err = cudaFree(old);
+        if (free_err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("Failed to free old vision [IMG] positions buffer: ") +
+                cudaGetErrorString(free_err));
+        }
+    }
+
+    int32_t* p = nullptr;
+    const cudaError_t alloc_err = cudaMalloc(&p, plan.bytes);
+    if (alloc_err != cudaSuccess) {
+        throw std::runtime_error(
+            "Failed to allocate vision [IMG] positions buffer (" +
+            std::to_string(plan.new_cap) + " entries, " +
+            std::to_string(plan.bytes) + " bytes): " +
+            cudaGetErrorString(alloc_err));
+    }
+    d_img_positions_ = p;
+    d_img_positions_cap_ = plan.new_cap;
+}
+
 void NemoChonkEngine::prefill_slot(
     int slot,
     const int32_t* tokens,
@@ -13674,7 +13716,7 @@ void NemoChonkEngine::prefill_slot(
 
     const bool has_vision = (img_embeds_opt != nullptr && img_positions_opt != nullptr && n_img_tokens > 0);
     if (has_vision) {
-        if (n_img_tokens > 8192) throw std::runtime_error("Too many vision [IMG] tokens (>8192)");
+        ensure_img_positions_capacity(n_img_tokens);
         CHONK_CUDA_CHECK(cudaMemcpyAsync(
             d_img_positions_, img_positions_opt,
             static_cast<size_t>(n_img_tokens) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
