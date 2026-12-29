@@ -99,6 +99,7 @@ struct ThinkGuardConfig {
     int32_t think_rep_max_period = 64;
     int32_t think_rep_repeats = 4;     // K consecutive repeats of period P
     int32_t think_rep_ngram = 16;      // non-contiguous 16-gram K repeats in think window
+    int32_t think_rep_ngram_repeats = 6; // K window ngram repeats; 6 avoids URL/citation false positives
 
     // Visible output repetition detector (`visible_rep` -> force_stop, disabled in [TOOL_CALLS])
     // Exact Hibana Nov 28-30 defaults: _LONG_VIS_N=64, K=8; _SHORT_VIS_WIN=256, K=7
@@ -409,7 +410,7 @@ private:
         if (has_window_ngram_repeat(think_history_,
                                     cfg_.think_rep_window,
                                     cfg_.think_rep_ngram,
-                                    cfg_.think_rep_repeats)) {
+                                    cfg_.think_rep_ngram_repeats)) {
             return true;
         }
         // Also guard against single-token stutter inside thinking

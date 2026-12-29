@@ -179,6 +179,42 @@ int main() {
         std::printf("[PASS] think_rep forces [/THINK] and tightens visible check (stopped at 4x6=24 tok)\n");
     }
 
+    // 4b. Repeated URL/citation-like 16-gram blocks must not force-close thinking at 4 repeats
+    {
+        auto cfg = ThinkGuardState::make_config(4096, "high", 8192);
+        CHECK(cfg.think_rep_ngram_repeats == 6);
+        ThinkGuardState tg(cfg);
+        tg.on_token(34); // [THINK]
+
+        bool fired = false;
+        // Three separators create four non-contiguous occurrences of the same 16-gram.
+        for (int rep = 0; rep < 4; ++rep) {
+            for (int t = 0; t < 16; ++t) {
+                auto act = tg.on_token(7000 + t);
+                if (act.force_close_think) fired = true;
+            }
+            if (rep < 3) {
+                auto act = tg.on_token(9000 + rep);
+                if (act.force_close_think) fired = true;
+            }
+        }
+        CHECK(!fired);
+        CHECK(!tg.think_rep_triggered());
+
+        // Two more occurrences (6 total) should still trigger the guard.
+        for (int rep = 4; rep < 6 && !fired; ++rep) {
+            auto sep = tg.on_token(9000 + rep);
+            if (sep.force_close_think) fired = true;
+            for (int t = 0; t < 16 && !fired; ++t) {
+                auto act = tg.on_token(7000 + t);
+                if (act.force_close_think && act.trigger == GuardTrigger::ThinkRepetition) fired = true;
+            }
+        }
+        CHECK(fired);
+        CHECK(tg.think_rep_triggered());
+        std::printf("[PASS] think_rep ngram ignores 4x citation/URL repeats; fires at 6x\n");
+    }
+
     // 5. Visible short-window repetition (`_SHORT_VIS_WIN=256, K=7`)
     {
         auto cfg = ThinkGuardState::make_config(4096, "high", 8192);
