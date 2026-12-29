@@ -2375,16 +2375,18 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         std::string matched_stop;
         if (stats.error.empty()) {
             parsed = tokenizer_.parse_assistant_output(generated_ids);
-            if (!parsed.content.empty() && !req.sampling.stop.empty()) {
-                if (truncate_at_stop(parsed.content, req.sampling.stop, matched_stop) || seq_stopped) {
-                    seq_stopped = true;
-                    stats.finish_reason = "stop";
-                    stats.cancelled = false;
-                }
+            if (!parsed.content.empty() && !req.sampling.stop.empty() &&
+                truncate_at_stop(parsed.content, req.sampling.stop, matched_stop)) {
+                seq_stopped = true;
             }
         }
-        std::string finish_reason = seq_stopped ? "stop" : (!parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason);
-        if (!seq_stopped && !parsed.tool_calls.empty()) stats.finish_reason = finish_reason;
+        if (seq_stopped) {
+            stats.finish_reason = "stop";
+            stats.cancelled = false;
+        }
+        std::string finish_reason = seq_stopped ? "stop"
+                                                : (!stats.cancelled && !parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason);
+        if (!seq_stopped && !stats.cancelled && !parsed.tool_calls.empty()) stats.finish_reason = finish_reason;
         record_metrics(stats, req.request_id);
         if (is_client_disconnected(fd)) return;
 
@@ -2507,8 +2509,9 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     } else if (!client_ok && stats.error.empty()) {
         stats.cancelled = true;
     }
-    std::string finish_reason = seq_stopped ? "stop" : (parser.has_tool_calls() ? "tool_calls" : stats.finish_reason);
-    if (!seq_stopped && parser.has_tool_calls()) stats.finish_reason = finish_reason;
+    std::string finish_reason = seq_stopped ? "stop"
+                                            : (!stats.cancelled && parser.has_tool_calls() ? "tool_calls" : stats.finish_reason);
+    if (!seq_stopped && !stats.cancelled && parser.has_tool_calls()) stats.finish_reason = finish_reason;
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {
@@ -2850,15 +2853,16 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         std::string matched_stop;
         if (stats.error.empty()) {
             parsed = tokenizer_.parse_assistant_output(generated_ids);
-            if (!parsed.content.empty() && !req.sampling.stop.empty()) {
-                if (truncate_at_stop(parsed.content, req.sampling.stop, matched_stop) || seq_stopped) {
-                    seq_stopped = true;
-                    stats.finish_reason = "stop";
-                    stats.cancelled = false;
-                }
+            if (!parsed.content.empty() && !req.sampling.stop.empty() &&
+                truncate_at_stop(parsed.content, req.sampling.stop, matched_stop)) {
+                seq_stopped = true;
             }
         }
-        if (!seq_stopped && !parsed.tool_calls.empty()) stats.finish_reason = "tool_calls";
+        if (seq_stopped) {
+            stats.finish_reason = "stop";
+            stats.cancelled = false;
+        }
+        if (!seq_stopped && !stats.cancelled && !parsed.tool_calls.empty()) stats.finish_reason = "tool_calls";
         const char* stop_reason = map_stop_reason(stats.finish_reason, !parsed.tool_calls.empty(), seq_stopped);
         record_metrics(stats, req.request_id);
         if (is_client_disconnected(fd)) return;
@@ -3043,7 +3047,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     } else if (!client_ok && stats.error.empty()) {
         stats.cancelled = true;
     }
-    if (!seq_stopped && has_tools) stats.finish_reason = "tool_calls";
+    if (!seq_stopped && !stats.cancelled && has_tools) stats.finish_reason = "tool_calls";
     record_metrics(stats, req.request_id);
 
     if (!stats.error.empty()) {
