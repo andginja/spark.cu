@@ -43,10 +43,13 @@ void RequestHandle::stream(const TokenEmitFn& emit_token,
                            const ClientAliveFn& is_client_alive) {
     std::vector<int32_t> local_batch;
     local_batch.reserve(16);
+    size_t emitted_tokens = 0;
+    bool aborted_early = false;
 
     while (true) {
         if (is_client_alive && !state_->finished.load(std::memory_order_acquire) && !is_client_alive()) {
             cancel();
+            aborted_early = true;
             break;
         }
         local_batch.clear();
@@ -71,14 +74,17 @@ void RequestHandle::stream(const TokenEmitFn& emit_token,
         // so disconnected queued, prefilling, buffering, and non-streaming clients cancel promptly!
         if (is_client_alive && !done && !is_client_alive()) {
             cancel();
+            aborted_early = true;
             break;
         }
 
         // Invoke emit_token completely outside ANY lock!
         if (emit_token) {
             for (int32_t tok : local_batch) {
+                ++emitted_tokens;
                 if (!emit_token(tok)) {
                     cancel();
+                    aborted_early = true;
                     done = true;
                     break;
                 }
@@ -86,14 +92,28 @@ void RequestHandle::stream(const TokenEmitFn& emit_token,
         }
 
         if (done) break;
-        if (!state_->client_alive.load(std::memory_order_acquire)) break;
+        if (!state_->client_alive.load(std::memory_order_acquire)) {
+            aborted_early = true;
+            break;
+        }
     }
 
-    // If client cancelled mid-stream, do NOT block waiting for a GPU step;
-    // the scheduler thread reaps the slot on its next tick and frees GPU state!
-    std::lock_guard<std::mutex> lk(state_->mu);
-    stats_out = state_->stats;
-    if (stats_out.error.empty() && !state_->error.empty()) stats_out.error = state_->error;
+    // Synchronize with scheduler finish_slot() so the final stats (completion_tokens,
+    // decode_ms, finish_reason, cancelled) are never a stale pre-cancellation snapshot.
+    {
+        std::unique_lock<std::mutex> lk(state_->mu);
+        state_->cv.wait(lk, [&]() { return state_->finished.load(std::memory_order_acquire); });
+        stats_out = state_->stats;
+        if (aborted_early && emit_token) {
+            // A stop callback can abort mid-way through a speculative accepted batch whose
+            // remaining tokens were already coalesced into completion_tokens. Report only
+            // the tokens actually delivered to the caller.
+            const int32_t emitted = static_cast<int32_t>(std::min<size_t>(
+                emitted_tokens, static_cast<size_t>(std::numeric_limits<int32_t>::max())));
+            if (stats_out.completion_tokens > emitted) stats_out.completion_tokens = emitted;
+        }
+        if (stats_out.error.empty() && !state_->error.empty()) stats_out.error = state_->error;
+    }
 }
 
 GenerationStats RequestHandle::wait() {
@@ -182,7 +202,18 @@ std::shared_ptr<RequestHandle> ContinuousBatchScheduler::submit(ScheduledRequest
 
     auto handle = std::make_shared<RequestHandle>(st, [this]() { wake_loop(); });
 
-    if (!running_.load(std::memory_order_acquire)) {
+    // Check running_ while holding queue_mutex_ so stop() cannot drain the queue
+    // between the liveness check and the push (otherwise the request is lost forever).
+    bool enqueued = false;
+    {
+        std::lock_guard<std::mutex> lk(queue_mutex_);
+        if (running_.load(std::memory_order_acquire)) {
+            waiting_queue_.push_back(st);
+            waiting_count_.store(waiting_queue_.size(), std::memory_order_relaxed);
+            enqueued = true;
+        }
+    }
+    if (!enqueued) {
         {
             std::lock_guard<std::mutex> lk(st->mu);
             st->error = "scheduler not running";
@@ -192,12 +223,6 @@ std::shared_ptr<RequestHandle> ContinuousBatchScheduler::submit(ScheduledRequest
         }
         st->cv.notify_all();
         return handle;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(queue_mutex_);
-        waiting_queue_.push_back(st);
-        waiting_count_.store(waiting_queue_.size(), std::memory_order_relaxed);
     }
     queue_cv_.notify_one();
     return handle;
@@ -255,9 +280,21 @@ bool ContinuousBatchScheduler::compute_prompt_logprobs(const std::vector<int32_t
     }
     auto task = std::make_shared<PromptLogprobsTask>();
     task->prompt_ids = prompt_ids;
+    // Re-check running_ under queue_mutex_: stop() flips running_ before draining
+    // the prompt-logprobs queue, so a task accepted here is guaranteed to be
+    // either executed by the worker or failed by stop()/the worker's final drain.
+    bool enqueued = false;
     {
         std::lock_guard<std::mutex> lk(queue_mutex_);
-        prompt_lp_queue_.push_back(task);
+        if (running_.load(std::memory_order_acquire)) {
+            prompt_lp_queue_.push_back(task);
+            enqueued = true;
+        }
+    }
+    if (!enqueued) {
+        out.ok = false;
+        out.error = "Scheduler not running";
+        return false;
     }
     queue_cv_.notify_one();
 

@@ -2056,6 +2056,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
             // EOS generated on step 1 still counts as 1 completion token in OpenAI /v1/completions.
             stats.completion_tokens = 1;
         }
+        if (client_gone && stats.error.empty()) stats.cancelled = true;
         record_metrics(stats, req.request_id);
         if (client_gone) return;
 
@@ -2440,6 +2441,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        const bool client_gone = is_client_disconnected(fd);
         ParsedAssistantOutput parsed;
         std::string matched_stop;
         if (stats.error.empty()) {
@@ -2449,7 +2451,9 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                 seq_stopped = true;
             }
         }
-        if (seq_stopped) {
+        if (client_gone && stats.error.empty()) {
+            stats.cancelled = true;
+        } else if (seq_stopped) {
             stats.finish_reason = "stop";
             stats.cancelled = false;
         }
@@ -2457,7 +2461,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                                                 : (!stats.cancelled && !parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason);
         if (!seq_stopped && !stats.cancelled && !parsed.tool_calls.empty()) stats.finish_reason = finish_reason;
         record_metrics(stats, req.request_id);
-        if (is_client_disconnected(fd)) return;
+        if (client_gone) return;
 
         if (!stats.error.empty()) {
             send_json_error(fd, 500, "Internal Server Error", "server_error", stats.error);
@@ -2918,6 +2922,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             return running_.load(std::memory_order_relaxed);
         }, stats);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
+        const bool client_gone = is_client_disconnected(fd);
         ParsedAssistantOutput parsed;
         std::string matched_stop;
         if (stats.error.empty()) {
@@ -2927,14 +2932,16 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                 seq_stopped = true;
             }
         }
-        if (seq_stopped) {
+        if (client_gone && stats.error.empty()) {
+            stats.cancelled = true;
+        } else if (seq_stopped) {
             stats.finish_reason = "stop";
             stats.cancelled = false;
         }
         if (!seq_stopped && !stats.cancelled && !parsed.tool_calls.empty()) stats.finish_reason = "tool_calls";
         const char* stop_reason = map_stop_reason(stats.finish_reason, !parsed.tool_calls.empty(), seq_stopped);
         record_metrics(stats, req.request_id);
-        if (is_client_disconnected(fd)) return;
+        if (client_gone) return;
 
         if (!stats.error.empty()) {
             send_anthropic_error(fd, 500, "Internal Server Error", "api_error", stats.error);
