@@ -13662,6 +13662,7 @@ void NemoChonkEngine::ensure_img_positions_capacity(int n_img_tokens) {
 
     if (d_img_positions_ != nullptr) {
         int32_t* old = d_img_positions_;
+        // Detach before cudaFree so a rare free failure cannot leave a stale pointer for teardown.
         d_img_positions_ = nullptr;
         d_img_positions_cap_ = 0;
         const cudaError_t free_err = cudaFree(old);

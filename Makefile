@@ -121,6 +121,7 @@ test_gemv_bf16_m32: $(BUILD_DIR)/test_gemv_bf16_m32
 test_c32_lm_moe: $(BUILD_DIR)/test_c32_lm_moe
 test_scratch_policy: $(BUILD_DIR)/test_scratch_policy
 test_vision_positions: $(BUILD_DIR)/test_vision_positions
+	./$(BUILD_DIR)/test_vision_positions
 test_json_min: $(BUILD_DIR)/test_json_min
 	./$(BUILD_DIR)/test_json_min
 test_think_guard: $(BUILD_DIR)/test_think_guard

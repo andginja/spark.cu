@@ -30,7 +30,8 @@ struct VisionPositionsPlan {
 
 // Computes the next capacity for an int32 positions buffer that must hold `n_img_tokens`.
 // Does not mutate engine state; callers allocate first and only then swap/free the old buffer.
-// Throws std::overflow_error when the request cannot be represented as an int32 position count.
+// Overflow guard is effective on hosts where size_t cannot represent INT_MAX*sizeof(int32_t)
+// (e.g. 32-bit targets); on 64-bit hosts max_cap == INT_MAX and the throw is defensive.
 inline VisionPositionsPlan plan_vision_positions_capacity(int n_img_tokens, size_t current_cap) {
     VisionPositionsPlan plan;
     if (n_img_tokens <= 0) return plan;
