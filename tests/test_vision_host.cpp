@@ -186,6 +186,30 @@ static void test_pixtral_grid_and_tokens() {
     std::cout << "[PASS] test_pixtral_grid_and_tokens\n";
 }
 
+#ifdef CHONK_IMAGE_CODECS
+#include "vision_samples.hpp"
+
+static void test_image_codecs() {
+    for (const char* sample : kVisionSamples) {
+        std::vector<uint8_t> bytes;
+        std::string err;
+        // A CDN may serve WebP even for a .jpg URL.
+        assert(chonk::parse_data_uri(std::string("data:image/jpeg;base64,") + sample, bytes, &err));
+        chonk::DecodedImage img;
+        assert(chonk::decode_image_rgb(bytes.data(), bytes.size(), img, &err));
+        assert(img.width == 8 && img.height == 4 && img.rgb.size() == 96);
+        for (size_t i = 0; i < img.rgb.size(); i += 3) {
+            assert(std::abs(img.rgb[i] - 247) <= 5);
+            assert(std::abs(img.rgb[i + 1] - 142) <= 5);
+            assert(std::abs(img.rgb[i + 2] - 135) <= 5);
+        }
+        assert(!chonk::decode_image_rgb(bytes.data(), 16, img, &err));
+        assert(!err.empty());
+    }
+    std::cout << "[PASS] WebP, AVIF, HEIC (alpha, stride, truncation)\n";
+}
+#endif
+
 static void test_jpeg_decode() {
     chonk::DecodedImage img;
     std::string err;
@@ -297,6 +321,9 @@ int main(int argc, char** argv) {
     test_base64_and_data_uri();
     test_pixtral_grid_and_tokens();
     test_jpeg_decode();
+#ifdef CHONK_IMAGE_CODECS
+    test_image_codecs();
+#endif
     if (argc >= 2) {
         test_synthetic_pngs(argv[1]);
     }

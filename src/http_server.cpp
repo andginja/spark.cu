@@ -1518,7 +1518,7 @@ void HttpServer::handle_client(int client_fd) {
         handle_metrics(client_fd, want_json);
         return;
     }
-    if (req.method == "POST" && req.path == "/tokenize") {
+    if (req.method == "POST" && (req.path == "/tokenize" || req.path == "/v1/tokenize")) {
         handle_tokenize(client_fd, req.body);
         return;
     }
@@ -1801,7 +1801,9 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
 }
 
 // ---------------------------------------------------------------------------
-// POST /tokenize (vLLM-compatible Tekken v15 tokenization endpoint)
+// POST /tokenize and POST /v1/tokenize (vLLM-compatible Tekken v15)
+// Accepts either a string `prompt` or a chat `messages` array. Chat bodies use
+// the same formatter as /v1/chat/completions so `count` matches generation.
 // ---------------------------------------------------------------------------
 
 void HttpServer::handle_tokenize(int fd, const std::string& body) {
@@ -1814,17 +1816,140 @@ void HttpServer::handle_tokenize(int fd, const std::string& body) {
         return;
     }
 
-    const auto* pv = root.get("prompt");
-    if (!pv || !pv->is_string()) {
-        send_json_error(fd, 400, "Bad Request", "invalid_request_error", "prompt must be a string");
-        return;
-    }
-    bool add_special = true;
-    if (const auto* as = root.get("add_special_tokens"); as && as->is_bool()) {
-        add_special = as->b_val;
-    }
+    std::vector<int32_t> tokens;
+    if (const auto* msgs = root.get("messages")) {
+        if (!msgs->is_array() || msgs->a_val.empty()) {
+            send_json_error(fd, 400, "Bad Request", "invalid_request_error",
+                            "messages must be a non-empty array");
+            return;
+        }
+        GenerationRequest req;
+        parse_reasoning_and_budget(root, /*is_anthropic=*/false, req);
+        if (const auto* v = root.get("continue_final_message"); v && v->is_bool()) {
+            req.format_opts.continue_final_message = v->b_val;
+        }
 
-    std::vector<int32_t> tokens = tokenizer_.encode(pv->s_val, /*add_bos=*/add_special, /*add_eos=*/false);
+        bool tool_choice_required = false;
+        bool tool_choice_named = false;
+        std::string tool_choice_name;
+        if (const auto* tc = root.get("tool_choice")) {
+            if (tc->is_string()) {
+                req.format_opts.tool_choice = tc->s_val;
+                if (tc->s_val == "required" || tc->s_val == "any") {
+                    tool_choice_required = true;
+                } else if (tc->s_val != "auto" && tc->s_val != "none" && !tc->s_val.empty()) {
+                    tool_choice_named = true;
+                    tool_choice_name = tc->s_val;
+                }
+            } else if (tc->is_object()) {
+                std::string ttype = tc->has("type") ? tc->at("type").as_string_or("") : "";
+                if (ttype == "function" && tc->has("function") && tc->at("function").is_object()) {
+                    const auto& fn = tc->at("function");
+                    req.format_opts.tool_choice = fn.has("name") ? fn.at("name").as_string_or("auto") : "auto";
+                    tool_choice_named = true;
+                    tool_choice_name = req.format_opts.tool_choice;
+                } else if (ttype == "required" || ttype == "any") {
+                    req.format_opts.tool_choice = ttype;
+                    tool_choice_required = true;
+                } else if (!ttype.empty()) {
+                    req.format_opts.tool_choice = ttype;
+                }
+            }
+        }
+
+        const bool use_canonical_tools = canonical_tools_enabled();
+        if (req.format_opts.tool_choice != "none") {
+            if (const auto* tools = root.get("tools"); tools && tools->is_array() && !tools->a_val.empty()) {
+                if (tool_choice_named) {
+                    json::Value filtered;
+                    filtered.type = json::Type::Array;
+                    for (const auto& tool : tools->a_val) {
+                        const auto* fn = tool.get("function");
+                        if (fn && fn->is_object() && fn->has("name") &&
+                            fn->at("name").as_string_or("") == tool_choice_name) {
+                            filtered.a_val.push_back(tool);
+                        }
+                    }
+                    if (filtered.a_val.empty()) {
+                        send_json_error(fd, 400, "Bad Request", "invalid_request_error",
+                                        "tool_choice names an unknown function: " + tool_choice_name);
+                        return;
+                    }
+                    req.format_opts.tools_json = use_canonical_tools
+                        ? canonicalize_openai_tools_array(filtered.a_val)
+                        : to_json_string(filtered);
+                } else {
+                    req.format_opts.tools_json = use_canonical_tools
+                        ? canonicalize_openai_tools_array(tools->a_val)
+                        : to_json_string(*tools);
+                }
+            } else if (tool_choice_named) {
+                send_json_error(fd, 400, "Bad Request", "invalid_request_error",
+                                "tool_choice names an unknown function: " + tool_choice_name);
+                return;
+            }
+        }
+        if (const auto* rf = root.get("response_format"); rf && rf->is_object()) {
+            if (const auto* js = rf->get("json_schema"); js && js->is_object()) {
+                if (const auto* sch = js->get("schema"); sch && sch->is_object()) {
+                    req.format_opts.json_schema_json = use_canonical_tools
+                        ? canonicalize_json_keys(*sch)
+                        : to_json_string(*sch);
+                }
+            }
+        }
+
+        for (const auto& m : msgs->a_val) {
+            if (!m.is_object()) continue;
+            ChatMessage cm;
+            cm.role = m.has("role") ? m.at("role").as_string_or("user") : "user";
+            if (const auto* c = m.get("content")) {
+                extract_content_and_images(*c, cm.content, cm.images);
+            }
+            if (const auto* rc = m.get("reasoning_content"); rc && rc->is_string()) {
+                cm.reasoning_content = rc->s_val;
+            } else if (const auto* r = m.get("reasoning"); r && r->is_string()) {
+                cm.reasoning_content = r->s_val;
+            }
+            if (const auto* tcid = m.get("tool_call_id"); tcid && tcid->is_string()) {
+                cm.tool_call_id = tcid->s_val;
+            }
+            if (const auto* nm = m.get("name"); nm && nm->is_string()) {
+                cm.name = nm->s_val;
+            }
+            if (const auto* tcs = m.get("tool_calls"); tcs && tcs->is_array()) {
+                for (const auto& tc : tcs->a_val) {
+                    if (!tc.is_object()) continue;
+                    ToolCall call;
+                    call.id = tc.has("id") ? tc.at("id").as_string_or("call00001") : "call00001";
+                    if (const auto* fn = tc.get("function"); fn && fn->is_object()) {
+                        call.name = fn->has("name") ? fn->at("name").as_string_or("") : "";
+                        if (const auto* args = fn->get("arguments")) {
+                            call.arguments_json = args->is_string() ? args->s_val : to_json_string(*args);
+                        }
+                    }
+                    if (!call.name.empty()) cm.tool_calls.push_back(std::move(call));
+                }
+            }
+            req.messages.push_back(std::move(cm));
+        }
+        apply_forced_tool_choice_directive(req.messages, tool_choice_required,
+                                           tool_choice_named ? tool_choice_name : "");
+        auto formatted = tokenizer_.format_chat_v15_multimodal(req.messages, req.format_opts);
+        tokens = std::move(formatted.tokens);
+    } else {
+        const auto* pv = root.get("prompt");
+        if (!pv || !pv->is_string()) {
+            send_json_error(fd, 400, "Bad Request", "invalid_request_error",
+                            "prompt must be a string, or messages must be a non-empty array");
+            return;
+        }
+        bool add_special = true;
+        if (const auto* as = root.get("add_special_tokens"); as && as->is_bool()) {
+            add_special = as->b_val;
+        }
+        tokens = tokenizer_.encode(pv->s_val, /*add_bos=*/add_special, /*add_eos=*/false);
+    }
     std::string resp;
     resp.reserve(tokens.size() * 8 + 64);
     resp += "{\"tokens\":[";

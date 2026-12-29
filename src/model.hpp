@@ -1885,6 +1885,7 @@ private:
     void ensure_idx_stream_scratch(int rows);
     void ensure_idx_blockmax_scratch();
     void ensure_scratch(int T);
+    void ensure_img_positions_capacity(int n_img_tokens);
     void ensure_hidden_capacity_impl(int total_T, bool mtp_only_write);
     void ensure_hidden_capacity(int total_T) { ensure_hidden_capacity_impl(total_T, false); }
     void ensure_mtp_hidden_capacity(int T) { ensure_hidden_capacity_impl(T, true); }
@@ -2105,7 +2106,8 @@ private:
     int32_t* d_batch_ext_draft_n_ = nullptr;    // [kMaxMtpBatchSlots] per-slot override count
     int32_t* d_batch_bias_tok_ = nullptr;      // [kMaxBatchSlots]
     float*   d_batch_bias_val_ = nullptr;      // [kMaxBatchSlots]
-    int32_t* d_img_positions_ = nullptr;       // [8192] temp device buffer for vision [IMG] positions
+    int32_t* d_img_positions_ = nullptr;       // grow-on-demand device buffer for vision [IMG] positions
+    size_t d_img_positions_cap_ = 0;           // capacity of d_img_positions_ (entries)
     __nv_bfloat16* d_batch_sync_h_in_ = nullptr; // [16 * 3072]
     cudaGraphExec_t g_batch_mtp3_[kMaxMtpBatchSlots + 1][4] = {};       // [B=1..32][k=1..3] greedy 1-Graph Fused MTP!
     int g_batch_mtp3_key_[kMaxMtpBatchSlots + 1][4] = {};

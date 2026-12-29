@@ -539,6 +539,42 @@ int main(int argc, char** argv) {
             CHECK(tj.at("count").as_int() > 0);
             CHECK(tj.at("tokens").as_array()[0].as_int() != tok.special().bos);
 
+            const std::string chat_body =
+                "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello world\"}],"
+                "\"add_generation_prompt\":true,\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"high\"}}";
+            std::string chat_req = "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                                   "Content-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(chat_body.size()) + "\r\n\r\n" + chat_body;
+            auto chat_tr = raw_http_call(port2, chat_req);
+            CHECK(chat_tr.find("200 OK") != std::string::npos);
+            auto chat_tj = json::parse(http_body(chat_tr));
+            CHECK(chat_tj.at("count").as_int() == static_cast<int64_t>(chat_tj.at("tokens").as_array().size()));
+            CHECK(chat_tj.at("count").as_int() > tj.at("count").as_int());
+            CHECK(chat_tj.at("max_model_len").as_int() > 0);
+
+            std::string v1_req = "POST /v1/tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                                 "Content-Type: application/json\r\nContent-Length: " +
+                                 std::to_string(chat_body.size()) + "\r\n\r\n" + chat_body;
+            auto v1_tr = raw_http_call(port2, v1_req);
+            CHECK(v1_tr.find("200 OK") != std::string::npos);
+            auto v1_tj = json::parse(http_body(v1_tr));
+            CHECK(v1_tj.at("count").as_int() == chat_tj.at("count").as_int());
+            CHECK(v1_tj.at("max_model_len").as_int() == chat_tj.at("max_model_len").as_int());
+
+            const std::string empty_body = "{\"messages\":[]}";
+            std::string empty_req = "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                                    "Content-Type: application/json\r\nContent-Length: " +
+                                    std::to_string(empty_body.size()) + "\r\n\r\n" + empty_body;
+            auto empty_tr = raw_http_call(port2, empty_req);
+            CHECK(empty_tr.find("400 Bad Request") != std::string::npos);
+
+            const std::string neither_body = "{\"model\":\"m\"}";
+            std::string neither_req = "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                                      "Content-Type: application/json\r\nContent-Length: " +
+                                      std::to_string(neither_body.size()) + "\r\n\r\n" + neither_body;
+            auto neither_tr = raw_http_call(port2, neither_req);
+            CHECK(neither_tr.find("400 Bad Request") != std::string::npos);
+
             // /v1/completions with token-ID array + stream + ignore_eos
             const std::string c_body =
                 "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"prompt\":[42,42,42,42],\"add_special_tokens\":false,"
