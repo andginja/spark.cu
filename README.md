@@ -52,7 +52,7 @@ cd spark.cu
 make -j
 ```
 
-> **Arch target:** Defaults to `ARCH=sm_121a` (NVIDIA DGX Spark GB10, native Blackwell `W4A4` Tensor Cores). For RTX 50 / RTX PRO 6000 Blackwell (`sm_120a`), pass `make -j ARCH=sm_120a`.
+> **Arch target:** Defaults to `ARCH=sm_121a` (NVIDIA DGX Spark GB10 and RTX Spark N1X, native Blackwell `W4A4` Tensor Cores). The N1X mapping is based on the local v11 `sm_121a` build; v12 N1X runtime validation is still required. For RTX 50 / RTX PRO 6000 Blackwell (`sm_120a`), pass `make -j ARCH=sm_120a`.
 
 ### 2. Download Model + Drafters (Recommended `v12-crown` Setup · `0 B` Extra Quant Files)
 
