@@ -275,8 +275,9 @@ int main(int argc, char** argv) {
         CHECK(r_prom.find("spark_cu_request_prefill_time_seconds_sum{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 0.02") != std::string::npos);
         CHECK(r_prom.find("vllm:num_requests_running 0") != std::string::npos);
         CHECK(r_prom.find("vllm:request_success{model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
-        // Engine finish_reason is recorded before handler-side tool_calls mapping.
-        CHECK(r_prom.find("spark_cu_requests_by_finish_reason{finish_reason=\"stop\"} 4") != std::string::npos);
+        // Handler-side tool_calls (OpenAI chat stream/non-stream and Anthropic) are mapped to "tool_calls" before record_metrics.
+        CHECK(r_prom.find("spark_cu_requests_by_finish_reason{finish_reason=\"tool_calls\"} 3") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_requests_by_finish_reason{finish_reason=\"stop\"} 1") != std::string::npos);
         CHECK(r_prom.find("spark_cu_prompt_seconds_total 0.02") != std::string::npos);
         CHECK(r_prom.find("spark_cu_generation_seconds_total 0.08") != std::string::npos);
         CHECK(r_prom.find("vllm:time_to_first_token_seconds_bucket{le=\"+Inf\",model_name=\"mistralai/NemoChonk-Nano-95B-A7B-Preview\"} 4") != std::string::npos);
@@ -1399,6 +1400,379 @@ int main(int argc, char** argv) {
         }
         srv_def.stop();
         std::printf("[PASS] Chat/Anthropic default sampling & max_tokens contract\n");
+    }
+
+    // 24. Non-streaming stop sequences cancel generation early (bounded usage/latency)
+    {
+        std::atomic<int> emitted{0};
+        auto long_stop_gen = [&](const GenerationRequest& req,
+                                 const TokenEmitFn& emit_token,
+                                 GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.prefill_ms = 2.0;
+            st.decode_ms = 5.0;
+            std::vector<int32_t> ids;
+            const bool raw_completion = req.messages.empty();
+            if (!raw_completion) {
+                ids.push_back(tok.special().think);
+                tok.encode_into("Thinking.", ids);
+                ids.push_back(tok.special().think_end);
+            }
+            tok.encode_into("Hello from STOP", ids);
+            for (int i = 0; i < 80; ++i) tok.encode_into(" tail", ids);
+            ids.push_back(tok.special().eos);
+            int n = 0;
+            for (int32_t id : ids) {
+                ++n;
+                if (!emit_token(id)) break;
+            }
+            emitted.store(n);
+            st.completion_tokens = n;
+            st.finish_reason = "stop";
+        };
+        HttpServer srv_early(cfg, tok, long_stop_gen);
+        int early_port = srv_early.start(&err);
+        CHECK(early_port > 0);
+        auto post = [&](const std::string& path, const std::string& body) {
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(early_port, req);
+        };
+
+        // /v1/completions non-streaming
+        emitted.store(0);
+        auto r = post("/v1/completions",
+            "{\"model\":\"m\",\"prompt\":\"Hi\",\"max_tokens\":4096,\"stop\":[\"STOP\"]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        int n_cmpl = emitted.load();
+        CHECK(n_cmpl > 0 && n_cmpl < 20);
+        auto j = json::parse(http_body(r));
+        const auto& c0 = j.at("choices").as_array()[0];
+        CHECK(c0.at("text").as_string() == "Hello from ");
+        CHECK(c0.at("finish_reason").as_string() == "stop");
+        CHECK(j.at("usage").at("completion_tokens").as_int() == n_cmpl);
+
+        // /v1/chat/completions non-streaming
+        emitted.store(0);
+        r = post("/v1/chat/completions",
+            "{\"model\":\"m\",\"max_tokens\":4096,\"stop\":[\"STOP\"],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        int n_chat = emitted.load();
+        CHECK(n_chat > 0 && n_chat < 20);
+        j = json::parse(http_body(r));
+        const auto& chat_c0 = j.at("choices").as_array()[0];
+        CHECK(chat_c0.at("message").at("content").as_string() == "Hello from ");
+        CHECK(chat_c0.at("finish_reason").as_string() == "stop");
+        CHECK(j.at("usage").at("completion_tokens").as_int() == n_chat);
+
+        // /v1/messages non-streaming
+        emitted.store(0);
+        r = post("/v1/messages",
+            "{\"model\":\"m\",\"max_tokens\":4096,\"stop_sequences\":[\"STOP\"],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        int n_msg = emitted.load();
+        CHECK(n_msg > 0 && n_msg < 20);
+        j = json::parse(http_body(r));
+        CHECK(j.at("stop_reason").as_string() == "stop_sequence");
+        CHECK(j.at("stop_sequence").as_string() == "STOP");
+        CHECK(j.at("usage").at("output_tokens").as_int() == n_msg);
+        bool found_text = false;
+        for (const auto& blk : j.at("content").as_array()) {
+            if (blk.at("type").as_string() == "text") {
+                found_text = true;
+                CHECK(blk.at("text").as_string() == "Hello from ");
+            }
+        }
+        CHECK(found_text);
+        srv_early.stop();
+        std::printf("[PASS] non-streaming stop sequences cancel early & bound usage (completions=%d chat=%d messages=%d tokens)\n",
+                    n_cmpl, n_chat, n_msg);
+    }
+
+    // 23. Prompt logprobs use one persistent StreamingUtf8Decoder across token strings and first_piece
+    {
+        auto find_token_bytes = [&](std::string_view want) -> int32_t {
+            for (int32_t id = 0; id < tok.vocab_size(); ++id) {
+                if (tok.is_special(id)) continue;
+                if (tok.token_bytes(id, false) == want) return id;
+            }
+            return -1;
+        };
+        // "é" = C3 A9, split across two single-byte Tekken tokens.
+        int32_t lead = find_token_bytes("\xC3");
+        int32_t cont = find_token_bytes("\xA9");
+        std::string expected = "\xC3\xA9";
+        if (lead < 0 || cont < 0) {
+            // Fallback: any two-token split of a 2-byte UTF-8 sequence.
+            for (int32_t id = 0; id < tok.vocab_size() && lead < 0; ++id) {
+                if (tok.is_special(id)) continue;
+                auto b = tok.token_bytes(id, false);
+                if (b.size() != 1) continue;
+                unsigned char c = static_cast<unsigned char>(b[0]);
+                if (c < 0xC2 || c > 0xDF) continue;
+                for (int32_t jd = 0; jd < tok.vocab_size(); ++jd) {
+                    if (tok.is_special(jd)) continue;
+                    auto cb = tok.token_bytes(jd, false);
+                    if (cb.size() != 1 || (static_cast<unsigned char>(cb[0]) & 0xC0) != 0x80) continue;
+                    lead = id;
+                    cont = jd;
+                    expected.clear();
+                    expected.push_back(static_cast<char>(c));
+                    expected.push_back(cb[0]);
+                    break;
+                }
+            }
+        }
+        CHECK(lead >= 0 && cont >= 0);
+
+        int32_t bang = -1;
+        auto bang_ids = tok.encode("!");
+        if (!bang_ids.empty()) bang = bang_ids[0];
+        CHECK(bang >= 0);
+
+        struct PromptLpFixture {
+            int32_t first_token = -1;
+            bool operator()(const std::vector<int32_t>& pids, PromptLogprobsResult& out) {
+                out.ok = true;
+                out.prompt_logprobs.assign(pids.size(), -1.0f);
+                if (!out.prompt_logprobs.empty()) out.prompt_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
+                out.first_token = first_token;
+                out.first_token_logprob = -0.25f;
+                out.prefill_ms = 1.0;
+                return true;
+            }
+        } lp;
+
+        HttpServerConfig lcfg;
+        lcfg.host = "127.0.0.1";
+        lcfg.port = 0;
+        lcfg.model_id = "m";
+        auto noop_gen = [&](const GenerationRequest&, const TokenEmitFn&, GenerationStats&) {};
+        HttpServer srv_lp(lcfg, tok, noop_gen);
+        srv_lp.set_prompt_logprobs_fn(
+            [&](const std::vector<int32_t>& pids, PromptLogprobsResult& out) { return lp(pids, out); });
+        int lp_port = srv_lp.start(&err);
+        CHECK(lp_port > 0);
+        auto post_lp = [&](const std::string& prompt_ids_json) {
+            std::string body =
+                "{\"model\":\"m\",\"prompt\":[" + prompt_ids_json + "],\"add_special_tokens\":false,"
+                "\"max_tokens\":1,\"echo\":true,\"logprobs\":1}";
+            std::string req = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(lp_port, req);
+        };
+
+        // Case A: split char inside prompt token strings.
+        lp.first_token = bang;
+        auto r = post_lp(std::to_string(lead) + "," + std::to_string(cont));
+        CHECK(r.find("200 OK") != std::string::npos);
+        auto j = json::parse(http_body(r));
+        const auto& toks = j.at("choices").as_array()[0].at("logprobs").at("tokens").as_array();
+        CHECK(toks.size() == 3);
+        std::string joined;
+        for (const auto& tv : toks) joined += tv.as_string();
+        CHECK(joined == expected + "!");
+        CHECK(joined.find("\xEF\xBF\xBD") == std::string::npos);
+
+        // Case B: split char crosses the prompt -> first_piece boundary.
+        lp.first_token = cont;
+        r = post_lp(std::to_string(lead));
+        CHECK(r.find("200 OK") != std::string::npos);
+        j = json::parse(http_body(r));
+        const auto& toks_b = j.at("choices").as_array()[0].at("logprobs").at("tokens").as_array();
+        CHECK(toks_b.size() == 2);
+        std::string joined_b;
+        for (const auto& tv : toks_b) joined_b += tv.as_string();
+        CHECK(joined_b == expected);
+        CHECK(joined_b.find("\xEF\xBF\xBD") == std::string::npos);
+        CHECK(j.at("choices").as_array()[0].at("text").as_string() == expected);
+        srv_lp.stop();
+        std::printf("[PASS] prompt logprobs persistent UTF-8 decoder across token strings/first_piece\n");
+    }
+
+    // 24. Non-stream early stop works for multi-byte UTF-8 stop sequences split across tokens
+    {
+        auto find_token_bytes = [&](std::string_view want) -> int32_t {
+            for (int32_t id = 0; id < tok.vocab_size(); ++id) {
+                if (tok.is_special(id)) continue;
+                if (tok.token_bytes(id, false) == want) return id;
+            }
+            return -1;
+        };
+        int32_t lead = find_token_bytes("\xC3");
+        int32_t cont = find_token_bytes("\xA9");
+        std::string expected = "\xC3\xA9";
+        if (lead < 0 || cont < 0) {
+            for (int32_t id = 0; id < tok.vocab_size() && lead < 0; ++id) {
+                if (tok.is_special(id)) continue;
+                auto b = tok.token_bytes(id, false);
+                if (b.size() != 1) continue;
+                unsigned char c = static_cast<unsigned char>(b[0]);
+                if (c < 0xC2 || c > 0xDF) continue;
+                for (int32_t jd = 0; jd < tok.vocab_size(); ++jd) {
+                    if (tok.is_special(jd)) continue;
+                    auto cb = tok.token_bytes(jd, false);
+                    if (cb.size() != 1 || (static_cast<unsigned char>(cb[0]) & 0xC0) != 0x80) continue;
+                    lead = id;
+                    cont = jd;
+                    expected.clear();
+                    expected.push_back(static_cast<char>(c));
+                    expected.push_back(cb[0]);
+                    break;
+                }
+            }
+        }
+        CHECK(lead >= 0 && cont >= 0);
+
+        std::atomic<int> emitted{0};
+        std::atomic<int> stop_tokens{0};
+        auto mb_gen = [&](const GenerationRequest& req,
+                          const TokenEmitFn& emit_token,
+                          GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.prefill_ms = 1.0;
+            st.decode_ms = 1.0;
+            std::vector<int32_t> ids;
+            tok.encode_into("Hello from ", ids);
+            ids.push_back(lead);
+            ids.push_back(cont);
+            const int stop_at = static_cast<int>(ids.size());
+            stop_tokens.store(stop_at);
+            for (int i = 0; i < 80; ++i) tok.encode_into(" tail", ids);
+            ids.push_back(tok.special().eos);
+            int n = 0;
+            for (int32_t id : ids) {
+                ++n;
+                if (!emit_token(id)) break;
+            }
+            emitted.store(n);
+            st.completion_tokens = n;
+            st.finish_reason = "stop";
+        };
+        HttpServerConfig mcfg;
+        mcfg.host = "127.0.0.1";
+        mcfg.port = 0;
+        mcfg.model_id = "m";
+        HttpServer srv_mb(mcfg, tok, mb_gen);
+        int mb_port = srv_mb.start(&err);
+        CHECK(mb_port > 0);
+        auto post_mb = [&](const std::string& path, const std::string& body) {
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(mb_port, req);
+        };
+        const std::string stop_val = "\"" + expected + "\"";
+
+        // chat non-streaming
+        emitted.store(0);
+        auto r = post_mb("/v1/chat/completions",
+            "{\"model\":\"m\",\"max_tokens\":4096,\"stop\":[" + stop_val + "],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(emitted.load() == stop_tokens.load());
+        auto j = json::parse(http_body(r));
+        const auto& c0 = j.at("choices").as_array()[0];
+        CHECK(c0.at("message").at("content").as_string() == "Hello from ");
+        CHECK(c0.at("finish_reason").as_string() == "stop");
+        CHECK(j.at("usage").at("completion_tokens").as_int() == emitted.load());
+
+        // Anthropic non-streaming
+        emitted.store(0);
+        r = post_mb("/v1/messages",
+            "{\"model\":\"m\",\"max_tokens\":4096,\"stop_sequences\":[" + stop_val + "],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(emitted.load() == stop_tokens.load());
+        j = json::parse(http_body(r));
+        CHECK(j.at("stop_reason").as_string() == "stop_sequence");
+        CHECK(j.at("stop_sequence").as_string() == expected);
+        CHECK(j.at("usage").at("output_tokens").as_int() == emitted.load());
+
+        // completions non-streaming
+        emitted.store(0);
+        r = post_mb("/v1/completions",
+            "{\"model\":\"m\",\"prompt\":\"Hi\",\"max_tokens\":4096,\"stop\":[" + stop_val + "]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(emitted.load() == stop_tokens.load());
+        j = json::parse(http_body(r));
+        CHECK(j.at("choices").as_array()[0].at("text").as_string() == "Hello from ");
+        CHECK(j.at("choices").as_array()[0].at("finish_reason").as_string() == "stop");
+        CHECK(j.at("usage").at("completion_tokens").as_int() == emitted.load());
+        srv_mb.stop();
+        std::printf("[PASS] non-stream multi-byte UTF-8 stop sequences cancel early across tokens\n");
+    }
+
+    // 25. Cancelled tool-call responses keep cancelled metrics instead of being remapped to tool_calls
+    {
+        auto cancelled_tool_gen = [&](const GenerationRequest& req,
+                                      const TokenEmitFn& emit_token,
+                                      GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.prefill_ms = 1.0;
+            st.decode_ms = 1.0;
+            std::vector<int32_t> ids;
+            ids.push_back(tok.special().think);
+            tok.encode_into("Thinking.", ids);
+            ids.push_back(tok.special().think_end);
+            tok.encode_into("Let me check.", ids);
+            ids.push_back(tok.special().tool_calls);
+            tok.encode_into("get_weather", ids);
+            ids.push_back(tok.special().args);
+            tok.encode_into("{\"city\":\"Lisbon\"}", ids);
+            ids.push_back(tok.special().eos);
+            int n = 0;
+            for (int32_t id : ids) {
+                ++n;
+                if (!emit_token(id)) break;
+            }
+            st.completion_tokens = n;
+            st.finish_reason = "stop";
+            st.cancelled = true;
+        };
+        HttpServerConfig ccfg;
+        ccfg.host = "127.0.0.1";
+        ccfg.port = 0;
+        ccfg.model_id = "m";
+        ccfg.serialize_generation = false;
+        HttpServer srv_ct(ccfg, tok, cancelled_tool_gen);
+        int ct_port = srv_ct.start(&err);
+        CHECK(ct_port > 0);
+        auto post_ct = [&](const std::string& path, const std::string& body) {
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(ct_port, req);
+        };
+        const std::string chat_tools =
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}],";
+        const std::string anth_tools =
+            "\"tools\":[{\"name\":\"get_weather\",\"input_schema\":{\"type\":\"object\"}}],";
+        const std::string user = "\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"}]";
+
+        auto r = post_ct("/v1/chat/completions",
+            "{\"model\":\"m\",\"max_tokens\":64," + chat_tools + user + "}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        r = post_ct("/v1/chat/completions",
+            "{\"model\":\"m\",\"max_tokens\":64,\"stream\":true," + chat_tools + user + "}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        r = post_ct("/v1/messages",
+            "{\"model\":\"m\",\"max_tokens\":64," + anth_tools + user + "}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        r = post_ct("/v1/messages",
+            "{\"model\":\"m\",\"max_tokens\":64,\"stream\":true," + anth_tools + user + "}");
+        CHECK(r.find("200 OK") != std::string::npos);
+
+        auto r_prom = raw_http_call(ct_port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r_prom.find("200 OK") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_requests_by_finish_reason{finish_reason=\"cancelled\"} 4") != std::string::npos);
+        CHECK(r_prom.find("finish_reason=\"tool_calls\"") == std::string::npos);
+        srv_ct.stop();
+        std::printf("[PASS] cancelled tool-call responses remain counted as cancelled, not tool_calls\n");
     }
 
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");
