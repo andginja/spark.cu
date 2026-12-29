@@ -272,10 +272,16 @@ int main() {
         assert(mm == 16 && md == 16);
 
         // Env flag parsing (`SPARK_V12_EVICT_DFLASH=1` vs `0`)
-        setenv("SPARK_V12_EVICT_DFLASH", "1", 1);
+        setenv("SPARK_V12_EVICT_DFLASH", "true", 1);
         HybridDrafterController env_ctrl;
         env_ctrl.configure_from_env(16);
         assert(env_ctrl.evict_prose_enabled);
+        setenv("SPARK_V12_EVICT_DFLASH", "YES", 1);
+        env_ctrl.configure_from_env(16);
+        assert(env_ctrl.evict_prose_enabled);
+        setenv("SPARK_V12_EVICT_DFLASH", "off", 1);
+        env_ctrl.configure_from_env(16);
+        assert(!env_ctrl.evict_prose_enabled);
         setenv("SPARK_V12_EVICT_DFLASH", "0", 1);
         env_ctrl.configure_from_env(16);
         assert(!env_ctrl.evict_prose_enabled);
