@@ -13651,6 +13651,19 @@ void NemoChonkEngine::ensure_img_positions_capacity(int n_img_tokens) {
         }
     }
 
+    if (d_img_positions_ != nullptr) {
+        int32_t* old = d_img_positions_;
+        // Detach before cudaFree so a rare free failure cannot leave a stale pointer for teardown.
+        d_img_positions_ = nullptr;
+        d_img_positions_cap_ = 0;
+        const cudaError_t free_err = cudaFree(old);
+        if (free_err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("Failed to free old vision [IMG] positions buffer: ") +
+                cudaGetErrorString(free_err));
+        }
+    }
+
     int32_t* p = nullptr;
     const cudaError_t alloc_err = cudaMalloc(&p, plan.bytes);
     if (alloc_err != cudaSuccess) {
@@ -13659,20 +13672,6 @@ void NemoChonkEngine::ensure_img_positions_capacity(int n_img_tokens) {
             std::to_string(plan.new_cap) + " entries, " +
             std::to_string(plan.bytes) + " bytes): " +
             cudaGetErrorString(alloc_err));
-    }
-
-    if (d_img_positions_ != nullptr) {
-        int32_t* old = d_img_positions_;
-        // Detach before cudaFree so a rare free failure cannot leave a stale pointer for teardown.
-        d_img_positions_ = nullptr;
-        d_img_positions_cap_ = 0;
-        const cudaError_t free_err = cudaFree(old);
-        if (free_err != cudaSuccess) {
-            (void)cudaFree(p);
-            throw std::runtime_error(
-                std::string("Failed to free old vision [IMG] positions buffer: ") +
-                cudaGetErrorString(free_err));
-        }
     }
     d_img_positions_ = p;
     d_img_positions_cap_ = plan.new_cap;

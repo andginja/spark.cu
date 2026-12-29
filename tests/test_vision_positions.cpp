@@ -36,9 +36,13 @@ struct SimulatedPositionsBuffer {
             CHECK(ptr != nullptr);
             ++syncs;
         }
+        if (ptr != nullptr) {
+            ++frees;
+            ptr = nullptr;
+        }
+        cap = 0;
         int32_t* next = reinterpret_cast<int32_t*>(static_cast<uintptr_t>(next_id++ * 0x10000u));
         ++allocs;
-        if (ptr != nullptr) ++frees;
         ptr = next;
         cap = plan.new_cap;
     }
@@ -74,38 +78,41 @@ void test_over_8192_and_multiple_growth_steps() {
     buf.ensure(8192);
     const int32_t* old_ptr = buf.ptr;
 
-    // First growth past the old cap must double capacity and synchronize before freeing.
+    // First growth past the old cap allocates exactly what is needed and syncs before freeing.
     buf.ensure(8193);
-    CHECK(buf.cap == 16384);
+    CHECK(buf.cap == 8193);
     CHECK(buf.ptr != old_ptr);
     CHECK(buf.allocs == 2 && buf.frees == 1 && buf.syncs == 1);
-    const int32_t* cap16k_ptr = buf.ptr;
+    const int32_t* cap8193_ptr = buf.ptr;
 
-    for (int n : {9000, 12000, 16384}) {
+    for (int n : {1, 8192, 8193}) {
         buf.ensure(n);
-        CHECK(buf.cap == 16384 && buf.ptr == cap16k_ptr);
+        CHECK(buf.cap == 8193 && buf.ptr == cap8193_ptr);
         CHECK(buf.allocs == 2 && buf.frees == 1);
     }
 
-    buf.ensure(16385);
-    CHECK(buf.cap == 32768);
-    CHECK(buf.allocs == 3 && buf.frees == 2 && buf.syncs == 2);
-
-    buf.ensure(50000);
-    CHECK(buf.cap == 65536);
-    buf.ensure(70000);
-    CHECK(buf.cap == 131072);
-    buf.ensure(1048576);
+    // Each new high-water request grows to its exact size (no geometric over-allocation).
+    const int growth[] = {9000, 12000, 16385, 50000, 70000, 1048576};
+    int expected_allocs = 2;
+    for (int n : growth) {
+        buf.ensure(n);
+        ++expected_allocs;
+        CHECK(buf.cap == static_cast<size_t>(n));
+        CHECK(buf.allocs == expected_allocs);
+        CHECK(buf.frees == expected_allocs - 1);
+        CHECK(buf.syncs == expected_allocs - 1);
+    }
     CHECK(buf.cap == 1048576);
-    CHECK(buf.allocs == 6 && buf.frees == 5 && buf.syncs == 5);
 
-    // Re-requesting smaller/larger-but-fitting counts after growth never reallocates.
-    for (int n : {8192, 20000, 65536, 1048576}) {
+    // Re-requesting smaller/equal counts after growth reuses the buffer without reallocating.
+    for (int n : {1, 8192, 8193, 70000, 1048576}) {
         buf.ensure(n);
         CHECK(buf.cap == 1048576);
-        CHECK(buf.allocs == 6 && buf.frees == 5 && buf.syncs == 5);
+        CHECK(buf.allocs == expected_allocs);
+        CHECK(buf.frees == expected_allocs - 1);
+        CHECK(buf.syncs == expected_allocs - 1);
     }
-    std::printf("[PASS] >8192 vision tokens and multiple geometric growth steps\n");
+    std::printf("[PASS] >8192 vision tokens with exact-size growth steps\n");
 }
 
 void test_multi_slot_interleaving() {
@@ -117,19 +124,19 @@ void test_multi_slot_interleaving() {
     }
     CHECK(buf.allocs == 1 && buf.frees == 0);
 
-    // A long-history slot pushes capacity to 16384; other slots then reuse it without churn.
+    // A long-history slot grows capacity to its exact count; other slots then reuse it.
     buf.ensure(9001);
-    CHECK(buf.cap == 16384);
+    CHECK(buf.cap == 9001);
     CHECK(buf.allocs == 2 && buf.frees == 1 && buf.syncs == 1);
     for (int slot = 0; slot < 64; ++slot) {
-        buf.ensure((slot % 2 == 0) ? 16384 : 5000);
-        CHECK(buf.cap == 16384);
+        buf.ensure((slot % 2 == 0) ? 9001 : 5000);
+        CHECK(buf.cap == 9001);
     }
     CHECK(buf.allocs == 2 && buf.frees == 1);
 
     // Another slot with an even larger history grows once more.
     buf.ensure(20000);
-    CHECK(buf.cap == 32768);
+    CHECK(buf.cap == 20000);
     CHECK(buf.allocs == 3 && buf.frees == 2 && buf.syncs == 2);
     std::printf("[PASS] multi-slot interleaving reuses grown capacity safely\n");
 }
@@ -138,7 +145,7 @@ void test_cleanup_and_reuse_after_free() {
     SimulatedPositionsBuffer buf;
     buf.ensure(4096);
     buf.ensure(20000);
-    CHECK(buf.cap == 32768);
+    CHECK(buf.cap == 20000);
     CHECK(buf.allocs == 2 && buf.frees == 1 && buf.syncs == 1);
 
     buf.cleanup();
@@ -150,7 +157,7 @@ void test_cleanup_and_reuse_after_free() {
     CHECK(buf.ptr != nullptr && buf.cap == 8192);
     CHECK(buf.allocs == 3 && buf.frees == 2 && buf.syncs == 1);
     buf.ensure(8193);
-    CHECK(buf.cap == 16384);
+    CHECK(buf.cap == 8193);
     CHECK(buf.syncs == 2);
 
     buf.cleanup();
@@ -169,8 +176,13 @@ void test_bounds_and_max_capacity() {
 
     const auto exact = chonk::plan_vision_positions_capacity(chonk::kVisionPositionsMinCap + 1, 0);
     CHECK(exact.need_realloc && !exact.sync_before_free);
-    CHECK(exact.new_cap == chonk::kVisionPositionsMinCap * 2);
+    CHECK(exact.new_cap == chonk::kVisionPositionsMinCap + 1);
     CHECK(exact.bytes == exact.new_cap * sizeof(int32_t));
+
+    const auto exact_growth = chonk::plan_vision_positions_capacity(20000, 9001);
+    CHECK(exact_growth.need_realloc && exact_growth.sync_before_free);
+    CHECK(exact_growth.new_cap == 20000);
+    CHECK(exact_growth.bytes == 20000u * sizeof(int32_t));
 
     const int max_tokens = std::numeric_limits<int>::max();
     const auto mx = chonk::plan_vision_positions_capacity(max_tokens, 0);

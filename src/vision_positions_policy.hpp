@@ -1,8 +1,8 @@
 #pragma once
 
 // Host-testable growth policy for the engine's temporary device buffer of vision [IMG]
-// prompt positions. The buffer grows geometrically on demand instead of imposing a fixed
-// 8192-token cap; typical prompts reuse the historical 8192-entry initial allocation.
+// prompt positions. The buffer grows to the exact requested size above the historical
+// 8192-entry baseline, avoiding fixed-cap failures and geometric over-allocation.
 
 #include <algorithm>
 #include <cstddef>
@@ -45,15 +45,7 @@ inline VisionPositionsPlan plan_vision_positions_capacity(int n_img_tokens, size
     }
     if (need <= current_cap) return plan;
 
-    size_t cap = std::max(current_cap, kVisionPositionsMinCap);
-    while (cap < need) {
-        if (cap > max_cap / 2) {
-            cap = max_cap;
-            break;
-        }
-        cap *= 2;
-    }
-    if (cap > max_cap) cap = max_cap;
+    const size_t cap = std::max(need, kVisionPositionsMinCap);
 
     plan.need_realloc = true;
     plan.sync_before_free = (current_cap > 0);
