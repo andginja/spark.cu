@@ -661,8 +661,11 @@ static void run_g4_parity_case(
                        d_Q, d_kv, d_topk, d_lens, nullptr, d_s4, topk, T_sparse, M_pad, d_pt, 0, 4096, kv_len),
                    "G=4 MXFP8 launcher accepted null output");
         CHECK_COND(!launch_dsa_sparse_mqa_fp8_g4_union_v12_mxfp8(
-                       d_Q, d_kv, d_topk, d_lens, d_e4, d_s4, topk, T_sparse, T_sparse - 1, d_pt, 0, 4096, kv_len),
-                   "G=4 MXFP8 launcher accepted M_pad < T_sparse");
+                       d_Q, d_kv, d_topk, d_lens, d_e4, d_s4, topk, T_sparse, -1, d_pt, 0, 4096, kv_len),
+                   "G=4 MXFP8 launcher accepted negative M_pad");
+        CHECK_COND(launch_dsa_sparse_mqa_fp8_g4_union_v12_mxfp8(
+                       d_Q, d_kv, d_topk, d_lens, d_e4, d_s4, topk, T_sparse, 0, d_pt, 0, 4096, kv_len),
+                   "G=4 MXFP8 launcher rejected M_pad=0");
 
         CHECK_COND(launch_dsa_sparse_mqa_fp8_qmma_v107_mxfp8(
             d_Q, d_kv, d_topk, d_lens, d_e1, d_s1, topk, T_sparse, M_pad, d_pt, 0, 4096, kv_len),

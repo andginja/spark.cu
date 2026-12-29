@@ -15192,6 +15192,45 @@ inline void launch_dsa_sparse_mqa_fp8_g4_union_v12(
         topk_stride, T_sparse, kv_len, page_table, q_row_stride);
 }
 
+inline bool dsa_g4_union_v12_mxfp8_device_ok(int dev) {
+    struct Entry { bool ready = false; bool ok = false; };
+    static constexpr int kMaxCachedDevices = 64;
+    static std::mutex mu;
+    static Entry cache[kMaxCachedDevices];
+    const bool cacheable = (dev >= 0 && dev < kMaxCachedDevices);
+    if (cacheable) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (cache[dev].ready) return cache[dev].ok;
+    }
+
+    bool ok = false;
+    int major = 0, minor = 0, max_smem = 0;
+    if (dev >= 0 &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlock, dev) == cudaSuccess &&
+        (major > 8 || (major == 8 && minor >= 9))) {
+        cudaFuncAttributes attr{};
+        int occ = 0;
+        if (cudaFuncGetAttributes(&attr, dsa_sparse_mqa_fp8_g4_union_v12_kernel<true>) == cudaSuccess &&
+            attr.maxThreadsPerBlock >= 512 &&
+            attr.sharedSizeBytes <= static_cast<size_t>(max_smem) &&
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &occ, dsa_sparse_mqa_fp8_g4_union_v12_kernel<true>, 512, 0) == cudaSuccess &&
+            occ >= 1) {
+            ok = true;
+        }
+    }
+    if (!ok) cudaGetLastError();
+
+    if (cacheable) {
+        std::lock_guard<std::mutex> lk(mu);
+        cache[dev].ready = true;
+        cache[dev].ok = ok;
+    }
+    return ok;
+}
+
 inline bool launch_dsa_sparse_mqa_fp8_g4_union_v12_mxfp8(
     const __nv_bfloat16* Q_in,
     const Fp8KvRow528* kv_fp8,
@@ -15209,7 +15248,7 @@ inline bool launch_dsa_sparse_mqa_fp8_g4_union_v12_mxfp8(
     if (T_sparse <= 0) return true;
     if (!Q_in || !kv_fp8 || !topk_indices || !topk_lens ||
         !O_e4m3_out || !O_sf_swiz_out) return false;
-    if (M_pad < T_sparse || topk_stride <= 0 || q_row_stride < 4096) return false;
+    if (M_pad < 0 || topk_stride <= 0 || q_row_stride < 4096) return false;
     if ((reinterpret_cast<uintptr_t>(O_e4m3_out) & 7u) != 0u ||
         (reinterpret_cast<uintptr_t>(O_sf_swiz_out) & 3u) != 0u ||
         (reinterpret_cast<uintptr_t>(Q_in) & 7u) != 0u ||
@@ -15220,35 +15259,14 @@ inline bool launch_dsa_sparse_mqa_fp8_g4_union_v12_mxfp8(
         cudaGetLastError();
         return false;
     }
-    int major = 0, minor = 0, max_smem = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlock, dev) != cudaSuccess) {
-        cudaGetLastError();
-        return false;
-    }
-    if (major < 8 || (major == 8 && minor < 9)) return false;
+    if (!dsa_g4_union_v12_mxfp8_device_ok(dev)) return false;
 
-    cudaFuncAttributes attr{};
-    if (cudaFuncGetAttributes(&attr, dsa_sparse_mqa_fp8_g4_union_v12_kernel<true>) != cudaSuccess ||
-        attr.maxThreadsPerBlock < 512 ||
-        attr.sharedSizeBytes > static_cast<size_t>(max_smem)) {
-        cudaGetLastError();
-        return false;
-    }
-    int occ = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &occ, dsa_sparse_mqa_fp8_g4_union_v12_kernel<true>, 512, 0) != cudaSuccess ||
-        occ < 1) {
-        cudaGetLastError();
-        return false;
-    }
-
+    const int eff_mpad = (M_pad > T_sparse) ? M_pad : T_sparse;
     const int grid = (T_sparse + 3) / 4;
     dsa_sparse_mqa_fp8_g4_union_v12_kernel<true><<<grid, 512, 0, stream>>>(
         Q_in, kv_fp8, topk_indices, topk_lens, nullptr,
         topk_stride, T_sparse, kv_len, page_table, q_row_stride,
-        O_e4m3_out, O_sf_swiz_out, M_pad);
+        O_e4m3_out, O_sf_swiz_out, eff_mpad);
     return cudaGetLastError() == cudaSuccess;
 }
 
