@@ -120,6 +120,7 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_BITPLANE_INPLACE` | `0` | Set `1` for lower VRAM (`~55 GiB` instead of `~77 GiB`) |
 | `SPARK_NO_VISION` / `SPARK_EXTRA_FLAGS` | `0` / *(empty)* | Disable Pixtral Vision / pass extra CLI flags verbatim |
 | `SPARK_METRICS_NAMESPACE` | `spark_cu` | Prometheus prefix for spark-specific metrics (matches the direct binary default) — see [Observability — `/metrics`](#observability--metrics) |
+| `SPARK_ENABLE_STREAM_TELEMETRY` | `0` | Set `1` to enable the loopback-only `GET /v1/streams` diagnostic endpoint (`--enable-stream-telemetry`) |
 | `SPARK_SAM_MIN_MATCH` / `SPARK_SAM_MIN_DRAFT` | `8` / `6` | Minimum SAM match/draft lengths during EAGLE/MTP decode |
 | `SPARK_SAM_GLOBAL_MIN_MATCH` | `8` | Separate minimum match length for the global SAM |
 | `SPARK_HYBRID_START_DFLASH` | `0` | Set `1` to start hybrid DFlash2/EAGLE decode in DFlash mode instead of EAGLE-first |
@@ -188,6 +189,22 @@ curl 'http://127.0.0.1:8080/metrics?format=json'
 `vllm:*` histograms (`time_to_first_token_seconds`, `e2e_request_latency_seconds`, `request_queue_time_seconds`, `request_decode_time_seconds`, `request_prompt_tokens`, `request_generation_tokens`), `request_success`, and `kv_cache_usage_perc` use the served `model_name` label, as does the per-request prefill histogram under `<ns>_request_prefill_time_seconds`. The unlabelled SparkDash metrics `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:prompt_tokens_total`, `vllm:prompt_tokens_cached_total`, `vllm:request_prefill_kv_computed_tokens_sum`, `vllm:generation_tokens_total`, and `vllm:spec_decode_draft_acceptance_rate` are emitted bare only (single form, so `sum()` queries don't double-count). The upstream unlabelled `vllm:request_prefill_time_seconds` `summary` (`_count`/`_sum` from live timed prefills) is kept under its own name; the completed-request prefill histogram lives under `<ns>_request_prefill_time_seconds`, so each family has a single `# TYPE`. TTFT and e2e histograms only count successful requests, so their `_count` values stay paired on errors. Spark-specific gauges/counters (requests, scheduler slots, MTP, KV pool, throughput) use the configurable namespace prefix below.
 
 The namespace is set with `--metrics-namespace <name>` (or `SPARK_METRICS_NAMESPACE` in `.env` / `launch.sh`, default `spark_cu`); it prefixes only spark-specific metrics (`<name>_requests_total`, `<name>_scheduler_active_slots`, …), never `vllm:*`. Names are sanitized: characters other than `[A-Za-z0-9_:]` become `_`, trailing `_` are stripped, and an empty or leading-digit name falls back to `spark_cu` (the default). When the namespace is `vllm`, the five `vllm:*` aliases that report the same values as `vllm_*` spark metrics (`num_requests_running`, `num_requests_waiting`, `prompt_tokens_total`, `generation_tokens_total`, `spec_decode_draft_acceptance_rate`) and the legacy bare `kv_pool_used_tokens` / `chonk_uptime_seconds` aliases are hidden, so each value has one name; `vllm:*` histograms, `request_success`, and `kv_cache_usage_perc` are always emitted.
+
+### Per-request stream telemetry — `GET /v1/streams`
+
+Per-request telemetry is **opt-in** because it exposes operational metadata for every request, including requests made by other clients. Start the server with `--enable-stream-telemetry`, or set `SPARK_ENABLE_STREAM_TELEMETRY=1` when using `scripts/launch.sh`. The flag defaults to off; when it is off, no per-request telemetry is collected and the route returns `404 Not Found`.
+
+The route is available only to loopback peers, even when the HTTP server itself binds to `0.0.0.0`. Remote peers also receive `404 Not Found`. Browser requests must use a loopback `Host` and matching `Origin` (when present), with `Sec-Fetch-Site` limited to `none` or `same-origin`; stream preflights are rejected and CORS headers are omitted. This blocks malicious-page and DNS-rebinding reads, but is not authentication against another local process.
+
+```bash
+./build/spark-cu --serve --enable-stream-telemetry ...
+# Or: SPARK_ENABLE_STREAM_TELEMETRY=1 ./scripts/launch.sh
+curl http://127.0.0.1:8080/v1/streams
+```
+
+The JSON response contains `streams`, the currently executing requests, and `last_stream`, the most recently completed, cancelled, or failed request (or `null`). Final state is captured after HTTP post-processing and response-delivery attempts, so stop-sequence, tool-call, cancellation, disconnect, and error outcomes match the response. `/metrics` records generation completion before the final response send; a disconnect during that send can therefore make `/v1/streams` report `cancelled` while the generation metric remains complete. Each entry has an opaque `id` that remains stable for that request, plus `model`, `state` (`prefill`, `decode`, `complete`, `cancelled`, or `error`), `active`, `streaming`, token counts, `max_tokens`, `ttft_ms`, `decode_tok_s`, `prefill_ms`, `decode_ms`, `queue_ms`, `e2e_ms`, timestamps, and `finish_reason`. Unmeasured durations and rates are `null`.
+
+The payload never includes prompt or generated text, engine request IDs, user/session identifiers, or raw error messages. By default, at most 128 records are retained; inactive records expire after five minutes and are evicted when the bound is reached. Telemetry collection is skipped for new requests if the active-record bound is reached.
 
 ### Metric mapping
 
