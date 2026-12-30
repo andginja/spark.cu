@@ -111,6 +111,22 @@ static void test_base64_and_data_uri() {
     // Reject non-base64 data URI
     assert(!chonk::parse_data_uri("data:text/plain,hello", out, &err));
 
+    // Every real decoder/parser failure is classified as client input
+    assert(!chonk::decode_base64("AB!C", out, &err));
+    assert(chonk::image_error_is_client_input(err));
+    assert(!chonk::parse_data_uri("data:text/plain,hello", out, &err));
+    assert(chonk::image_error_is_client_input(err));
+    chonk::DecodedImage img;
+    assert(!chonk::decode_image_rgb(kTinyJpeg, sizeof(kTinyJpeg) - 4, img, &err));
+    assert(chonk::image_error_is_client_input(err));
+
+    // Backend / CUDA style failures are not client input
+    assert(!chonk::image_error_is_client_input("PixtralVisionEncoder: encoder not loaded"));
+    assert(!chonk::image_error_is_client_input("cudaMalloc failed"));
+    assert(!chonk::image_error_is_client_input(""));
+    // Prefix must be at the start: the backend wraps it as "Vision encode failed: <verr>"
+    assert(!chonk::image_error_is_client_input("Vision encode failed: decode_base64: bad"));
+
     std::cout << "[PASS] test_base64_and_data_uri\n";
 }
 

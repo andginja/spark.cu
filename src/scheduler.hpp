@@ -50,6 +50,7 @@ struct PrefillResult {
     int32_t prompt_tokens = 0;             // tokens written to KV after [IMG] expansion (0 = prompt_ids.size())
     double prefill_ms = 0.0;               // backend-measured prefill time (scheduler falls back to wall time if <= 0)
     bool ok = true;
+    bool client_error = false;             // true => malformed client input (HTTP 400), not backend failure
     std::string error;
     // Optional chunked-prefill cursor hint: if >= 0, scheduler advances next chunk_offset to this value
     // (allows chunk 0 to skip directly past a prefix-cache hit).
@@ -333,7 +334,7 @@ private:
     void finish_slot(ActiveSlot& slot, const char* reason, bool cancelled, bool failed = false);
     // Fail an active slot with a visible error: finish_reason="error" + GenerationStats::error.
     void fail_slot(ActiveSlot& slot, const std::string& err);
-    void cancel_prefilling_slot(PrefillingSlot& ps, const char* reason, bool cancelled, const std::string& err = {});
+    void cancel_prefilling_slot(PrefillingSlot& ps, const char* reason, bool cancelled, const std::string& err = {}, bool client_error = false);
     void emit_token_to_state(ActiveSlot& slot, int32_t tok);
     int32_t alloc_free_slot();
     double srpt_priority_score(int32_t remaining_tokens, int64_t enqueued_us, int64_t now_us) const;

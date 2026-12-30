@@ -68,6 +68,7 @@ struct GenerationStats {
     double queue_ms             = -1.0;
     std::string finish_reason    = "stop"; // "stop", "length", "tool_calls", "error"
     std::string error;                     // non-empty => generation failed before/while producing tokens
+    bool client_error            = false;  // true => error is malformed client input (HTTP 400)
     int32_t cached_prefix_tokens = 0;
     bool think_guard_closed      = false;
     bool rep_guard_stopped       = false;
