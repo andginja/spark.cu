@@ -541,6 +541,7 @@ static void run_parity_suite(int B, int blk, int n_q_heads, int n_kv_heads, int 
         int32_t *d_toks_b = nullptr, *d_toks_r = nullptr, *d_ver_b = nullptr, *d_ver_r = nullptr;
         __nv_bfloat16 *d_hsel = nullptr, *d_pred_cb = nullptr, *d_succ_cb = nullptr;
         chonk::DFlashSampleParamsGpu* d_sp = nullptr;
+        chonk::DFlashConfOut *d_conf_b = nullptr, *d_conf_r = nullptr;
 
         CUDA_CHECK(cudaMalloc(&d_unary,   h_unary.size() * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_cands,   h_cands.size() * sizeof(int32_t)));
@@ -555,6 +556,10 @@ static void run_parity_suite(int B, int blk, int n_q_heads, int n_kv_heads, int 
         CUDA_CHECK(cudaMalloc(&d_ver_r,   M * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_probs_b, static_cast<size_t>(M_draft) * 32 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_probs_r, static_cast<size_t>(M_draft) * 32 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_conf_b, B * sizeof(chonk::DFlashConfOut)));
+        CUDA_CHECK(cudaMalloc(&d_conf_r, B * sizeof(chonk::DFlashConfOut)));
+        CUDA_CHECK(cudaMemset(d_conf_b, 0, B * sizeof(chonk::DFlashConfOut)));
+        CUDA_CHECK(cudaMemset(d_conf_r, 0, B * sizeof(chonk::DFlashConfOut)));
 
         CUDA_CHECK(cudaMemcpy(d_unary,   h_unary.data(),   h_unary.size() * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_cands,   h_cands.data(),   h_cands.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
@@ -566,7 +571,7 @@ static void run_parity_suite(int B, int blk, int n_q_heads, int n_kv_heads, int 
 
         chonk::launch_dflash_candidate_selector_batch_params(
             d_unary, d_cands, d_hsel, d_pred_cb, d_succ_cb,
-            d_anchors, d_toks_b, d_probs_b, B, M_per, kRank, d_sp, d_ver_b, nullptr);
+            d_anchors, d_toks_b, d_probs_b, B, M_per, kRank, d_sp, d_ver_b, d_conf_b, nullptr);
 
         for (int b = 0; b < B; ++b) {
             chonk::launch_dflash_candidate_selector_params(
@@ -578,7 +583,7 @@ static void run_parity_suite(int B, int blk, int n_q_heads, int n_kv_heads, int 
                 d_toks_r  + static_cast<size_t>(b) * M_per,
                 d_probs_r + static_cast<size_t>(b) * M_per * 32,
                 M_per, kRank, d_sp + b,
-                d_ver_r + static_cast<size_t>(b) * blk, nullptr);
+                d_ver_r + static_cast<size_t>(b) * blk, nullptr, d_conf_r + b);
         }
         CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -595,17 +600,31 @@ static void run_parity_suite(int B, int blk, int n_q_heads, int n_kv_heads, int 
         for (size_t i = 0; i < pb.size(); ++i) {
             max_p_diff = std::fmax(max_p_diff, std::fabs(pb[i] - pr[i]));
         }
-        if (tb != tr || vb != vr || max_p_diff > 1e-6f) {
-            std::fprintf(stderr, "[FAIL] candidate_selector_batch mismatch (max_p_diff=%.6g)\n", max_p_diff);
+        std::vector<chonk::DFlashConfOut> cb(B), cr(B);
+        CUDA_CHECK(cudaMemcpy(cb.data(), d_conf_b, B * sizeof(chonk::DFlashConfOut), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(cr.data(), d_conf_r, B * sizeof(chonk::DFlashConfOut), cudaMemcpyDeviceToHost));
+        float max_conf_diff = 0.0f;
+        for (int b = 0; b < B; ++b) {
+            max_conf_diff = std::fmax(max_conf_diff, std::fabs(cb[b].e_acc - cr[b].e_acc));
+            max_conf_diff = std::fmax(max_conf_diff, std::fabs(cb[b].tail_surv - cr[b].tail_surv));
+            max_conf_diff = std::fmax(max_conf_diff, std::fabs(cb[b].e_acc_proj15 - cr[b].e_acc_proj15));
+            for (int p = 0; p < 15; ++p) {
+                max_conf_diff = std::fmax(max_conf_diff, std::fabs(cb[b].top1_probs[p] - cr[b].top1_probs[p]));
+            }
+            if (cb[b].valid_len != cr[b].valid_len) max_conf_diff = 1.0f;
+        }
+        if (tb != tr || vb != vr || max_p_diff > 1e-6f || max_conf_diff > 1e-6f) {
+            std::fprintf(stderr, "[FAIL] candidate_selector_batch mismatch (max_p_diff=%.6g max_conf_diff=%.6g)\n",
+                         max_p_diff, max_conf_diff);
             std::exit(1);
         }
-        std::printf("[PASS] %-44s (toks+verify exact, max_p_diff=%.3g)\n",
-                    "candidate_selector_batch (mixed T=0/T>0)", max_p_diff);
+        std::printf("[PASS] %-44s (toks+verify+conf exact, max_p_diff=%.3g conc=%.3g)\n",
+                    "candidate_selector_batch (mixed T=0/T>0)", max_p_diff, max_conf_diff);
 
         cudaFree(d_unary); cudaFree(d_cands); cudaFree(d_hsel);
         cudaFree(d_pred_cb); cudaFree(d_succ_cb); cudaFree(d_anchors); cudaFree(d_sp);
         cudaFree(d_toks_b); cudaFree(d_toks_r); cudaFree(d_ver_b); cudaFree(d_ver_r);
-        cudaFree(d_probs_b); cudaFree(d_probs_r);
+        cudaFree(d_probs_b); cudaFree(d_probs_r); cudaFree(d_conf_b); cudaFree(d_conf_r);
     }
 
     cudaFree(d_slots);
