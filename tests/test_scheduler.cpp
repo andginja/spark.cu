@@ -407,6 +407,36 @@ public:
     void free_slot(int32_t) override {}
 };
 
+class PrefillRejectBackend : public IBatchBackend {
+public:
+    PrefillRejectBackend(bool client_error, bool chunked)
+        : client_error_(client_error), chunked_(chunked) {}
+    int32_t max_batch_size() const override { return 1; }
+    bool supports_chunked_prefill() const override { return chunked_; }
+    PrefillResult prefill_slot(int32_t, const std::vector<int32_t>&, const SamplingParams&,
+                               const std::vector<ImageAttachment>&) override {
+        return fail();
+    }
+    PrefillResult prefill_slot_chunk(int32_t, const std::vector<int32_t>&, int32_t, int32_t,
+                                     bool, const SamplingParams&,
+                                     const std::vector<ImageAttachment>&) override {
+        return fail();
+    }
+    std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>&) override { return {}; }
+    void free_slot(int32_t) override {}
+
+private:
+    PrefillResult fail() const {
+        PrefillResult pr;
+        pr.ok = false;
+        pr.client_error = client_error_;
+        pr.error = client_error_ ? "Vision encode failed: decode_image_rgb: bad image" : "backend failure";
+        return pr;
+    }
+    bool client_error_;
+    bool chunked_;
+};
+
 static std::string raw_http_call(int port, const std::string& raw_req) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return {};
@@ -1525,6 +1555,64 @@ int main(int argc, char** argv) {
             CHECK(st.completion_tokens == static_cast<int32_t>(received.size()));
         }
         std::printf("[PASS] submit_and_stream() stop/cancel races return finalized stats promptly\n");
+    }
+
+    // 16. Prefill failure classification propagates client_error through direct and chunked paths.
+    {
+        SchedulerConfig cfg;
+        cfg.max_batch = 1;
+        cfg.pin_pcore = false;
+        cfg.burst_coalesce_max_us = 0;
+
+        // Direct prefill failure: client-error flag survives to GenerationStats.
+        {
+            PrefillRejectBackend backend(/*client_error=*/true, /*chunked=*/false);
+            ContinuousBatchScheduler sched(backend, cfg);
+            sched.start();
+            ScheduledRequest req;
+            req.request_id = "direct-client-error";
+            req.prompt_ids = {1, 2, 3};
+            req.sampling.max_tokens = 4;
+            GenerationStats st;
+            sched.submit_and_stream(std::move(req), [](int32_t) { return true; }, st);
+            CHECK(st.finish_reason == "error");
+            CHECK(!st.error.empty());
+            CHECK(st.client_error);
+            sched.stop();
+        }
+        // Backend/server prefill failure remains a non-client error.
+        {
+            PrefillRejectBackend backend(/*client_error=*/false, /*chunked=*/false);
+            ContinuousBatchScheduler sched(backend, cfg);
+            sched.start();
+            ScheduledRequest req;
+            req.request_id = "direct-server-error";
+            req.prompt_ids = {1, 2, 3};
+            req.sampling.max_tokens = 4;
+            GenerationStats st;
+            sched.submit_and_stream(std::move(req), [](int32_t) { return true; }, st);
+            CHECK(st.finish_reason == "error");
+            CHECK(!st.error.empty());
+            CHECK(!st.client_error);
+            sched.stop();
+        }
+        // Chunked prefill failure (>32K solo threshold): flag propagates via cancel_prefilling_slot.
+        {
+            PrefillRejectBackend backend(/*client_error=*/true, /*chunked=*/true);
+            ContinuousBatchScheduler sched(backend, cfg);
+            sched.start();
+            ScheduledRequest req;
+            req.request_id = "chunked-client-error";
+            req.prompt_ids.assign(33000, 1);
+            req.sampling.max_tokens = 4;
+            GenerationStats st;
+            sched.submit_and_stream(std::move(req), [](int32_t) { return true; }, st);
+            CHECK(st.finish_reason == "error");
+            CHECK(!st.error.empty());
+            CHECK(st.client_error);
+            sched.stop();
+        }
+        std::printf("[PASS] prefill client_error classification propagates through scheduler\n");
     }
 
     std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");
