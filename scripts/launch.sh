@@ -249,6 +249,9 @@ fi
 if [ -n "${SPARK_METRICS_NAMESPACE:-}" ]; then
   EXTRA+=(--metrics-namespace "$SPARK_METRICS_NAMESPACE")
 fi
+if [ "${SPARK_ENABLE_STREAM_TELEMETRY:-0}" = "1" ]; then
+  EXTRA+=(--enable-stream-telemetry)
+fi
 if [ -n "${SPARK_EXTRA_FLAGS:-}" ]; then
   read -r -a CUSTOM_FLAGS <<< "$SPARK_EXTRA_FLAGS"
   EXTRA+=("${CUSTOM_FLAGS[@]}")
