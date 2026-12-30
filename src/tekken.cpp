@@ -1517,14 +1517,16 @@ std::string normalize_mistral_v15_effort(std::string_view effort) {
 // MistralV15StreamParser
 // ---------------------------------------------------------------------------
 
-MistralV15StreamParser::MistralV15StreamParser(const SpecialTokenIds& ids, uint64_t id_seed)
-    : ids_(ids), rng_state_(id_seed ? id_seed : 0x5EED15ULL) {
+MistralV15StreamParser::MistralV15StreamParser(const SpecialTokenIds& ids, uint64_t id_seed,
+                                               bool start_in_reasoning)
+    : ids_(ids) {
     tool_name_buf_.reserve(64);
     custom_call_id_.reserve(16);
+    reset(id_seed, start_in_reasoning);
 }
 
-void MistralV15StreamParser::reset(uint64_t id_seed) {
-    state_ = State::Content;
+void MistralV15StreamParser::reset(uint64_t id_seed, bool start_in_reasoning) {
+    state_ = start_in_reasoning ? State::Reasoning : State::Content;
     call_index_ = -1;
     rng_state_ = id_seed ? id_seed : 0x5EED15ULL;
     custom_call_id_.clear();
@@ -1775,13 +1777,17 @@ void MistralV15StreamParser::finish(const EventCallback& cb) {
 // ToolCallStreamParser
 // ---------------------------------------------------------------------------
 
-ToolCallStreamParser::ToolCallStreamParser(const TekkenTokenizer& tokenizer, uint64_t id_seed)
-    : tokenizer_(tokenizer), parser_(tokenizer.special(), id_seed) {
+ToolCallStreamParser::ToolCallStreamParser(const TekkenTokenizer& tokenizer, uint64_t id_seed,
+                                           bool start_in_reasoning)
+    : tokenizer_(tokenizer), parser_(tokenizer.special(), id_seed, start_in_reasoning),
+      id_seed_(id_seed), start_in_reasoning_(start_in_reasoning) {
     piece_buf_.reserve(64);
 }
 
-void ToolCallStreamParser::reset(uint64_t id_seed) {
-    parser_.reset(id_seed);
+void ToolCallStreamParser::reset(uint64_t id_seed, bool start_in_reasoning) {
+    id_seed_ = id_seed;
+    start_in_reasoning_ = start_in_reasoning;
+    parser_.reset(id_seed, start_in_reasoning);
     utf8_.reset();
     piece_buf_.clear();
     content_.clear();
@@ -1860,7 +1866,7 @@ void ToolCallStreamParser::finish(const EventCallback& cb) {
 }
 
 ParsedAssistantOutput ToolCallStreamParser::parse_all(const std::vector<int32_t>& ids) {
-    reset();
+    reset(id_seed_, start_in_reasoning_);
     for (int32_t id : ids) {
         if (id == tokenizer_.special().eos) break;
         feed_token(id, nullptr);
@@ -2724,6 +2730,10 @@ FormattedChatPrompt TekkenTokenizer::format_chat_v15_multimodal(
         }
     }
 
+    if (has_effort && num_msgs > 0 && messages.back().role == "tool") {
+        tokens.push_back(special_.think);
+    }
+
     return out;
 }
 
@@ -2733,8 +2743,8 @@ std::vector<int32_t> TekkenTokenizer::format_chat_v15(
 }
 
 ParsedAssistantOutput TekkenTokenizer::parse_assistant_output(
-    const std::vector<int32_t>& ids) const {
-    ToolCallStreamParser parser(*this);
+    const std::vector<int32_t>& ids, bool start_in_reasoning) const {
+    ToolCallStreamParser parser(*this, 0x5EED15ULL, start_in_reasoning);
     return parser.parse_all(ids);
 }
 

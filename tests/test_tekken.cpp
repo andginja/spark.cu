@@ -260,6 +260,118 @@ int main(int argc, char** argv) {
         std::printf("[PASS] Zero-allocation MistralV15StreamParser ([THINK], parallel [TOOL_CALLS]/[ARGS], bare '{' fallback)\n");
     }
 
+    // 6a. Seed [THINK] after a trailing tool result when reasoning is enabled
+    {
+        ChatFormatOptions enabled;
+        enabled.reasoning_effort = "high";
+        std::vector<ChatMessage> trailing_tool = {
+            {"user", "Weather?", "", {}, ""},
+            {"assistant", "", "Calling tool.",
+             {ToolCall{"abc123456", "get_weather", "{\"city\": \"Lisbon\"}"}}, ""},
+            {"tool", "{\"temp_c\": 22}", "", {}, "abc123456"},
+        };
+        auto tool_ids = tok.format_chat_v15(trailing_tool, enabled);
+        CHECK(tool_ids.size() >= 2);
+        CHECK(tool_ids.back() == tok.special().think);
+        CHECK(tool_ids[tool_ids.size() - 2] == tok.special().tool_results_end);
+        CHECK(tok.decode(tool_ids).find(
+                  "[TOOL_RESULTS]{\"temp_c\": 22}[/TOOL_RESULTS][THINK]") != std::string::npos);
+
+        auto user_ids = tok.format_chat_v15({{"user", "Hi", "", {}, ""}}, enabled);
+        CHECK(user_ids.back() == tok.special().inst_end);
+        CHECK(user_ids.back() != tok.special().think);
+
+        ChatFormatOptions none_opts;
+        none_opts.reasoning_effort = "none";
+        auto none_tool_ids = tok.format_chat_v15(trailing_tool, none_opts);
+        CHECK(none_tool_ids.back() == tok.special().tool_results_end);
+        CHECK(none_tool_ids.back() != tok.special().think);
+
+        ChatFormatOptions empty_opts;
+        empty_opts.reasoning_effort = "";
+        auto empty_effort_ids = tok.format_chat_v15(trailing_tool, empty_opts);
+        CHECK(empty_effort_ids.back() == tok.special().tool_results_end);
+        CHECK(empty_effort_ids.back() != tok.special().think);
+
+        std::vector<ChatMessage> empty_tool = {
+            {"user", "Search", "", {}, ""},
+            {"assistant", "", "Calling.",
+             {ToolCall{"abc123456", "web_search", "{}"}}, ""},
+            {"tool", "", "", {}, "abc123456"},
+        };
+        auto empty_ids = tok.format_chat_v15(empty_tool, enabled);
+        CHECK(empty_ids.size() >= 4);
+        CHECK(empty_ids.back() == tok.special().think);
+        CHECK(empty_ids[empty_ids.size() - 2] == tok.special().tool_results_end);
+        CHECK(empty_ids[empty_ids.size() - 3] == tok.special().tool_results);
+        CHECK(empty_ids.back() == tok.special().think);
+        const bool starts = empty_ids.back() == tok.special().think;
+
+        std::vector<int32_t> gen;
+        tok.encode_into("Reasoning after tool result.", gen);
+        gen.push_back(tok.special().think_end);
+        tok.encode_into("Final answer.", gen);
+        gen.push_back(tok.special().eos);
+
+        auto parsed = tok.parse_assistant_output(gen, starts);
+        CHECK(parsed.reasoning == "Reasoning after tool result.");
+        CHECK(parsed.content == "Final answer.");
+
+        bool saw_reasoning = false;
+        bool saw_content = false;
+        ToolCallStreamParser sp(tok, 1234, starts);
+        for (int32_t id : gen) {
+            sp.feed_token(id, [&](const StreamEvent& ev) {
+                if (ev.kind == StreamEventKind::Reasoning) saw_reasoning = true;
+                if (ev.kind == StreamEventKind::Content) saw_content = true;
+            });
+        }
+        sp.finish(nullptr);
+        CHECK(saw_reasoning && saw_content);
+        CHECK(sp.reasoning() == "Reasoning after tool result.");
+        CHECK(sp.content() == "Final answer.");
+
+        std::vector<int32_t> dup_gen;
+        tok.encode_into("A", dup_gen);
+        dup_gen.push_back(tok.special().think);
+        tok.encode_into("B", dup_gen);
+        dup_gen.push_back(tok.special().think_end);
+        tok.encode_into("C", dup_gen);
+        dup_gen.push_back(tok.special().eos);
+        auto dup = tok.parse_assistant_output(dup_gen, true);
+        CHECK(dup.reasoning == "AB");
+        CHECK(dup.content == "C");
+
+        std::vector<int32_t> tc_gen;
+        tok.encode_into("Need a tool.", tc_gen);
+        tc_gen.push_back(tok.special().tool_calls);
+        tok.encode_into("calc", tc_gen);
+        tc_gen.push_back(tok.special().args);
+        tok.encode_into("{\"x\":42}", tc_gen);
+        tc_gen.push_back(tok.special().eos);
+        auto tcp = tok.parse_assistant_output(tc_gen, true);
+        CHECK(tcp.reasoning == "Need a tool.");
+        CHECK(tcp.content.empty());
+        CHECK(tcp.tool_calls.size() == 1);
+        CHECK(tcp.tool_calls[0].name == "calc");
+        CHECK(tcp.tool_calls[0].arguments_json == "{\"x\":42}");
+
+        ToolCallStreamParser sp2(tok, 0x5EED15ULL, true);
+        auto p2 = sp2.parse_all(gen);
+        CHECK(p2.reasoning == "Reasoning after tool result.");
+        CHECK(p2.content == "Final answer.");
+        sp2.reset(0x5EED15ULL, false);
+        auto p3 = sp2.parse_all(gen);
+        CHECK(p3.reasoning.empty());
+        CHECK(p3.content == "Reasoning after tool result.Final answer.");
+
+        auto plain = tok.parse_assistant_output(gen, false);
+        CHECK(plain.reasoning.empty());
+        CHECK(plain.content == "Reasoning after tool result.Final answer.");
+
+        std::printf("[PASS] Seed [THINK] after trailing tool result (formatter + parser start-in-reasoning)\n");
+    }
+
     // 6b. V2 ToolDefinition, tool_choice="none", effort aliases, [CALL_ID], multimodal images
     {
         // Effort aliases

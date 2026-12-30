@@ -162,9 +162,10 @@ class MistralV15StreamParser {
 public:
     using EventCallback = std::function<void(const StreamEvent&)>;
 
-    explicit MistralV15StreamParser(const SpecialTokenIds& ids, uint64_t id_seed = 0x5EED15ULL);
+    explicit MistralV15StreamParser(const SpecialTokenIds& ids, uint64_t id_seed = 0x5EED15ULL,
+                                    bool start_in_reasoning = false);
 
-    void reset(uint64_t id_seed = 0x5EED15ULL);
+    void reset(uint64_t id_seed = 0x5EED15ULL, bool start_in_reasoning = false);
 
     // Process one generated token ID + its decoded UTF-8 piece (empty for control tokens).
     // Fires zero or more events synchronously; `event.text` views internal scratch buffers.
@@ -212,9 +213,10 @@ class ToolCallStreamParser {
 public:
     using EventCallback = MistralV15StreamParser::EventCallback;
 
-    explicit ToolCallStreamParser(const TekkenTokenizer& tokenizer, uint64_t id_seed = 0x5EED15ULL);
+    explicit ToolCallStreamParser(const TekkenTokenizer& tokenizer, uint64_t id_seed = 0x5EED15ULL,
+                                  bool start_in_reasoning = false);
 
-    void reset(uint64_t id_seed = 0x5EED15ULL);
+    void reset(uint64_t id_seed = 0x5EED15ULL, bool start_in_reasoning = false);
 
     // Feed a single raw token ID. Automatically handles UTF-8 multi-byte reassembly and
     // invokes `cb` synchronously with Content / Reasoning / ToolCallStart / ToolCallArgsDelta / ToolCallEnd.
@@ -252,6 +254,8 @@ public:
 private:
     const TekkenTokenizer& tokenizer_;
     MistralV15StreamParser parser_;
+    uint64_t id_seed_ = 0x5EED15ULL;
+    bool start_in_reasoning_ = false;
     StreamingUtf8Decoder utf8_;
     std::string piece_buf_;
     std::string content_;
@@ -317,7 +321,8 @@ public:
                                                    const ChatFormatOptions& opts = {}) const;
 
     // Convenience non-streaming assistant output parser ([THINK] + [TOOL_CALLS]).
-    ParsedAssistantOutput parse_assistant_output(const std::vector<int32_t>& ids) const;
+    ParsedAssistantOutput parse_assistant_output(const std::vector<int32_t>& ids,
+                                                 bool start_in_reasoning = false) const;
 
     // Exposed for unit tests: run Tekken v15 n4-v6 Unicode pre-tokenizer regex.
     static void pretokenize_v15(std::string_view text,

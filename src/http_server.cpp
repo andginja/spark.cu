@@ -2604,12 +2604,14 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
     const int32_t probed_prefix = probe_prefix_match_tokens(req.prompt_ids);
+    const bool start_in_reasoning =
+        !req.prompt_ids.empty() && req.prompt_ids.back() == tokenizer_.special().think;
 
     if (!req.stream) {
         std::vector<int32_t> generated_ids;
         generated_ids.reserve(static_cast<size_t>(std::max(16, req.sampling.max_tokens)));
         StopSequenceMatcher stop_matcher(req.sampling.stop);
-        ToolCallStreamParser stop_parser(tokenizer_, seq ^ static_cast<uint64_t>(created));
+        ToolCallStreamParser stop_parser(tokenizer_, seq ^ static_cast<uint64_t>(created), start_in_reasoning);
         bool seq_stopped = false;
         auto stop_on_event = [&](const StreamEvent& ev) {
             if (seq_stopped || stop_matcher.empty() || ev.kind != StreamEventKind::Content) return;
@@ -2629,7 +2631,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         ParsedAssistantOutput parsed;
         std::string matched_stop;
         if (stats.error.empty()) {
-            parsed = tokenizer_.parse_assistant_output(generated_ids);
+            parsed = tokenizer_.parse_assistant_output(generated_ids, start_in_reasoning);
             if (!parsed.content.empty() && !req.sampling.stop.empty() &&
                 truncate_at_stop(parsed.content, req.sampling.stop, matched_stop)) {
                 seq_stopped = true;
@@ -2705,7 +2707,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
     bool client_ok = send_sse_data(fd, chunk_prefix + "{\"role\":\"assistant\"},\"finish_reason\":null}]}");
 
-    ToolCallStreamParser parser(tokenizer_, seq ^ static_cast<uint64_t>(created));
+    ToolCallStreamParser parser(tokenizer_, seq ^ static_cast<uint64_t>(created), start_in_reasoning);
 
     std::string sse_buf;
     sse_buf.reserve(chunk_prefix.size() + 256);
@@ -3081,6 +3083,8 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
     const int32_t probed_prefix = probe_prefix_match_tokens(req.prompt_ids);
+    const bool start_in_reasoning =
+        !req.prompt_ids.empty() && req.prompt_ids.back() == tokenizer_.special().think;
     auto map_stop_reason = [](const std::string& fr, bool has_tools, bool seq_stopped = false) -> const char* {
         if (seq_stopped) return "stop_sequence";
         if (has_tools) return "tool_use";
@@ -3092,7 +3096,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         std::vector<int32_t> generated_ids;
         generated_ids.reserve(static_cast<size_t>(std::max(16, req.sampling.max_tokens)));
         StopSequenceMatcher stop_matcher(req.sampling.stop);
-        ToolCallStreamParser stop_parser(tokenizer_, seq ^ static_cast<uint64_t>(now_epoch_sec()));
+        ToolCallStreamParser stop_parser(tokenizer_, seq ^ static_cast<uint64_t>(now_epoch_sec()), start_in_reasoning);
         bool seq_stopped = false;
         auto stop_on_event = [&](const StreamEvent& ev) {
             if (seq_stopped || stop_matcher.empty() || ev.kind != StreamEventKind::Content) return;
@@ -3112,7 +3116,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         ParsedAssistantOutput parsed;
         std::string matched_stop;
         if (stats.error.empty()) {
-            parsed = tokenizer_.parse_assistant_output(generated_ids);
+            parsed = tokenizer_.parse_assistant_output(generated_ids, start_in_reasoning);
             if (!parsed.content.empty() && !req.sampling.stop.empty() &&
                 truncate_at_stop(parsed.content, req.sampling.stop, matched_stop)) {
                 seq_stopped = true;
@@ -3195,7 +3199,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         }
     };
 
-    ToolCallStreamParser parser(tokenizer_, seq ^ static_cast<uint64_t>(now_epoch_sec()));
+    ToolCallStreamParser parser(tokenizer_, seq ^ static_cast<uint64_t>(now_epoch_sec()), start_in_reasoning);
 
     std::string sse_buf;
     sse_buf.reserve(512);

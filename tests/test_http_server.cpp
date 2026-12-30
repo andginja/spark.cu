@@ -2029,6 +2029,137 @@ int main(int argc, char** argv) {
         std::printf("[PASS] remote image URLs rejected with HTTP 400 before generation\n");
     }
 
+    // 20. Trailing tool result seeds [THINK] and starts parsers in Reasoning
+    {
+        HttpServerConfig scfg;
+        scfg.host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+        std::atomic<int> seeded_prompts{0};
+        auto seeded_gen = [&](const GenerationRequest& req,
+                              const TokenEmitFn& emit_token,
+                              GenerationStats& st) {
+            if (!req.prompt_ids.empty() && req.prompt_ids.back() == tok.special().think) {
+                seeded_prompts.fetch_add(1);
+            }
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.completion_tokens = 0;
+            std::vector<int32_t> out_ids;
+            tok.encode_into("Seeded reasoning.", out_ids);
+            out_ids.push_back(tok.special().think_end);
+            tok.encode_into("Visible answer.", out_ids);
+            out_ids.push_back(tok.special().eos);
+            for (int32_t id : out_ids) {
+                ++st.completion_tokens;
+                if (!emit_token(id)) break;
+            }
+            st.finish_reason = "stop";
+        };
+        HttpServer srv11(scfg, tok, seeded_gen);
+        int port11 = srv11.start(&err);
+        CHECK(port11 > 0);
+        auto post11 = [&](const std::string& path, const std::string& body) {
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(port11, req);
+        };
+
+        const std::string openai_tool_msgs =
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Search\"},"
+            "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call1\",\"type\":\"function\","
+            "\"function\":{\"name\":\"web_search\",\"arguments\":\"{}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"call1\",\"content\":\"\"}]}";
+        const std::string openai_ns =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"reasoning_effort\":\"high\",\"max_tokens\":64,"
+            + openai_tool_msgs;
+        auto r_ns = post11("/v1/chat/completions", openai_ns);
+        CHECK(r_ns.find("200 OK") != std::string::npos);
+        auto j_ns = json::parse(http_body(r_ns));
+        const auto& msg_ns = j_ns.at("choices").as_array()[0].at("message");
+        CHECK(msg_ns.at("reasoning_content").as_string() == "Seeded reasoning.");
+        CHECK(msg_ns.at("content").as_string() == "Visible answer.");
+
+        const std::string openai_stream =
+            "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"reasoning_effort\":\"high\",\"max_tokens\":64,\"stream\":true,"
+            + openai_tool_msgs;
+        auto r_s = post11("/v1/chat/completions", openai_stream);
+        CHECK(r_s.find("200 OK") != std::string::npos);
+        {
+            const std::string sse = http_body(r_s);
+            std::string streamed_reasoning;
+            std::string streamed_content;
+            size_t pos = 0;
+            while ((pos = sse.find("data: ", pos)) != std::string::npos) {
+                size_t eol = sse.find("\n\n", pos);
+                if (eol == std::string::npos) break;
+                std::string frame = sse.substr(pos + 6, eol - (pos + 6));
+                pos = eol + 2;
+                if (frame == "[DONE]") continue;
+                auto fj = json::parse(frame);
+                if (!fj.has("choices")) continue;
+                const auto& ch = fj.at("choices").as_array();
+                if (ch.empty()) continue;
+                const auto& delta = ch[0].at("delta");
+                if (delta.has("reasoning_content") && delta.at("reasoning_content").is_string()) {
+                    streamed_reasoning += delta.at("reasoning_content").as_string();
+                }
+                if (delta.has("content") && delta.at("content").is_string()) {
+                    streamed_content += delta.at("content").as_string();
+                }
+            }
+            CHECK(streamed_reasoning == "Seeded reasoning.");
+            CHECK(streamed_content == "Visible answer.");
+        }
+
+        const std::string anthropic_msgs =
+            "\"messages\":["
+            "{\"role\":\"user\",\"content\":\"Search\"},"
+            "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"call1\",\"name\":\"web_search\",\"input\":{}}]},"
+            "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call1\",\"content\":\"\"}]}]";
+        const std::string anthropic_common =
+            "\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"max_tokens\":64,"
+            "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}," + anthropic_msgs;
+        auto r_a = post11("/v1/messages", "{" + anthropic_common + "}");
+        CHECK(r_a.find("200 OK") != std::string::npos);
+        auto j_a = json::parse(http_body(r_a));
+        const auto& blks = j_a.at("content").as_array();
+        CHECK(blks.size() == 2);
+        CHECK(blks[0].at("type").as_string() == "thinking");
+        CHECK(blks[0].at("thinking").as_string() == "Seeded reasoning.");
+        CHECK(blks[1].at("type").as_string() == "text");
+        CHECK(blks[1].at("text").as_string() == "Visible answer.");
+
+        auto r_as = post11("/v1/messages", "{\"stream\":true," + anthropic_common + "}");
+        CHECK(r_as.find("200 OK") != std::string::npos);
+        {
+            const std::string sse = http_body(r_as);
+            std::string streamed_reasoning;
+            std::string streamed_content;
+            size_t pos = 0;
+            while ((pos = sse.find("data: ", pos)) != std::string::npos) {
+                size_t eol = sse.find("\n\n", pos);
+                if (eol == std::string::npos) break;
+                std::string frame = sse.substr(pos + 6, eol - (pos + 6));
+                pos = eol + 2;
+                auto fj = json::parse(frame);
+                if (!fj.has("delta") || !fj.at("delta").is_object()) continue;
+                const auto& delta = fj.at("delta");
+                if (delta.has("thinking") && delta.at("thinking").is_string()) {
+                    streamed_reasoning += delta.at("thinking").as_string();
+                }
+                if (delta.has("text") && delta.at("text").is_string()) {
+                    streamed_content += delta.at("text").as_string();
+                }
+            }
+            CHECK(streamed_reasoning == "Seeded reasoning.");
+            CHECK(streamed_content == "Visible answer.");
+        }
+        CHECK(seeded_prompts.load() == 4);
+        srv11.stop();
+        std::printf("[PASS] trailing tool result seeds [THINK] and starts parsers in reasoning (OpenAI/Anthropic stream+non-stream)\n");
+    }
+
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");
     return 0;
 }
