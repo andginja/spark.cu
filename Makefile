@@ -261,6 +261,9 @@ $(BUILD_DIR)/bench_mxfp4_fp8_exact: $(TEST_DIR)/bench_mxfp4_fp8.cu $(KERNEL_HDRS
 ENGINE_HOST_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/eng_%.o,$(CORE_SRCS) $(HOST_SRCS))
 ENGINE_CUDA_OBJS := $(BUILD_DIR)/eng_model.o $(BUILD_DIR)/eng_vision.o $(BUILD_DIR)/eng_main.o
 ENGINE_COMMON_HDRS := $(SRC_DIR)/model.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/http_server.hpp $(CORE_HDRS)
+# Parallelize nvcc backend optimization phases for the large CUDA engine TUs
+# (model.cu dominates wall time on a single target architecture).
+NVCC_ENGINE := $(NVCCFLAGS) --split-compile=0
 
 $(BUILD_DIR)/spark-cu: $(ENGINE_HOST_OBJS) $(ENGINE_CUDA_OBJS)
 	$(NVCC) $(NVCCFLAGS) $(IMAGE_FLAGS) $(ENGINE_HOST_OBJS) $(ENGINE_CUDA_OBJS) -lcublas -lcublasLt $(IMAGE_LIBS) -o $@
@@ -269,13 +272,13 @@ $(BUILD_DIR)/eng_%.o: $(SRC_DIR)/%.cpp $(CORE_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -isystem $(CUDA_INC) $(IMAGE_FLAGS) -c $< -o $@
 
 $(BUILD_DIR)/eng_model.o: $(SRC_DIR)/model.cu $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) $(IMAGE_FLAGS) -c $< -o $@
+	$(NVCC) $(NVCC_ENGINE) $(IMAGE_FLAGS) -c $< -o $@
 
 $(BUILD_DIR)/eng_vision.o: $(SRC_DIR)/vision.cu $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) $(IMAGE_FLAGS) -c $< -o $@
+	$(NVCC) $(NVCC_ENGINE) $(IMAGE_FLAGS) -c $< -o $@
 
 $(BUILD_DIR)/eng_main.o: $(SRC_DIR)/main.cpp $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) $(IMAGE_FLAGS) -c $< -o $@
+	$(NVCC) $(NVCC_ENGINE) $(IMAGE_FLAGS) -c $< -o $@
 
 .PHONY: test_vision_host
 test_vision_host: | $(BUILD_DIR)
