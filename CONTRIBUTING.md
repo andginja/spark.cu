@@ -11,7 +11,8 @@ Thank you for helping push bare-metal CUDA 13 inference on NVIDIA DGX Spark (`GB
    - One clear bugfix or feature per PR; avoid mixing formatting churn with kernel/logic changes.
    - Never commit model weights, `.safetensors`, `.bin` blobs, or build artifacts (`>5 MB` files are blocked by CI).
 3. **Zero-spill CUDA discipline:**
-   - New or modified `.cuh` kernels should compile cleanly under `nvcc -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a --ptxas-options=-v` with **0 register spills** wherever possible.
+    - New or modified `.cuh` kernels should compile cleanly under `nvcc -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a --ptxas-options=-v` with **0 register spills** wherever possible.
+    - **Build parallelism:** the engine CUDA TUs (`model.cu`, `vision.cu`, `main.cpp`) compile with `--split-compile` so nvcc runs its optimization phases on all cores. This cuts a clean `make -j engine` build by ~1.8x but raises peak compiler memory to ~14.6 GB per TU (up to three TUs compile concurrently under `-j`). Set `NVCC_SPLIT_JOBS=<n>` (or `NVCC_SPLIT_JOBS=1` to disable) if the build is memory- or core-limited; it does not affect the generated code.
 4. **Tests:**
    - CPU host tests (`make host && ./build/test_suffix_automaton`) run automatically in GitHub Actions.
    - GPU tests (`make test_spec_tree`, `benchmarks/test_parity.py`, `benchmarks/test_agentic_kv_cache.py`) are verified on hardware before merge.
