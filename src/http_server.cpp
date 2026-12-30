@@ -110,9 +110,9 @@ std::string json_quote(std::string_view s) {
 
 // vLLM-style per-choice `stop_reason` (not part of the OpenAI spec): names the engine-side
 // cause when `finish_reason: "stop"` was not a model EOS. Empty when OpenAI-compatible
-// clients should see nothing.
-std::string guard_stop_reason_json(const GenerationStats& st) {
-    if (st.cancelled || st.finish_reason != "stop" || !st.rep_guard_stopped) return {};
+// clients should see nothing (a matched stop sequence takes precedence over the guard).
+std::string guard_stop_reason_json(const GenerationStats& st, bool seq_stopped) {
+    if (st.cancelled || seq_stopped || st.finish_reason != "stop" || !st.rep_guard_stopped) return {};
     return ",\"stop_reason\":\"repetition_guard\"";
 }
 
@@ -1603,8 +1603,8 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
            << ",\"scheduler_total_admitted\":" << m.scheduler.total_admitted
            << ",\"scheduler_total_batch_steps\":" << m.scheduler.total_batch_steps
             << ",\"scheduler_max_concurrent_batch\":" << m.scheduler.max_concurrent_batch_observed
-            << ",\"think_guard_closes\":" << m.scheduler.total_think_guard_closes
-            << ",\"rep_guard_stops\":" << m.scheduler.total_rep_guard_stops
+            << ",\"scheduler_total_think_guard_closes\":" << m.scheduler.total_think_guard_closes
+            << ",\"scheduler_total_rep_guard_stops\":" << m.scheduler.total_rep_guard_stops
             << "}";
         send_http_response(fd, 200, "OK", "application/json", js.str());
         return;
@@ -2700,7 +2700,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             }
             resp.push_back(']');
         }
-        resp += "},\"finish_reason\":" + json_quote(finish_reason) + guard_stop_reason_json(stats) +
+        resp += "},\"finish_reason\":" + json_quote(finish_reason) + guard_stop_reason_json(stats, seq_stopped) +
                  "}],\"usage\":{\"prompt_tokens\":";
         resp += std::to_string(stats.prompt_tokens);
         resp += ",\"completion_tokens\":" + std::to_string(stats.completion_tokens);
@@ -2802,7 +2802,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     if (client_ok) {
         // 1. Final choice chunk with finish_reason
         std::string finish_chunk = chunk_prefix + "{},\"finish_reason\":" + json_quote(finish_reason) +
-                                   guard_stop_reason_json(stats) + "]}";
+                                   guard_stop_reason_json(stats, seq_stopped) + "]}";
         client_ok = send_sse_data(fd, finish_chunk);
 
         // 2. Exact OpenAI/OpenClaw final usage-only SSE chunk (`choices: []`) right before `data: [DONE]`

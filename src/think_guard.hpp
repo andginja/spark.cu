@@ -118,11 +118,11 @@ struct ThinkGuardConfig {
     int32_t single_tok_stutter_k = 32; // consecutive identical single-token threshold (avoids '----' false positives)
 
     // Novelty gate for the non-contiguous detectors (8-gram window and 64-gram long).
-    // A repeated n-gram only counts once no novel `short_vis_ngram`-gram has been produced
-    // since its previous occurrence, so structured output whose rows differ only in a few
-    // tokens (Markdown tables, JSON records) is not mistaken for a loop. Contiguous cycles
-    // and single-token stutters are unaffected. The tracker holds this many n-grams and
-    // then restarts empty.
+    // A repeated n-gram only ends generation when no novel `short_vis_ngram`-gram has been
+    // produced since its previous occurrence, so structured output whose rows differ only
+    // in a few tokens (Markdown tables, JSON records) is not mistaken for a loop. Contiguous
+    // cycles and single-token stutters are unaffected. The tracker holds this many n-grams
+    // and then restarts empty.
     static constexpr size_t vis_novelty_capacity = 65536;
 
     // Optional paragraph-boundary predicate (e.g. token contains "\n\n" or "\n").
@@ -466,8 +466,8 @@ private:
         if (has_tail_cycle(visible_history_, 1, 1, single_k, cfg_.short_vis_win)) {
             return true;
         }
-        // Non-contiguous n-gram repeats only count when nothing novel was produced since
-        // the previous occurrence (a repeated cell in a table row is not a loop).
+        // Non-contiguous n-gram repeats only end generation when nothing novel was produced
+        // since the previous occurrence (a repeated cell in a table row is not a loop).
         int32_t prev_start = -1;
         const int32_t short_count = count_window_ngram_repeat(visible_history_,
                                                               cfg_.short_vis_win,
@@ -494,6 +494,8 @@ private:
                 entry.count = 1;
             } else if (entry.hash2 == h2) {
                 if (visible_tokens_ - entry.last_pos >= cfg_.long_vis_min_stride) {
+                    // Hits accumulate across the whole response; the hit that ends generation
+                    // must follow a gap with no novel content (a body repeated verbatim).
                     const bool recycled = last_novel_pos_ < entry.last_pos;
                     entry.last_pos = visible_tokens_;
                     entry.count += 1;

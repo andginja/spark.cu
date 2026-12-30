@@ -490,6 +490,81 @@ int main() {
         std::printf("[PASS] Repeated 64-gram boilerplate sections with new content complete\n");
     }
 
+    // 12b. After boilerplate with new content, the long n-gram detector stops once the block
+    //      recurs with nothing new since the previous occurrence (verbatim repetition).
+    {
+        auto cfg = ThinkGuardState::make_config(-1, "none", 8192);
+        ThinkGuardState tg(cfg);
+        int emitted = 0;
+        for (int sec = 0; sec < 10; ++sec) {
+            for (int t = 0; t < 70; ++t) { ++emitted; CHECK(!tg.on_token(60000 + t).force_stop); }
+            for (int t = 0; t < 30; ++t) { ++emitted; CHECK(!tg.on_token(100000 + sec * 30 + t).force_stop); }
+        }
+        CHECK(emitted == 1000);
+        bool stopped = false;
+        for (int rep = 0; rep < 6 && !stopped; ++rep) {
+            for (int t = 0; t < 70; ++t) {
+                ++emitted;
+                if (tg.on_token(60000 + t).force_stop) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        CHECK(stopped);
+        CHECK(emitted == 1000 + 2 * 70 + 64); // third identical header in a row
+        std::printf("[PASS] Long n-gram detector stops on verbatim-repeated blocks\n");
+    }
+
+    // 12c. Without the window n-gram detector (short_vis_ngram = 0) the long detector is
+    //      the only non-contiguous protection: a period-80 loop is still stopped.
+    {
+        ThinkGuardConfig cfg;
+        cfg.thinking_budget = -1;
+        cfg.enforce_zero_budget = false;
+        cfg.short_vis_ngram = 0;
+        ThinkGuardState tg(cfg);
+        int emitted = 0;
+        bool stopped = false;
+        for (int rep = 0; rep < 12 && !stopped; ++rep) {
+            for (int t = 0; t < 80; ++t) {
+                ++emitted;
+                if (tg.on_token(65000 + t).force_stop) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        CHECK(stopped);
+        CHECK(emitted == 7 * 80 + 64); // 8th occurrence of the 64-gram
+        std::printf("[PASS] Period-80 loop stopped by long n-gram detector alone\n");
+    }
+
+    // 13. The novelty tracker restarts once full; a loop that starts afterwards is still
+    //     stopped at the same offset as one that starts at the beginning of the output.
+    {
+        auto cfg = ThinkGuardState::make_config(-1, "none", 200000);
+        ThinkGuardState tg(cfg);
+        int emitted = 0;
+        for (int i = 0; i < 70000; ++i) {
+            ++emitted;
+            CHECK(!tg.on_token(500000 + i).force_stop);
+        }
+        bool stopped = false;
+        for (int rep = 0; rep < 12 && !stopped; ++rep) {
+            for (int t = 0; t < 40; ++t) {
+                ++emitted;
+                if (tg.on_token(600000 + t).force_stop) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        CHECK(stopped);
+        CHECK(emitted - 70000 == 248);
+        std::printf("[PASS] Loop after a novelty-tracker reset still stopped at the same offset\n");
+    }
+
     std::printf("ALL THINK-GUARD TESTS PASSED!\n");
     return 0;
 }

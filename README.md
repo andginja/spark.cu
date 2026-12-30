@@ -170,9 +170,11 @@ Think-Guard applies a soft-landing `[/THINK]` logit-bias schedule (`50% -> +2.0`
 
 ### Repetition Guard & Structured Output
 
-The visible-output repetition guard stops a response when generation loops: a contiguous cycle repeated `7` times (`4` after a thinking-repetition trigger), a 64-token block repeated `8` times (`4` tight), or a single token repeated `32` times. A short phrase recurring with new content in between (a shared cell label in Markdown table rows, a repeated field value in JSON records) is **not** a loop on its own: the non-contiguous detectors only count a repeated n-gram once no new content has been produced since its previous occurrence.
+The visible-output repetition guard stops a response when generation loops: a contiguous cycle repeated `7` times (`4` after a thinking-repetition trigger), a single token repeated `32` times, a short phrase repeated `7` times (`4` tight) within 256 tokens, or a 64-token block repeated `8` times (`4` tight).
 
-A guard stop keeps `finish_reason: "stop"` for OpenAI compatibility and is reported as a vLLM-style choice field, `"stop_reason": "repetition_guard"`, on the final non-streaming choice and on the final streaming chunk. The same value is appended to the per-request log line (`rep_guard=stop`) and counted in `<ns>_rep_guard_stops_total` / `<ns>_think_guard_closes_total` on `/metrics`.
+The last two detectors also apply to non-contiguous repeats, so they only end generation when no new content has been produced since the previous occurrence of the repeated n-gram. A shared cell label in Markdown table rows or a repeated field value in JSON records therefore does not end the response, and neither does a boilerplate header that introduces new content each time. The trade-off: a loop that emits new tokens on every iteration (an endlessly growing numbered list, the same sentence with a new detail each time) is only bounded by `max_tokens`.
+
+A guard stop keeps `finish_reason: "stop"` for OpenAI compatibility and is reported on `/v1/chat/completions` as the vLLM-style choice field `"stop_reason": "repetition_guard"`, on the final non-streaming choice and the final streaming chunk. `/v1/messages` keeps its Anthropic `stop_reason` values unchanged. The per-request log line marks the stop with `rep_guard=stop`, `/metrics` counts guard stops in `<ns>_rep_guard_stops_total` and thinking-phase closes in `<ns>_think_guard_closes_total`.
 
 ### Idle-GPU Client Disconnect Cancellation
 
