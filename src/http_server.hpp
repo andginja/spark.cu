@@ -124,6 +124,8 @@ struct SchedulerTelemetry {
     uint64_t total_failed = 0;
     uint64_t total_batch_steps = 0;
     uint64_t max_concurrent_batch_observed = 0;
+    uint64_t total_think_guard_closes = 0;
+    uint64_t total_rep_guard_stops = 0;
 };
 
 // Prometheus-style cumulative histogram (upper-inclusive buckets, plus +Inf).

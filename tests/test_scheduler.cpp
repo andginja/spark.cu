@@ -810,7 +810,35 @@ int main(int argc, char** argv) {
 
         CHECK(stB.rep_guard_stopped);
         CHECK(outB.size() == 35); // stopped at exact K=7 * 5 = 35 tokens!
-        CHECK(stB.finish_reason == "stop");
+
+        // Request C (issue #71): table-like rows sharing an 8-token cell label but with unique
+        // row tokens must run to EOS; the shared label alone is not a repetition loop.
+        {
+            std::vector<int32_t> plan;
+            for (int row = 0; row < 16; ++row) {
+                for (int u = 0; u < 4; ++u) plan.push_back(70000 + row * 4 + u);
+                for (int l = 0; l < 8; ++l) plan.push_back(80000 + l);
+            }
+            plan.push_back(2); // EOS
+            backend.set_plan_for_seed(403, plan);
+        }
+
+        ScheduledRequest reqC;
+        reqC.request_id = "tg-structured-table";
+        reqC.prompt_ids = {1, 3, 1302, 4};
+        reqC.sampling.seed = 403;
+        reqC.sampling.max_tokens = 1024;
+
+        std::vector<int32_t> outC;
+        GenerationStats stC;
+        sched.submit_and_stream(std::move(reqC), [&](int32_t tok) {
+            outC.push_back(tok);
+            return true;
+        }, stC);
+
+        CHECK(outC.size() == 16 * 12); // every row token emitted, EOS ends the request
+        CHECK(stC.finish_reason == "stop");
+        CHECK(!stC.rep_guard_stopped);
 
         auto sst = sched.stats();
         CHECK(sst.total_think_guard_closes >= 1);

@@ -108,6 +108,14 @@ std::string json_quote(std::string_view s) {
     return out;
 }
 
+// vLLM-style per-choice `stop_reason` (not part of the OpenAI spec): names the engine-side
+// cause when `finish_reason: "stop"` was not a model EOS. Empty when OpenAI-compatible
+// clients should see nothing.
+std::string guard_stop_reason_json(const GenerationStats& st) {
+    if (st.cancelled || st.finish_reason != "stop" || !st.rep_guard_stopped) return {};
+    return ",\"stop_reason\":\"repetition_guard\"";
+}
+
 // Prometheus text exposition escapes \, " and newline inside label values.
 std::string prom_escape_label(std::string_view s) {
     std::string out;
@@ -1307,6 +1315,8 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
     const int32_t prompt = std::max(0, st.prompt_tokens);
     const int32_t cached = std::min(prompt, std::max(0, st.cached_prefix_tokens));
     const int32_t completion = std::max(0, st.completion_tokens);
+    const char* guard_note = st.rep_guard_stopped ? " rep_guard=stop"
+                              : (st.think_guard_closed ? " think_guard=closed" : "");
     if (request_log_enabled()) {
         std::fprintf(stderr,
                     "[spark.cu] req %s finish=%s prompt=%d completion=%d cached=%d "
@@ -1317,7 +1327,7 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
                     std::max(0.0, st.prefill_ms), std::max(0.0, st.decode_ms),
                     std::max(0.0, st.ttft_ms), std::max(0.0, st.e2e_ms), std::max(0.0, st.queue_ms),
                     st.mtp_accepted, st.mtp_proposed,
-                    st.error.empty() ? "" : " error");
+                    st.error.empty() ? guard_note : " error");
     }
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     total_requests_ += 1;
@@ -1592,8 +1602,10 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
            << ",\"scheduler_total_cancelled\":" << m.scheduler.total_cancelled
            << ",\"scheduler_total_admitted\":" << m.scheduler.total_admitted
            << ",\"scheduler_total_batch_steps\":" << m.scheduler.total_batch_steps
-           << ",\"scheduler_max_concurrent_batch\":" << m.scheduler.max_concurrent_batch_observed
-           << "}";
+            << ",\"scheduler_max_concurrent_batch\":" << m.scheduler.max_concurrent_batch_observed
+            << ",\"think_guard_closes\":" << m.scheduler.total_think_guard_closes
+            << ",\"rep_guard_stops\":" << m.scheduler.total_rep_guard_stops
+            << "}";
         send_http_response(fd, 200, "OK", "application/json", js.str());
         return;
     }
@@ -1776,7 +1788,13 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
         << ns << "_scheduler_total_batch_steps " << m.scheduler.total_batch_steps << "\n"
         << "# HELP " << ns << "_scheduler_max_concurrent_batch Peak concurrent batch observed\n"
         << "# TYPE " << ns << "_scheduler_max_concurrent_batch gauge\n"
-        << ns << "_scheduler_max_concurrent_batch " << m.scheduler.max_concurrent_batch_observed << "\n";
+        << ns << "_scheduler_max_concurrent_batch " << m.scheduler.max_concurrent_batch_observed << "\n"
+        << "# HELP " << ns << "_think_guard_closes_total Requests whose thinking was force-closed by Think-Guard\n"
+        << "# TYPE " << ns << "_think_guard_closes_total counter\n"
+        << ns << "_think_guard_closes_total " << m.scheduler.total_think_guard_closes << "\n"
+        << "# HELP " << ns << "_rep_guard_stops_total Requests stopped by the Think-Guard repetition guard\n"
+        << "# TYPE " << ns << "_rep_guard_stops_total counter\n"
+        << ns << "_rep_guard_stops_total " << m.scheduler.total_rep_guard_stops << "\n";
     // Labelled latency/token histograms (vLLM shape: _bucket{le=..}, _sum, _count).
     auto emit_hist = [&](const std::string& name, const char* help, const MetricHistogram& h) {
         oss << "# HELP " << name << " " << help << "\n# TYPE " << name << " histogram\n";
@@ -2682,7 +2700,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             }
             resp.push_back(']');
         }
-        resp += "},\"finish_reason\":" + json_quote(finish_reason) + "}],\"usage\":{\"prompt_tokens\":";
+        resp += "},\"finish_reason\":" + json_quote(finish_reason) + guard_stop_reason_json(stats) +
+                 "}],\"usage\":{\"prompt_tokens\":";
         resp += std::to_string(stats.prompt_tokens);
         resp += ",\"completion_tokens\":" + std::to_string(stats.completion_tokens);
         resp += ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens);
@@ -2782,7 +2801,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
     if (client_ok) {
         // 1. Final choice chunk with finish_reason
-        std::string finish_chunk = chunk_prefix + "{},\"finish_reason\":" + json_quote(finish_reason) + "}]}";
+        std::string finish_chunk = chunk_prefix + "{},\"finish_reason\":" + json_quote(finish_reason) +
+                                   guard_stop_reason_json(stats) + "]}";
         client_ok = send_sse_data(fd, finish_chunk);
 
         // 2. Exact OpenAI/OpenClaw final usage-only SSE chunk (`choices: []`) right before `data: [DONE]`

@@ -168,6 +168,12 @@ Think-Guard applies a soft-landing `[/THINK]` logit-bias schedule (`50% -> +2.0`
 - **Per-Request Override:** Pass Anthropic `thinking: {"type": "enabled", "budget_tokens": N}` or OpenAI `thinking_budget: N` (top-level, `sampling_params`, or `extra_body`) to override the budget per request.
 - **Global Disable:** Pass `--no-think-guard` (or `SPARK_NO_THINK_GUARD=1` in `.env`) to disable Think-Guard completely.
 
+### Repetition Guard & Structured Output
+
+The visible-output repetition guard stops a response when generation loops: a contiguous cycle repeated `7` times (`4` after a thinking-repetition trigger), a 64-token block repeated `8` times (`4` tight), or a single token repeated `32` times. A short phrase recurring with new content in between (a shared cell label in Markdown table rows, a repeated field value in JSON records) is **not** a loop on its own: the non-contiguous detectors only count a repeated n-gram once no new content has been produced since its previous occurrence.
+
+A guard stop keeps `finish_reason: "stop"` for OpenAI compatibility and is reported as a vLLM-style choice field, `"stop_reason": "repetition_guard"`, on the final non-streaming choice and on the final streaming chunk. The same value is appended to the per-request log line (`rep_guard=stop`) and counted in `<ns>_rep_guard_stops_total` / `<ns>_think_guard_closes_total` on `/metrics`.
+
 ### Idle-GPU Client Disconnect Cancellation
 
 All generation endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/completions` — both `stream: true` and `stream: false`, as well as `/v1/completions` prompt logprobs) continuously monitor client TCP socket liveness (`POLLRDHUP` / `POLLHUP` / `POLLERR` + non-blocking `MSG_PEEK` EOF detection) while queued, during chunked prefill, while buffering tool calls/UTF-8, and during decode:
@@ -227,6 +233,8 @@ The values below come from the `MetricsSnapshot` returned by `metrics_snapshot()
 | `<ns>_scheduler_total_admitted` | `m.scheduler.total_admitted` |
 | `<ns>_scheduler_total_batch_steps` | `m.scheduler.total_batch_steps` |
 | `<ns>_scheduler_max_concurrent_batch` | `m.scheduler.max_concurrent_batch_observed` |
+| `<ns>_think_guard_closes_total` | `m.scheduler.total_think_guard_closes` |
+| `<ns>_rep_guard_stops_total` | `m.scheduler.total_rep_guard_stops` |
 | `vllm:kv_cache_usage_perc` | `m.kv_pool_used_tokens / m.kv_pool_total_tokens`; 0 if the denominator is 0 |
 | `<ns>_prefix_cache_hit_rate` | `m.total_cached_prefix_tokens / m.total_prompt_tokens`; 0 if the denominator is 0 |
 | `<ns>_requests_by_finish_reason` | `m.finish_reason_counts` |
