@@ -3223,7 +3223,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     if (client_ok) {
         // 1. Final choice chunk with finish_reason
         std::string finish_chunk = chunk_prefix + "{},\"finish_reason\":" + json_quote(finish_reason) +
-                                   guard_stop_reason_json(stats, seq_stopped) + "]}";
+                                   guard_stop_reason_json(stats, seq_stopped) + "}]}";
         client_ok = send_sse_data(fd, finish_chunk);
 
         // 2. Exact OpenAI/OpenClaw final usage-only SSE chunk (`choices: []`) right before `data: [DONE]`

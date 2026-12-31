@@ -82,6 +82,19 @@ static std::string http_body(const std::string& resp) {
     return (p == std::string::npos) ? std::string{} : resp.substr(p + 4);
 }
 
+// Split an SSE body into the payload of each `data:` frame.
+static std::vector<std::string> sse_data_frames(const std::string& body) {
+    std::vector<std::string> frames;
+    size_t pos = 0;
+    while ((pos = body.find("data: ", pos)) != std::string::npos) {
+        size_t eol = body.find("\n\n", pos);
+        if (eol == std::string::npos) break;
+        frames.push_back(body.substr(pos + 6, eol - (pos + 6)));
+        pos = eol + 2;
+    }
+    return frames;
+}
+
 int main(int argc, char** argv) {
     // An untimed request contributes usage only. A fully cached request has zero compute.
     {
@@ -363,6 +376,17 @@ int main(int argc, char** argv) {
         }
         CHECK(frames.size() >= 4);
         CHECK(frames.back() == "[DONE]");
+        // Every frame must stand alone as JSON: a substring search on the finish chunk
+        // cannot see a missing brace (#71 dropped the choice object's closing `}`).
+        for (size_t i = 0; i + 2 < frames.size(); ++i) {
+            try {
+                json::parse(frames[i]);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "FAIL: unparsable SSE frame %zu (%s): %s\n", i, e.what(),
+                             frames[i].c_str());
+                return 1;
+            }
+        }
         // Frame right before [DONE] MUST have choices: [] and exact usage!
         auto usage_frame = json::parse(frames[frames.size() - 2]);
         CHECK(usage_frame.at("choices").as_array().empty());
@@ -2117,7 +2141,19 @@ int main(int argc, char** argv) {
 
         r = post_g("/v1/chat/completions",
                    "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"guard\"}]}");
-        CHECK(r.find("\"finish_reason\":\"stop\",\"stop_reason\":\"repetition_guard\"") != std::string::npos);
+        const auto gframes = sse_data_frames(http_body(r));
+        const std::string* finish_frame = nullptr;
+        for (const auto& frame : gframes) {
+            if (frame.find("\"finish_reason\":") != std::string::npos &&
+                frame.find("\"finish_reason\":null") == std::string::npos) {
+                finish_frame = &frame;
+            }
+        }
+        CHECK(finish_frame != nullptr);
+        auto gf = json::parse(*finish_frame);
+        const auto& gchoice = gf.at("choices").as_array()[0];
+        CHECK(gchoice.at("finish_reason").as_string() == "stop");
+        CHECK(gchoice.at("stop_reason").as_string() == "repetition_guard");
         CHECK(r.find("data: [DONE]") != std::string::npos);
 
         r = post_g("/v1/chat/completions",
