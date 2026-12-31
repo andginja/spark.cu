@@ -278,10 +278,10 @@ $(BUILD_DIR)/spark-cu: $(ENGINE_HOST_OBJS) $(ENGINE_CUDA_OBJS)
 $(BUILD_DIR)/eng_%.o: $(SRC_DIR)/%.cpp $(CORE_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -isystem $(CUDA_INC) $(IMAGE_FLAGS) -c $< -o $@
 
-$(BUILD_DIR)/eng_model.o: $(SRC_DIR)/model.cu $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/eng_model.o: $(SRC_DIR)/model.cu $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) $(SRC_DIR)/safetensors_cuda.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCC_ENGINE) $(IMAGE_FLAGS) -c $< -o $@
 
-$(BUILD_DIR)/eng_vision.o: $(SRC_DIR)/vision.cu $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/eng_vision.o: $(SRC_DIR)/vision.cu $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) $(SRC_DIR)/safetensors_cuda.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCC_ENGINE) $(IMAGE_FLAGS) -c $< -o $@
 
 $(BUILD_DIR)/eng_main.o: $(SRC_DIR)/main.cpp $(ENGINE_COMMON_HDRS) $(KERNEL_HDRS) | $(BUILD_DIR)

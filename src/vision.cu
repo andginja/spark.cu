@@ -19,6 +19,7 @@
 #define CHONK_IMAGE_DECODE_IMPLEMENTATION
 #include "image_decode.hpp"
 #include "vision.hpp"
+#include "safetensors_cuda.cuh"
 #include "json_min.hpp"
 
 #include <cublas_v2.h>
@@ -1370,8 +1371,7 @@ bool PixtralVisionEncoder::load(const SafetensorsLoader& loader,
     for (auto& s : specs) {
         uint8_t* dst = impl_->d_weights_arena + s.arena_offset;
         if (s.quantize_fp8) {
-            cudaError_t ce = cudaMemcpyAsync(impl_->d_dequant_bf16, s.tv->data, s.tv->nbytes,
-                                             cudaMemcpyHostToDevice, load_stream);
+            cudaError_t ce = copy_safetensor_to_device(impl_->d_dequant_bf16, *s.tv, load_stream);
             if (ce != cudaSuccess) {
                 if (err) *err = cuda_err_str(("cudaMemcpyAsync " + s.name).c_str(), ce);
                 impl_->release();
@@ -1392,7 +1392,7 @@ bool PixtralVisionEncoder::load(const SafetensorsLoader& loader,
             s.lin_dst->scale = d_scale;
             s.lin_dst->bf16  = nullptr;
         } else {
-            cudaError_t ce = cudaMemcpy(dst, s.tv->data, s.tv->nbytes, cudaMemcpyHostToDevice);
+            cudaError_t ce = copy_safetensor_to_device(dst, *s.tv);
             if (ce != cudaSuccess) {
                 if (err) *err = cuda_err_str(("cudaMemcpy " + s.name).c_str(), ce);
                 impl_->release();
