@@ -330,6 +330,7 @@ void SafetensorsLoader::map_and_parse_shard(const std::string& path, int shard_i
 
         tv.shard_idx = shard_idx;
         tv.file_offset = s.data_base_offset + begin_off;
+        tv.shard_fd = s.fd;
         tv.data = s.mapped + tv.file_offset;
 
         total_tensor_bytes_ += tv.nbytes;

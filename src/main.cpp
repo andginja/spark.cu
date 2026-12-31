@@ -4827,7 +4827,29 @@ int main(int argc, char** argv) {
 
         auto eng_storage = std::make_unique<chonk::NemoChonkEngine>();
         chonk::NemoChonkEngine& eng = *eng_storage;
+        chonk::PixtralVisionEncoder vision_enc;
+        std::string vision_err;
+        std::thread vision_thread;
+        const bool vision_async = serve_mode && enable_vision &&
+                                  !env_bool("SPARK_VISION_SYNC", false);
+        if (vision_async) {
+            vision_thread = std::thread([&]() {
+                chonk::SafetensorsLoader vloader;
+                vloader.open(model_dir);
+                if (vision_enc.load(vloader, model_dir + "/params.json", &vision_err, opts.vision_fp8)) {
+                    std::printf("[PixtralVision] Loaded 276 tensors (%.2f GiB VRAM, fp8=%d) -> multimodal [IMG] ready!\n",
+                                static_cast<double>(vision_enc.vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                                int(vision_enc.is_fp8()));
+                } else {
+                    std::fprintf(stderr, "[PixtralVision] Warning: failed to load (%s); continuing text-only.\n", vision_err.c_str());
+                }
+                std::fflush(stdout);
+            });
+        }
         eng.load(model_dir, opts);
+        if (vision_thread.joinable()) {
+            vision_thread.join();
+        }
 
         if (!dump_teacher_3tap_tokens.empty()) {
             eng.dump_teacher_3tap(dump_teacher_3tap_tokens, dump_teacher_3tap_out);
@@ -4838,17 +4860,15 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        chonk::PixtralVisionEncoder vision_enc;
-        if (serve_mode && enable_vision) {
+        if (!vision_async && serve_mode && enable_vision) {
             chonk::SafetensorsLoader vloader;
             vloader.open(model_dir);
-            std::string verr;
-            if (vision_enc.load(vloader, model_dir + "/params.json", &verr, opts.vision_fp8)) {
+            if (vision_enc.load(vloader, model_dir + "/params.json", &vision_err, opts.vision_fp8)) {
                 std::printf("[PixtralVision] Loaded 276 tensors (%.2f GiB VRAM, fp8=%d) -> multimodal [IMG] ready!\n",
                             static_cast<double>(vision_enc.vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
                             int(vision_enc.is_fp8()));
             } else {
-                std::fprintf(stderr, "[PixtralVision] Warning: failed to load (%s); continuing text-only.\n", verr.c_str());
+                std::fprintf(stderr, "[PixtralVision] Warning: failed to load (%s); continuing text-only.\n", vision_err.c_str());
             }
         }
 
@@ -4941,7 +4961,8 @@ int main(int argc, char** argv) {
 
             const bool default_stoch_tree5 = (!set_spec_tree && (opts.gdp_state_fp16 || opts.w1_bitplane_c > 0.0f));
             // Wave 5E (Specialist 5): Pre-warm batch CUDA Graphs at startup (eliminates 2.4-3.5s lazy capture storms at C16/C32!)
-            if (sched_cfg.max_batch >= 2 && opts.enable_cuda_graph) {
+            if (sched_cfg.max_batch >= 2 && opts.enable_cuda_graph &&
+                !env_bool("SPARK_SKIP_GRAPH_PREWARM", false)) {
                 eng.prewarm_batch_graphs(sched_cfg.max_batch);
             }
             NemoChonkBatchBackend backend(eng, vision_enc.is_loaded() ? &vision_enc : nullptr,

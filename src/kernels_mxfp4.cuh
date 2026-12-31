@@ -43,22 +43,26 @@ __device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
 //     to the original S1/S2 tensor -> 0.000000 KL, 3.0x-3.88x lower scale DRAM,
 //     and ZERO global scale loads inside the K-loops!
 // ============================================================================
-__global__ void pack_mxfp4_s2_w1_kernel(
-    const uint8_t* __restrict__ S1,    // [N_mid, K_lat/32] (K_lat=768 -> 24 blocks)
-    uint64_t* __restrict__ S1_s2,      // [N_mid] packed: bits[0..7]=min_exp, bits[8..55]=24*2-bit deltas, bit 56=fallback
+// Batched: one launch covers all E experts (grid.y = expert index).
+__global__ void pack_mxfp4_s2_w1_batched_kernel(
+    const uint8_t* __restrict__ S1_slab, // [E, N_mid, K_lat/32]
+    uint64_t* __restrict__ S1_s2_slab,   // [E, N_mid]
     int N_mid,
-    int K_lat) {
-
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    int K_lat,
+    int E) {
+    const int e = static_cast<int>(blockIdx.y);
+    if (e >= E) return;
+    const int row = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     if (row >= N_mid) return;
 
+    uint64_t* S1_s2 = S1_s2_slab + static_cast<size_t>(e) * static_cast<size_t>(N_mid);
     const int k_blocks = K_lat >> 5;
     if (k_blocks <= 0 || k_blocks > 24) {
         S1_s2[row] = (1ULL << 56);
         return;
     }
-
-    const uint8_t* s_row = S1 + static_cast<size_t>(row) * k_blocks;
+    const uint8_t* s_row = S1_slab + (static_cast<size_t>(e) * static_cast<size_t>(N_mid) +
+                                      static_cast<size_t>(row)) * static_cast<size_t>(k_blocks);
     uint8_t mn = s_row[0];
     uint8_t mx = mn;
     for (int b = 1; b < k_blocks; ++b) {
@@ -70,7 +74,6 @@ __global__ void pack_mxfp4_s2_w1_kernel(
         S1_s2[row] = (1ULL << 56);
         return;
     }
-
     uint64_t packed = static_cast<uint64_t>(mn);
     for (int b = 0; b < k_blocks; ++b) {
         packed |= static_cast<uint64_t>(s_row[b] - mn) << (8 + b * 2);

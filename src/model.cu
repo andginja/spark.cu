@@ -37,6 +37,8 @@
 #include "prefill_mxfp8.cuh"
 
 #include <cublas_v2.h>
+#include <condition_variable>
+#include <memory>
 
 #include <algorithm>
 #include <chrono>
@@ -1240,6 +1242,11 @@ void* NemoChonkEngine::gpu_alloc(size_t bytes) {
     return ptr;
 }
 
+// Compact GDP state slots (gdp_v8 + fp16/fp8 slabs) allocate one contiguous slab per slot
+// covering every layer's conv_q/k/v (+ shadow + delta cache) instead of ~100 tiny cudaMalloc
+// calls per slot; the per-slot base is kept here so free_all() can release it in one shot.
+static void* g_gdp_batched_slot_base[64] = {};  // kMaxBatchSlots == 64
+
 static void free_linear(LinearWeight& lw) {
     if (lw.w_fp8) { cudaFree(lw.w_fp8); lw.w_fp8 = nullptr; }
     if (lw.w_mxfp4) { cudaFree(lw.w_mxfp4); lw.w_mxfp4 = nullptr; }
@@ -2009,6 +2016,8 @@ void NemoChonkEngine::free_all() {
     }
     if (stream_) cudaStreamSynchronize(stream_);
     if (gdp_stream_) cudaStreamSynchronize(gdp_stream_);
+    if (h_moe_pinned_stage_) { cudaFreeHost(h_moe_pinned_stage_); h_moe_pinned_stage_ = nullptr; h_moe_pinned_bytes_ = 0; }
+    moe_prefetch_release();
     free_dflash2();
     free_dflash_v10();
     if (d_sp24_slab_v10_) { cudaFree(d_sp24_slab_v10_); d_sp24_slab_v10_ = nullptr; }
@@ -2136,6 +2145,11 @@ void NemoChonkEngine::free_all() {
     }
 
     for (int s = 0; s < kMaxBatchSlots; ++s) {
+        if (g_gdp_batched_slot_base[s] != nullptr) {
+            cudaFree(g_gdp_batched_slot_base[s]);
+            g_gdp_batched_slot_base[s] = nullptr;
+            gdp_slots_[s].clear();
+        } else
         for (auto& gs : gdp_slots_[s]) {
             if (gs.S) cudaFree(gs.S);
             if (gs.conv_q) cudaFree(gs.conv_q);
@@ -3758,6 +3772,203 @@ void NemoChonkEngine::load_fitq_eora_file(const std::string& path) {
     }
 }
 
+namespace {
+// Off-critical-path page-cache evictor: merged-range posix_fadvise(DONTNEED) calls are
+// handed to a dedicated thread so prefetch workers never block on syscall/page-lock work.
+class FadviseEvictor {
+public:
+    struct Range { int fd; uint64_t off; size_t len; };
+    static FadviseEvictor& instance() {
+        static FadviseEvictor e;
+        return e;
+    }
+    void push(std::vector<Range>&& rs) {
+        if (rs.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending_items_ += rs.size();
+            q_.insert(q_.end(), rs.begin(), rs.end());
+        }
+        cv_.notify_one();
+    }
+    void drain() {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [this]() { return pending_items_ == 0 && !busy_; });
+    }
+private:
+    FadviseEvictor() { th_ = std::thread([this]() { run(); }); }
+    ~FadviseEvictor() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (th_.joinable()) th_.join();
+    }
+    void run() {
+        for (;;) {
+            std::vector<Range> batch;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this]() { return stop_ || !q_.empty(); });
+                if (q_.empty() && stop_) return;
+                batch.swap(q_);
+                busy_ = true;
+            }
+            for (const auto& r : batch) {
+                ::posix_fadvise(r.fd, static_cast<off_t>(r.off), static_cast<off_t>(r.len),
+                                POSIX_FADV_DONTNEED);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                pending_items_ -= batch.size();
+                busy_ = false;
+            }
+            done_cv_.notify_all();
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_, done_cv_;
+    std::vector<Range> q_;
+    size_t pending_items_ = 0;
+    bool busy_ = false;
+    bool stop_ = false;
+    std::thread th_;
+};
+} // namespace
+
+void NemoChonkEngine::moe_prefetch_join() {
+    for (int s = 0; s < kMoePfMaxLanes; ++s) {
+        if (h_moe_pf_thread_[s].joinable()) h_moe_pf_thread_[s].join();
+    }
+}
+
+void NemoChonkEngine::moe_prefetch_release() {
+    h_moe_pf_stop_.store(true, std::memory_order_release);
+    moe_prefetch_join();
+    for (int s = 0; s < kMoePfSlots; ++s) {
+        if (h_moe_pf_buf_[s]) { cudaFreeHost(h_moe_pf_buf_[s]); h_moe_pf_buf_[s] = nullptr; }
+        h_moe_pf_bytes_[s] = 0;
+        h_moe_pf_ckpt_[s].store(-1, std::memory_order_relaxed);
+        h_moe_pf_state_[s].store(0, std::memory_order_relaxed);
+        h_moe_pf_failed_[s].store(false, std::memory_order_relaxed);
+    }
+    h_moe_pf_order_.clear();
+    h_moe_pf_stop_.store(false, std::memory_order_relaxed);
+    h_moe_pf_disabled_.store(false, std::memory_order_relaxed);
+}
+
+// Persistent prefetch lane: walks every lanes-th layer of the planned order using two
+// ping-pong pinned buffers (slot = lane + (seq&1)*lanes). N lanes read N layers at once,
+// which keeps the NVMe saturated (~10 GB/s) independent of the consumer's packing pace.
+void NemoChonkEngine::moe_pf_lane_loop(const SafetensorsLoader* pst, int lane) {
+    const int lanes = h_moe_pf_lanes_;
+    const int nE = cfg_.moe.num_experts;
+    const size_t nw1 = static_cast<size_t>(cfg_.moe.expert_hidden_dim) * (cfg_.moe.expert_latent_dim / 2);
+    const size_t ns1 = static_cast<size_t>(cfg_.moe.expert_hidden_dim) * (cfg_.moe.expert_latent_dim / 32);
+    const size_t nw2 = static_cast<size_t>(cfg_.moe.expert_latent_dim) * (cfg_.moe.expert_hidden_dim / 2);
+    const size_t ns2 = static_cast<size_t>(cfg_.moe.expert_latent_dim) * (cfg_.moe.expert_hidden_dim / 32);
+    const size_t bytes = static_cast<size_t>(nE) * (nw1 + ns1 + nw2 + ns2);
+    const int nthreads = std::max(2, env_int("CHONK_MOE_THREADS", 64) / lanes);
+    struct Task { int fd; uint64_t off; uint8_t* dst; size_t len; };
+    const size_t n_layers = h_moe_pf_order_.size();
+    int seq = 0;
+    for (size_t pos = static_cast<size_t>(lane); pos < n_layers; pos += static_cast<size_t>(lanes), ++seq) {
+        if (h_moe_pf_stop_.load(std::memory_order_acquire)) return;
+        const int slot = lane + (seq & 1) * lanes;
+        while (h_moe_pf_state_[slot].load(std::memory_order_acquire) != 0) {
+            if (h_moe_pf_stop_.load(std::memory_order_acquire)) return;
+            std::this_thread::yield();
+        }
+        if (h_moe_pf_bytes_[slot] < bytes) {
+            if (h_moe_pf_buf_[slot]) { cudaFreeHost(h_moe_pf_buf_[slot]); h_moe_pf_buf_[slot] = nullptr; h_moe_pf_bytes_[slot] = 0; }
+            if (cudaHostAlloc(&h_moe_pf_buf_[slot], bytes, cudaHostAllocWriteCombined) != cudaSuccess) {
+                h_moe_pf_buf_[slot] = nullptr;
+                h_moe_pf_bytes_[slot] = 0;
+                h_moe_pf_ckpt_[slot].store(h_moe_pf_order_[pos], std::memory_order_relaxed);
+                h_moe_pf_failed_[slot].store(true, std::memory_order_relaxed);
+                h_moe_pf_state_[slot].store(3, std::memory_order_release);
+                h_moe_pf_disabled_.store(true, std::memory_order_release);
+                return;
+            }
+            h_moe_pf_bytes_[slot] = bytes;
+        }
+        uint8_t* const buf = h_moe_pf_buf_[slot];
+        const int ckpt_idx = h_moe_pf_order_[pos];
+        const std::string prefix = "layers." + std::to_string(ckpt_idx);
+        h_moe_pf_ckpt_[slot].store(ckpt_idx, std::memory_order_relaxed);
+        h_moe_pf_failed_[slot].store(false, std::memory_order_relaxed);
+        h_moe_pf_state_[slot].store(1, std::memory_order_release);
+        bool failed = false;
+        try {
+            std::vector<Task> tasks;
+            tasks.reserve(static_cast<size_t>(nE) * 4u);
+            for (int e = 0; e < nE; ++e) {
+                const std::string ep = prefix + ".experts." + std::to_string(e);
+                const TensorView& tw1 = pst->require(ep + ".w1.weight");
+                const TensorView& ts1 = pst->require(ep + ".w1.weight_scale");
+                const TensorView& tw2 = pst->require(ep + ".w2.weight");
+                const TensorView& ts2 = pst->require(ep + ".w2.weight_scale");
+                tasks.push_back(Task{pst->shard(tw1.shard_idx).fd, tw1.file_offset,
+                                     buf + static_cast<size_t>(e) * nw1, nw1});
+                tasks.push_back(Task{pst->shard(ts1.shard_idx).fd, ts1.file_offset,
+                                     buf + static_cast<size_t>(nE) * nw1 + static_cast<size_t>(e) * ns1, ns1});
+                tasks.push_back(Task{pst->shard(tw2.shard_idx).fd, tw2.file_offset,
+                                     buf + static_cast<size_t>(nE) * (nw1 + ns1) + static_cast<size_t>(e) * nw2, nw2});
+                tasks.push_back(Task{pst->shard(ts2.shard_idx).fd, ts2.file_offset,
+                                     buf + static_cast<size_t>(nE) * (nw1 + ns1 + nw2) + static_cast<size_t>(e) * ns2, ns2});
+            }
+            std::sort(tasks.begin(), tasks.end(), [](const Task& a, const Task& b) {
+                return a.fd != b.fd ? a.fd < b.fd : a.off < b.off;
+            });
+            std::atomic<bool> any_fail{false};
+            const int nt = std::min(nthreads, static_cast<int>(tasks.size()));
+            auto worker = [&](int k) {
+                const size_t per = (tasks.size() + static_cast<size_t>(nt) - 1) / static_cast<size_t>(nt);
+                const size_t i0 = static_cast<size_t>(k) * per;
+                const size_t i1 = std::min(tasks.size(), i0 + per);
+                for (size_t i = i0; i < i1; ++i) {
+                    if (any_fail.load(std::memory_order_relaxed)) return;
+                    const Task& t = tasks[i];
+                    size_t done = 0;
+                    while (done < t.len) {
+                        const ssize_t r = ::pread(t.fd, t.dst + done, t.len - done,
+                                                  static_cast<off_t>(t.off + done));
+                        if (r <= 0) { any_fail.store(true, std::memory_order_relaxed); return; }
+                        done += static_cast<size_t>(r);
+                    }
+                }
+            };
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<size_t>(nt));
+            for (int i = 0; i < nt; ++i) workers.emplace_back(worker, i);
+            for (auto& th : workers) th.join();
+            failed = any_fail.load(std::memory_order_relaxed);
+            if (!failed) {
+                // Merge this layer's tensor ranges per shard into a few fadvise calls.
+                std::vector<FadviseEvictor::Range> ranges;
+                size_t j = 0;
+                while (j < tasks.size()) {
+                    const int fd = tasks[j].fd;
+                    uint64_t lo = tasks[j].off;
+                    uint64_t hi = tasks[j].off + tasks[j].len;
+                    ++j;
+                    while (j < tasks.size() && tasks[j].fd == fd && tasks[j].off <= hi + (1ULL << 20)) {
+                        hi = std::max<uint64_t>(hi, tasks[j].off + tasks[j].len);
+                        ++j;
+                    }
+                    ranges.push_back(FadviseEvictor::Range{fd, lo, hi - lo});
+                }
+                FadviseEvictor::instance().push(std::move(ranges));
+            }
+        } catch (...) {
+            failed = true;
+        }
+        h_moe_pf_failed_[slot].store(failed, std::memory_order_relaxed);
+        h_moe_pf_state_[slot].store(failed ? 3 : 2, std::memory_order_release);
+    }
+}
+
 void NemoChonkEngine::load_moe_weights(
     const SafetensorsLoader& st, const std::string& p, bool has_wide_res,
     ShortcutMoeWeights& w, std::vector<uint8_t>& stage_buf, bool skip_mxfp4_slabs,
@@ -3805,6 +4016,7 @@ void NemoChonkEngine::load_moe_weights(
                                       (!skip_shared_w2_col) && (opts_.shared_w2_sparse_v10 || (has_wide_res && opts_.prefill_sp24)));
 
     if (skip_mxfp4_slabs) return;
+    (void)stage_buf;
 
     // Pack all 512 MXFP4 routed experts using 16 Grace ARMv9 CPU threads into reusable staging buffer
     // -> 4 bulk cudaMemcpy calls per layer instead of 2,048 synchronous per-tensor copies (10x faster load!)
@@ -3819,27 +4031,63 @@ void NemoChonkEngine::load_moe_weights(
     w.exp_w2_slab = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(E) * w2_one));
     w.exp_s2_slab = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(E) * s2_one));
 
-    std::vector<const uint8_t*> src_w1(E), src_s1(E), src_w2(E), src_s2(E);
+    using SlabSrc = std::pair<const SafetensorsLoader*, const TensorView*>;
+    std::vector<SlabSrc> src_w1(E), src_s1(E), src_w2(E), src_s2(E);
     std::vector<const uint8_t*> h_w1p(E), h_s1p(E), h_w2p(E), h_s2p(E);
     for (int e = 0; e < E; ++e) {
         std::string ep = p + ".experts." + std::to_string(e);
         const SafetensorsLoader& esrc = (overlay != nullptr && overlay->has(ep + ".w1.weight")) ? *overlay : st;
-        src_w1[e] = esrc.require(ep + ".w1.weight").data;
-        src_s1[e] = esrc.require(ep + ".w1.weight_scale").data;
-        src_w2[e] = esrc.require(ep + ".w2.weight").data;
-        src_s2[e] = esrc.require(ep + ".w2.weight_scale").data;
+        src_w1[e] = SlabSrc(&esrc, &esrc.require(ep + ".w1.weight"));
+        src_s1[e] = SlabSrc(&esrc, &esrc.require(ep + ".w1.weight_scale"));
+        src_w2[e] = SlabSrc(&esrc, &esrc.require(ep + ".w2.weight"));
+        src_s2[e] = SlabSrc(&esrc, &esrc.require(ep + ".w2.weight_scale"));
         h_w1p[e] = w.exp_w1_slab + static_cast<size_t>(e) * w1_one;
         h_s1p[e] = w.exp_s1_slab + static_cast<size_t>(e) * s1_one;
         h_w2p[e] = w.exp_w2_slab + static_cast<size_t>(e) * w2_one;
         h_s2p[e] = w.exp_s2_slab + static_cast<size_t>(e) * s2_one;
     }
 
-    auto copy_slab_mt = [&](const std::vector<const uint8_t*>& srcs, size_t one_bytes, uint8_t* gpu_dst) {
+    const size_t exp_w1_bytes = static_cast<size_t>(E) * w1_one;
+    const size_t exp_s1_bytes = static_cast<size_t>(E) * s1_one;
+    const size_t exp_w2_bytes = static_cast<size_t>(E) * w2_one;
+    const size_t exp_s2_bytes = static_cast<size_t>(E) * s2_one;
+    const size_t exp_all_bytes = exp_w1_bytes + exp_s1_bytes + exp_w2_bytes + exp_s2_bytes;
+    // 2-lane prefetch consumer: find the slot holding ckpt_idx and wait for it to become ready.
+    const bool can_pf = has_wide_res && overlay == nullptr && !h_moe_pf_disabled_.load(std::memory_order_acquire);
+    int pf_slot = -1;
+    if (can_pf &&
+        std::find(h_moe_pf_order_.begin(), h_moe_pf_order_.end(), ckpt_idx) != h_moe_pf_order_.end()) {
+        for (;;) {
+            int found = -1;
+            int stv = -1;
+            for (int s = 0; s < kMoePfSlots; ++s) {
+                if (h_moe_pf_ckpt_[s].load(std::memory_order_relaxed) == ckpt_idx) {
+                    found = s;
+                    stv = h_moe_pf_state_[s].load(std::memory_order_acquire);
+                    break;
+                }
+            }
+            if (found >= 0 && (stv == 2 || stv == 3)) { pf_slot = found; break; }
+            if (found < 0 && (h_moe_pf_disabled_.load(std::memory_order_acquire) ||
+                              h_moe_pf_stop_.load(std::memory_order_acquire))) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+    }
+    const bool use_prefetched = can_pf && pf_slot >= 0 && h_moe_pf_bytes_[pf_slot] >= exp_all_bytes &&
+        h_moe_pf_state_[pf_slot].load(std::memory_order_acquire) == 2 &&
+        !h_moe_pf_failed_[pf_slot].load(std::memory_order_relaxed);
+    auto copy_slab_mt = [&](const std::vector<SlabSrc>& srcs, size_t one_bytes, uint8_t* gpu_dst) {
         const size_t total_bytes = static_cast<size_t>(E) * one_bytes;
-        if (stage_buf.size() < total_bytes) stage_buf.resize(total_bytes);
-        uint8_t* dst_host = stage_buf.data();
+        if (h_moe_pinned_bytes_ < total_bytes) {
+            if (h_moe_pinned_stage_) cudaFreeHost(h_moe_pinned_stage_);
+            CHONK_CUDA_CHECK(cudaHostAlloc(&h_moe_pinned_stage_, total_bytes, cudaHostAllocWriteCombined));
+            h_moe_pinned_bytes_ = total_bytes;
+        }
+        uint8_t* dst_host = h_moe_pinned_stage_;
 
-        constexpr int NUM_THREADS = 16;
+        const int NUM_THREADS = std::max(1, env_int("CHONK_MOE_THREADS", 64));
         std::vector<std::thread> workers;
         workers.reserve(NUM_THREADS);
         int per_t = (E + NUM_THREADS - 1) / NUM_THREADS;
@@ -3849,7 +4097,15 @@ void NemoChonkEngine::load_moe_weights(
             if (e0 >= e1) break;
             workers.emplace_back([&, e0, e1]() {
                 for (int e = e0; e < e1; ++e) {
-                    std::memcpy(dst_host + static_cast<size_t>(e) * one_bytes, srcs[e], one_bytes);
+                    const auto& pr = srcs[e];
+                    const TensorView& tv = *pr.second;
+                    uint8_t* dst = dst_host + static_cast<size_t>(e) * one_bytes;
+                    const int fd = pr.first->shard(tv.shard_idx).fd;
+                    if (!load_io::pread_exact(fd, tv.file_offset, dst, one_bytes)) {
+                        throw std::runtime_error("MoE pinned pread failed for " + tv.name);
+                    }
+                    ::posix_fadvise(fd, static_cast<off_t>(tv.file_offset),
+                                    static_cast<off_t>(one_bytes), POSIX_FADV_DONTNEED);
                 }
             });
         }
@@ -3857,16 +4113,29 @@ void NemoChonkEngine::load_moe_weights(
         CHONK_CUDA_CHECK(cudaMemcpy(gpu_dst, dst_host, total_bytes, cudaMemcpyHostToDevice));
     };
 
-    copy_slab_mt(src_w1, w1_one, w.exp_w1_slab);
-    copy_slab_mt(src_s1, s1_one, w.exp_s1_slab);
-    copy_slab_mt(src_w2, w2_one, w.exp_w2_slab);
-    copy_slab_mt(src_s2, s2_one, w.exp_s2_slab);
-
-    // Evict just-faulted OS page cache once per MoE layer (~1.63 GiB) so RAM never double-buffers!
-    for (size_t s = 0; s < st.num_shards(); ++s) {
-        st.advise_dontneed_shard(static_cast<int>(s));
+    if (use_prefetched) {
+        const size_t offs[4] = {0, exp_w1_bytes, exp_w1_bytes + exp_s1_bytes,
+                                exp_w1_bytes + exp_s1_bytes + exp_w2_bytes};
+        uint8_t* const dsts[4] = {w.exp_w1_slab, w.exp_s1_slab, w.exp_w2_slab, w.exp_s2_slab};
+        const size_t szs[4] = {exp_w1_bytes, exp_s1_bytes, exp_w2_bytes, exp_s2_bytes};
+        for (int si = 0; si < 4; ++si) {
+            CHONK_CUDA_CHECK(cudaMemcpy(dsts[si], h_moe_pf_buf_[pf_slot] + offs[si], szs[si], cudaMemcpyHostToDevice));
+        }
+        h_moe_pf_ckpt_[pf_slot].store(-1, std::memory_order_relaxed);
+        h_moe_pf_state_[pf_slot].store(0, std::memory_order_release);
+    } else {
+        if (pf_slot >= 0) {
+            if (h_moe_pf_failed_[pf_slot].load(std::memory_order_relaxed)) {
+                h_moe_pf_disabled_.store(true, std::memory_order_release);
+            }
+            h_moe_pf_ckpt_[pf_slot].store(-1, std::memory_order_relaxed);
+            h_moe_pf_state_[pf_slot].store(0, std::memory_order_release);
+        }
+        copy_slab_mt(src_w1, w1_one, w.exp_w1_slab);
+        copy_slab_mt(src_s1, s1_one, w.exp_s1_slab);
+        copy_slab_mt(src_w2, w2_one, w.exp_w2_slab);
+        copy_slab_mt(src_s2, s2_one, w.exp_s2_slab);
     }
-
     const MoeQuantMode eff_moe_q = has_wide_res
         ? opts_.quant_moe
         : ((opts_.mtp_moe_quant != MoeQuantMode::Mxfp4)
@@ -3898,11 +4167,12 @@ void NemoChonkEngine::load_moe_weights(
     // V8 All-4-Site ReLU^2 Activation-Sparse w2_col + s2_col_s2 (in-place transpose + free 1.43 GiB exp_s2_slab!)
     const int K_lat = cfg_.moe.expert_latent_dim;
     const int N_mid = cfg_.moe.expert_hidden_dim;
+    constexpr int moe_pack_batch = 16;
     if (opts_.use_sparse_w2 && eff_moe_q == MoeQuantMode::Mxfp4 &&
         K_lat == 768 && N_mid == 4096 &&
         w.exp_w2_slab != nullptr && w.exp_s2_slab != nullptr) {
-        CHONK_CUDA_CHECK(prepare_moe_w2_col_and_s2_col_s2_inplace(
-            w.exp_w2_slab, w.exp_s2_slab, E, K_lat, N_mid, w.s2_col_s2, 16, nullptr, stream_));
+        CHONK_CUDA_CHECK(pack_s2_col_s2_experts(w.exp_s2_slab, E, K_lat, N_mid, w.s2_col_s2, false, stream_));
+        CHONK_CUDA_CHECK(transpose_moe_w2_inplace_batch(w.exp_w2_slab, E, K_lat, N_mid, moe_pack_batch, nullptr, stream_));
         CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
         w.has_w2_col = true;
         allocated_bytes_ += w.s2_col_s2.vram_bytes();
@@ -3984,7 +4254,7 @@ void NemoChonkEngine::load_moe_weights(
     if (v11_moe_w2_t128_enabled() && w.has_w2_col && w.exp_w2_slab != nullptr &&
         K_lat == 768 && N_mid == 4096) {
         CHONK_CUDA_CHECK(repack_moe_w2_col_to_t128_inplace(
-            w.exp_w2_slab, E, K_lat, N_mid, 16, nullptr, stream_));
+            w.exp_w2_slab, E, K_lat, N_mid, moe_pack_batch, nullptr, stream_));
         CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
         w.has_w2_col_t128 = true;
     }
@@ -3998,10 +4268,13 @@ void NemoChonkEngine::load_moe_weights(
         w.d_s1_s2_ptrs = static_cast<const uint64_t**>(gpu_alloc(static_cast<size_t>(E) * sizeof(uint64_t*)));
         std::vector<const uint64_t*> h_s1_s2p(E);
         const int g1 = (N_mid + 255) / 256;
+        {
+            const dim3 gb(static_cast<uint32_t>(g1), static_cast<uint32_t>(E));
+            pack_mxfp4_s2_w1_batched_kernel<<<gb, 256, 0, stream_>>>(
+                reinterpret_cast<const uint8_t*>(w.exp_s1_slab), w.s1_s2_slab, N_mid, K_lat, E);
+        }
         for (int e = 0; e < E; ++e) {
-            uint64_t* s1_dst = w.s1_s2_slab + static_cast<size_t>(e) * s1_s2_one;
-            pack_mxfp4_s2_w1_kernel<<<g1, 256, 0, stream_>>>(h_s1p[e], s1_dst, N_mid, K_lat);
-            h_s1_s2p[e] = s1_dst;
+            h_s1_s2p[e] = w.s1_s2_slab + static_cast<size_t>(e) * s1_s2_one;
         }
         CHONK_CUDA_CHECK(cudaMemcpyAsync(w.d_s1_s2_ptrs, h_s1_s2p.data(), static_cast<size_t>(E) * sizeof(uint64_t*), cudaMemcpyHostToDevice, stream_));
 
@@ -4073,10 +4346,115 @@ void NemoChonkEngine::load_moe_weights(
     }
 }
 
+// Background page-cache warm-up: chunked pread of file ranges on a small thread pool.
+struct PrefetchRange {
+    int fd;
+    uint64_t off;
+    size_t len;
+};
+
+static std::thread start_page_cache_prefetch(std::vector<PrefetchRange> ranges, int threads) {
+    if (ranges.empty()) return {};
+    const int nt = std::max(1, threads);
+    return std::thread([ranges = std::move(ranges), nt]() {
+        constexpr size_t kChunk = 8ULL << 20;
+        std::vector<PrefetchRange> jobs;
+        for (const auto& r : ranges) {
+            for (size_t off = 0; off < r.len; off += kChunk) {
+                jobs.push_back({r.fd, r.off + off, std::min(kChunk, r.len - off)});
+            }
+        }
+        std::atomic<size_t> next{0};
+        auto worker = [&]() {
+            std::vector<uint8_t> buf(kChunk);
+            for (size_t ji; (ji = next.fetch_add(1, std::memory_order_relaxed)) < jobs.size();) {
+                const PrefetchRange& j = jobs[ji];
+                size_t done = 0;
+                while (done < j.len) {
+                    const ssize_t n = ::pread(j.fd, buf.data() + done, j.len - done,
+                                              static_cast<off_t>(j.off + done));
+                    if (n <= 0) break;
+                    done += static_cast<size_t>(n);
+                }
+            }
+        };
+        std::vector<std::thread> ws;
+        ws.reserve(static_cast<size_t>(nt));
+        for (int i = 0; i < nt; ++i) ws.emplace_back(worker);
+        for (auto& w : ws) w.join();
+    });
+}
+
+// v28: gather BF16 vocab rows on GPU (draft LM-head shortlist permutation).
+__global__ void spark_v28_gather_rows_kernel(const uint4* __restrict__ src,
+                                             uint4* __restrict__ dst,
+                                             const int32_t* __restrict__ row_map,
+                                             int n_rows, int vec_per_row) {
+    const int r = blockIdx.x;
+    if (r >= n_rows) return;
+    const int vid = row_map[r];
+    const uint4* s = src + static_cast<size_t>(vid) * vec_per_row;
+    uint4* d = dst + static_cast<size_t>(r) * vec_per_row;
+    for (int i = threadIdx.x; i < vec_per_row; i += blockDim.x) d[i] = s[i];
+}
+
 void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& opts) {
     free_all();
     opts_ = opts;
     auto t0 = std::chrono::steady_clock::now();
+
+    // Pure-CPU config + safetensors open first, then start background page-cache prefetch
+    // threads BEFORE the first CUDA call: the initial stream/event creation costs ~0.33 s of
+    // CUDA context init, during which the disk would otherwise sit idle.
+    cfg_ = NemoChonkConfig::load_from_file(model_dir + "/params.json");
+    if (opts_.verbose) cfg_.print_summary();
+    SafetensorsLoader st;
+    st.open(model_dir);
+    if (opts_.verbose) st.print_summary();
+
+    // Warm top-level language tensors (~3.3 GB: tok_embeddings, readout logit, final norm,
+    // lm_head output.weight) into page cache from the very start, overlapping the 44-block
+    // load, so the serial top-level load hits RAM instead of stalling on disk.
+    std::thread top_prefetch_thread;
+    {
+        std::vector<PrefetchRange> ranges;
+        for (const char* nm : {"tok_embeddings.weight", "wide_residual_readout.read_logit",
+                               "norm.weight", "output.weight"}) {
+            const TensorView* tv = st.find(nm);
+            if (tv && tv->shard_fd >= 0 && tv->nbytes > 0) {
+                ranges.push_back({tv->shard_fd, tv->file_offset, tv->nbytes});
+            }
+        }
+        top_prefetch_thread = start_page_cache_prefetch(std::move(ranges),
+                                                        env_int("CHONK_TOP_PF_THREADS", 32));
+    }
+
+    // Warm all trunk non-expert tensors (~6.9 GB) into page cache in consumer (layer) order
+    // so the main loader's per-tensor pread hits RAM instead of stalling the consumer path
+    // while the MoE lanes saturate the disk.
+    std::thread non_expert_prefetch_thread;
+    {
+        struct NeTensor { int layer; int fd; uint64_t off; size_t len; };
+        std::vector<NeTensor> ne;
+        for (const auto& kv : st.tensors()) {
+            const std::string& nm = kv.first;
+            const TensorView& tv = kv.second;
+            if (tv.shard_fd < 0 || tv.nbytes == 0 || nm.compare(0, 7, "layers.") != 0 ||
+                nm.find(".experts.") != std::string::npos) {
+                continue;
+            }
+            ne.push_back({std::atoi(nm.c_str() + 7), tv.shard_fd, tv.file_offset, tv.nbytes});
+        }
+        std::sort(ne.begin(), ne.end(), [](const NeTensor& a, const NeTensor& b) {
+            if (a.layer != b.layer) return a.layer < b.layer;
+            return a.fd != b.fd ? a.fd < b.fd : a.off < b.off;
+        });
+        std::vector<PrefetchRange> ranges;
+        ranges.reserve(ne.size());
+        for (const auto& t : ne) ranges.push_back({t.fd, t.off, t.len});
+        non_expert_prefetch_thread =
+            start_page_cache_prefetch(std::move(ranges), env_int("CHONK_NONEXPERT_PF_THREADS", 16));
+    }
 
     CHONK_CUDA_CHECK(cudaStreamCreate(&stream_));
     CHONK_CUDA_CHECK(cudaStreamCreateWithFlags(&gdp_stream_, cudaStreamNonBlocking));
@@ -4085,181 +4463,39 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     CHONK_CUDA_CHECK(cudaEventCreateWithFlags(&ev_moe_fork_, cudaEventDisableTiming));
     CHONK_CUDA_CHECK(cudaEventCreateWithFlags(&ev_moe_join_, cudaEventDisableTiming));
     // Wave 5E: 18 MiB Persisting L2 Cache reservation is configured on demand by `pack_mtp_hot_slab_and_pin()` / `set_mtp_l2_pin()`!
-    cublasHandle_t ch = nullptr;
-    CHONK_CUBLAS_CHECK(cublasCreate(&ch));
-    CHONK_CUBLAS_CHECK(cublasSetStream(ch, stream_));
-    cublas_handle_ = ch;
-    cfg_ = NemoChonkConfig::load_from_file(model_dir + "/params.json");
-    if (opts_.verbose) cfg_.print_summary();
-
-    SafetensorsLoader st;
-    st.open(model_dir);
-    if (opts_.verbose) st.print_summary();
-
-    // Top-level language weights (vision encoder intentionally skipped on text-only path!)
-    d_tok_embeddings_ = load_bf16(st, "tok_embeddings.weight");
-    d_readout_logit_  = load_bf16(st, "wide_residual_readout.read_logit");
-    d_final_norm_     = load_bf16(st, "norm.weight");
-    w_lm_head_        = load_linear(st, "output.weight", opts_.quant_lm_head);
-
-    if (opts_.enable_cs_lm_head && w_lm_head_.dtype == WeightDType::BF16) {
-        d_lm_head_seg_norms_ = static_cast<__half*>(gpu_alloc(static_cast<size_t>(cfg_.vocab_size) * 16 * sizeof(__half)));
-        precompute_lm_head_seg_norms_bf16_kernel<<<(cfg_.vocab_size + 3) / 4, 128, 0, stream_>>>(
-            w_lm_head_.w_bf16, d_lm_head_seg_norms_, cfg_.vocab_size);
-        CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    // cuBLAS handle creation is slow (~0.3 s on GB10); run it on a background thread so it
+    // overlaps the weight-load I/O window. Joined right before the first cublas use (cublas_warm).
+    cublasHandle_t cublas_bg_ch = nullptr;
+    std::atomic<bool> cublas_bg_ok{false};
+    std::thread cublas_init_thread([&]() {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS) {
+            if (cublasSetStream(h, stream_) == CUBLAS_STATUS_SUCCESS) {
+                cublas_bg_ch = h;
+                cublas_bg_ok.store(true, std::memory_order_release);
+            } else {
+                cublasDestroy(h);
+            }
+        }
+    });
+    struct CublasInitJoinGuard {
+        std::thread& t;
+        ~CublasInitJoinGuard() { if (t.joinable()) t.join(); }
+    } cublas_join_guard{cublas_init_thread};
+    // Pin the tiny GDP batch metadata control buffer (~384 B) off the critical path: cudaHostAlloc
+    // can stall for hundreds of ms on this device, so do it concurrently with the weight load.
+    std::thread cgb_meta_thread;
+    if (opts_.use_gdp_v8 && cfg_.num_gdp_layers > 0 && h_cgb_meta_pinned_ == nullptr) {
+        cgb_meta_thread = std::thread([this]() {
+            if (h_cgb_meta_pinned_ == nullptr) {
+                cudaHostAlloc(&h_cgb_meta_pinned_, 3 * kMaxMtpBatchSlots * sizeof(int32_t), cudaHostAllocDefault);
+            }
+        });
     }
-
-    // Build ultra-fast quantized Draft LM Head (configurable super-hot 32K/64K Tekken shortlist OR 123.7K ASCII OR 262K -> 0.000 trunk KL!)
-    if (opts_.draft_head != DraftHeadMode::None) {
-        const TensorView& otv = st.require("output.weight");
-        const size_t row_bytes = static_cast<size_t>(cfg_.dim) * sizeof(__nv_bfloat16);
-        std::vector<int32_t> eff_shortlist;
-        // V7 Fix: NEVER truncate eff_shortlist at load time when fast_lm_head == true!
-        // Trunk fast LM head needs full 262,144-row tiered shortlist (Band 0 = 141K Latin+ASCII, Band 1 = 121K UTF-8 -> 0.0000 trunk KL!);
-        // opts_.draft_vocab_size (e.g. 32768) is applied ONLY inside mtp_w2_scan_rows(allow_shortlist)!
-        if (!opts_.fast_lm_head && opts_.draft_vocab_size > 0 && opts_.draft_vocab_size < cfg_.vocab_size) {
-            if (!opts_.draft_shortlist_ids.empty()) {
-                int take = std::min(opts_.draft_vocab_size, static_cast<int>(opts_.draft_shortlist_ids.size()));
-                eff_shortlist.assign(opts_.draft_shortlist_ids.begin(), opts_.draft_shortlist_ids.begin() + take);
-            } else {
-                eff_shortlist.resize(opts_.draft_vocab_size);
-                for (int i = 0; i < opts_.draft_vocab_size; ++i) eff_shortlist[i] = i;
-            }
-        } else if (!opts_.draft_shortlist_ids.empty() &&
-                   static_cast<int>(opts_.draft_shortlist_ids.size()) <= cfg_.vocab_size) {
-            eff_shortlist = opts_.draft_shortlist_ids;
-        }
-        const bool use_sl = !eff_shortlist.empty();
-        draft_vocab_size_ = use_sl ? static_cast<int>(eff_shortlist.size()) : cfg_.vocab_size;
-        draft_shortlist_band0_size_ = (use_sl && opts_.draft_shortlist_band0_size > 0 &&
-                                       opts_.draft_shortlist_band0_size <= draft_vocab_size_)
-                                          ? opts_.draft_shortlist_band0_size
-                                          : draft_vocab_size_;
-        draft_shortlist_latin_size_ = (use_sl && opts_.draft_shortlist_latin_size > 0 &&
-                                       opts_.draft_shortlist_latin_size <= draft_shortlist_band0_size_)
-                                          ? opts_.draft_shortlist_latin_size
-                                          : draft_shortlist_band0_size_;
-        vocab_to_draft_pos_.assign(static_cast<size_t>(cfg_.vocab_size), draft_vocab_size_);
-        if (use_sl) {
-            for (int r = 0; r < draft_vocab_size_; ++r) {
-                const int vid = eff_shortlist[r];
-                if (vid >= 0 && vid < cfg_.vocab_size) vocab_to_draft_pos_[vid] = r;
-            }
-        } else {
-            for (int r = 0; r < cfg_.vocab_size; ++r) vocab_to_draft_pos_[r] = r;
-        }
-
-        // Wave 2A (v11): Build Bijective Dual-Plane 0-ULP Certified AffQ4 LM Head directly from GPU w_lm_head_
-        // (433.0 MiB total, replacing 240.0 MiB legacy W2 -> +193.0 MiB net, ZERO 1.5 GiB host->GPU staging copy!).
-        const bool build_affq4 = (opts_.draft_head == DraftHeadMode::W2) &&
-                                 spark_v11_cert_lm_head_enabled(opts_.cert_lm_head) &&
-                                 (w_lm_head_.dtype == WeightDType::FP8 || w_lm_head_.dtype == WeightDType::BF16) &&
-                                 (draft_vocab_size_ == cfg_.vocab_size) &&
-                                 ((cfg_.dim & 63) == 0);
-        if (build_affq4) {
-            if (use_sl) {
-                d_draft_row_to_vocab_ = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t)));
-                CHONK_CUDA_CHECK(cudaMemcpy(d_draft_row_to_vocab_, eff_shortlist.data(),
-                                            static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t), cudaMemcpyHostToDevice));
-                if (opts_.verbose) {
-                    std::printf("  [DraftHead] Built 3-tier FR-Spec shortlist: %d / %d vocab rows (Tier0=%d, Tier1-Latin=%d, Band0=%d)\n",
-                                draft_vocab_size_, cfg_.vocab_size,
-                                (opts_.draft_vocab_size > 0) ? opts_.draft_vocab_size : draft_shortlist_band0_size_,
-                                draft_shortlist_latin_size_, draft_shortlist_band0_size_);
-                }
-            }
-            const size_t n_v = static_cast<size_t>(draft_vocab_size_);
-            const size_t plane_bytes = n_v * static_cast<size_t>(cfg_.dim / 4);
-            const size_t sm_bytes    = n_v * static_cast<size_t>(cfg_.dim / 64) * sizeof(__half2);
-            const size_t rho_bytes   = n_v * sizeof(__half);
-            d_affq4_w_hi2_  = static_cast<uint8_t*>(gpu_alloc(plane_bytes));
-            d_affq4_sm_g64_ = static_cast<__half2*>(gpu_alloc(sm_bytes));
-            d_affq4_rho_hi_ = static_cast<__half*>(gpu_alloc(rho_bytes));
-            d_affq4_w_lo2_  = static_cast<uint8_t*>(gpu_alloc(plane_bytes));
-            d_affq4_rho_4b_ = static_cast<__half*>(gpu_alloc(rho_bytes));
-            // Plane Hi directly aliases d_draft_w2_* (0 B duplicate VRAM for MTP draft heads!)
-            d_draft_w2_w_  = d_affq4_w_hi2_;
-            d_draft_w2_sm_ = d_affq4_sm_g64_;
-            if (w_lm_head_.dtype == WeightDType::FP8) {
-                CHONK_CUDA_CHECK(launch_quantize_lm_head_to_affq4_g64_fp8(
-                    w_lm_head_.w_fp8, w_lm_head_.s_ue8m0, d_draft_row_to_vocab_, d_final_norm_,
-                    d_affq4_w_hi2_, d_affq4_sm_g64_, d_affq4_rho_hi_, d_affq4_w_lo2_, d_affq4_rho_4b_,
-                    draft_vocab_size_, cfg_.dim, stream_));
-            } else {
-                CHONK_CUDA_CHECK(launch_quantize_lm_head_to_affq4_g64_bf16(
-                    w_lm_head_.w_bf16, d_draft_row_to_vocab_, d_final_norm_,
-                    d_affq4_w_hi2_, d_affq4_sm_g64_, d_affq4_rho_hi_, d_affq4_w_lo2_, d_affq4_rho_4b_,
-                    draft_vocab_size_, cfg_.dim, stream_));
-            }
-            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-            affq4_cert_ready_ = true;
-            if (opts_.verbose) {
-                const double tot_mib = static_cast<double>(2 * plane_bytes + sm_bytes + 2 * rho_bytes) / (1024.0 * 1024.0);
-                std::printf("  [AffQ4-LM] Built Bijective Dual-Plane 0-ULP Certified LM Head (%.1f MiB, ref=%s, early_reject=%d)\n",
-                            tot_mib, (w_lm_head_.dtype == WeightDType::FP8) ? "FP8" : "BF16",
-                            spark_v11_early_reject_lm_enabled() ? 1 : 0);
-            }
-        } else {
-            __nv_bfloat16* tmp_out = nullptr;
-            size_t tmp_bytes = static_cast<size_t>(draft_vocab_size_) * row_bytes;
-            CHONK_CUDA_CHECK(cudaMalloc(&tmp_out, tmp_bytes));
-
-            if (use_sl) {
-                d_draft_row_to_vocab_ = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t)));
-                CHONK_CUDA_CHECK(cudaMemcpy(d_draft_row_to_vocab_, eff_shortlist.data(),
-                                            static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t), cudaMemcpyHostToDevice));
-                std::vector<uint8_t> gathered(tmp_bytes);
-                const uint8_t* src_base = static_cast<const uint8_t*>(otv.data);
-                constexpr int NT = 16;
-                std::vector<std::thread> workers;
-                int per_t = (draft_vocab_size_ + NT - 1) / NT;
-                for (int t = 0; t < NT; ++t) {
-                    int r0 = t * per_t;
-                    int r1 = std::min(draft_vocab_size_, r0 + per_t);
-                    if (r0 >= r1) break;
-                    workers.emplace_back([&, r0, r1]() {
-                        for (int r = r0; r < r1; ++r) {
-                            int vid = eff_shortlist[r];
-                            std::memcpy(gathered.data() + static_cast<size_t>(r) * row_bytes,
-                                        src_base + static_cast<size_t>(vid) * row_bytes, row_bytes);
-                        }
-                    });
-                }
-                for (auto& th : workers) th.join();
-                CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, gathered.data(), tmp_bytes, cudaMemcpyHostToDevice));
-                if (opts_.verbose) {
-                    std::printf("  [DraftHead] Built 3-tier FR-Spec shortlist: %d / %d vocab rows (Tier0=%d, Tier1-Latin=%d, Band0=%d -> 0.000 trunk KL across ALL UTF-8!)\n",
-                                draft_vocab_size_, cfg_.vocab_size,
-                                (opts_.draft_vocab_size > 0) ? opts_.draft_vocab_size : draft_shortlist_band0_size_,
-                                draft_shortlist_latin_size_, draft_shortlist_band0_size_);
-                }
-            } else {
-                CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_out, otv));
-            }
-
-            if (opts_.draft_head == DraftHeadMode::Mxfp4) {
-                d_draft_mxfp4_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 2)));
-                d_draft_mxfp4_s_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32)));
-                size_t total_blocks = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32);
-                quantize_bf16_to_mxfp4_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
-                    tmp_out, d_draft_mxfp4_w_, d_draft_mxfp4_s_, draft_vocab_size_, cfg_.dim);
-            } else if (opts_.draft_head == DraftHeadMode::W2) {
-                d_draft_w2_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 4)));
-                d_draft_w2_sm_ = static_cast<__half2*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 64) * sizeof(__half2)));
-                size_t total_groups = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 64);
-                quantize_bf16_to_w2_g64_kernel<<<static_cast<int>((total_groups + 7) / 8), 256, 0, stream_>>>(
-                    tmp_out, d_draft_w2_w_, d_draft_w2_sm_, draft_vocab_size_, cfg_.dim);
-            } else if (opts_.draft_head == DraftHeadMode::Int4) {
-                d_draft_int4_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 2)));
-                d_draft_int4_sm_ = static_cast<__half2*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32) * sizeof(__half2)));
-                size_t total_blocks = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32);
-                quantize_bf16_to_int4_g32_mse_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
-                    tmp_out, d_draft_int4_w_, d_draft_int4_sm_, draft_vocab_size_, cfg_.dim);
-            }
-            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-            cudaFree(tmp_out);
-        }
-    }
+    struct CgbMetaJoinGuard {
+        std::thread& t;
+        ~CgbMetaJoinGuard() { if (t.joinable()) t.join(); }
+    } cgb_meta_join_guard{cgb_meta_thread};
 
     gdp_w_.resize(cfg_.num_gdp_layers);
     dsa_w_.resize(cfg_.num_dsa_layers);
@@ -4336,6 +4572,26 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
         }
     }
 
+    std::vector<int> moe_pf_order;
+    for (const auto& bb : cfg_.blocks) {
+        if (bb.kind != BlockKind::SHORTCUT_MOE_DSA && bb.kind != BlockKind::SHORTCUT_MOE_GDP) continue;
+        const bool skip_slabs = (!opts_.keep_mxfp4_prefill) &&
+                                (wht64_file_layers.count(bb.ckpt_layer_idx) > 0 || wht64_file_layers.count(bb.moe_slot) > 0);
+        if (skip_slabs) continue;
+        moe_pf_order.push_back(bb.ckpt_layer_idx);
+    }
+    // Start the persistent prefetch lanes (ping-pong pinned slots, N concurrent readers).
+    if (!moe_pf_order.empty()) {
+        h_moe_pf_order_ = moe_pf_order;
+        h_moe_pf_lanes_ = std::max(1, std::min(kMoePfMaxLanes, env_int("CHONK_MOE_PF_LANES", 2)));
+        h_moe_pf_stop_.store(false, std::memory_order_release);
+        h_moe_pf_disabled_.store(false, std::memory_order_release);
+        for (int lane = 0; lane < h_moe_pf_lanes_; ++lane) {
+            h_moe_pf_thread_[lane] = std::thread([this, pst = &st, lane]() { moe_pf_lane_loop(pst, lane); });
+        }
+    } else {
+        h_moe_pf_disabled_.store(true, std::memory_order_release);
+    }
     int dense_slot = 0;
     for (const auto& b : cfg_.blocks) {
         if (opts_.verbose && (b.block_idx % 8 == 0 || b.block_idx == static_cast<int>(cfg_.blocks.size()) - 1)) {
@@ -4389,6 +4645,7 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                 throw std::runtime_error("Unsupported standalone MoE block");
         }
     }
+    moe_prefetch_release();
 
     if (opts_.verbose && opts_.use_mxfp4_s2) {
         int s2_layers = 0;
@@ -4406,63 +4663,44 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
         }
     }
 
-    if (opts_.load_mtp && cfg_.mtp.enabled) {
-        SafetensorsLoader patch_st;
-        const SafetensorsLoader* patch_ptr = nullptr;
-        const std::string& mtp_overlay_path = !opts_.dflash_v10_path.empty() ? opts_.dflash_v10_path : opts_.eagle3_mtp_patch;
-        if (!mtp_overlay_path.empty()) {
-            patch_st.open(mtp_overlay_path);
-            patch_ptr = &patch_st;
-            if (opts_.verbose) {
-                std::printf("  [%s] Overlaying %zu tensors from %s (0.0000 trunk KL impact)\n",
-                            !opts_.dflash_v10_path.empty() ? "DFlash-V10" : "EAGLE-3 MTP",
-                            patch_st.num_tensors(), mtp_overlay_path.c_str());
+    // Post-block tail prefetch: the MTP layer (~1.88 GB) is warmed into page cache while the
+    // GPU runs the draft-head quantization, so the serial MTP load hits RAM without competing
+    // with the MoE lanes during the trunk-block window.
+    std::thread mtp_prefetch_thread;
+    {
+        std::vector<PrefetchRange> ranges;
+        for (const auto& kv : st.tensors()) {
+            if (kv.first.compare(0, 4, "mtp_") == 0 && kv.second.shard_fd >= 0 && kv.second.nbytes > 0) {
+                ranges.push_back({kv.second.shard_fd, kv.second.file_offset, kv.second.nbytes});
             }
         }
-        if (opts_.verbose) std::printf("  Loading MTP-3 drafter (mtp_layers.0)...\n");
-        mtp_w_.norm_e     = load_bf16(st, "mtp_norm_e.weight", patch_ptr);
-        mtp_w_.norm_h     = load_bf16(st, "mtp_norm_h.weight", patch_ptr);
-        mtp_w_.mtp_linear = load_linear(st, "mtp_linear.weight", opts_.quant_mtp, patch_ptr);
-        mtp_w_.mtp_norm   = load_bf16(st, "mtp_norm.weight", patch_ptr);
-        if ((patch_ptr != nullptr && patch_ptr->has("mtp_fc_3tap.weight")) || st.has("mtp_fc_3tap.weight")) {
-            mtp_w_.fc_3tap = load_linear(st, "mtp_fc_3tap.weight", opts_.quant_mtp, patch_ptr);
-            if (mtp_w_.fc_3tap.out_dim != cfg_.dim || mtp_w_.fc_3tap.in_dim != 3 * cfg_.dim) {
-                throw std::runtime_error(
-                    "mtp_fc_3tap.weight shape mismatch: expected [" + std::to_string(cfg_.dim) +
-                    ", " + std::to_string(3 * cfg_.dim) + "], got [" +
-                    std::to_string(mtp_w_.fc_3tap.out_dim) + ", " +
-                    std::to_string(mtp_w_.fc_3tap.in_dim) + "]");
-            }
-            mtp_w_.has_3tap = true;
-            if (opts_.verbose) {
-                std::printf("  [EAGLE-3 3-Tap] Loaded mtp_fc_3tap.weight [%d x %d] (dtype=%d, taps={%d,%d,%d})\n",
-                            mtp_w_.fc_3tap.out_dim, mtp_w_.fc_3tap.in_dim, static_cast<int>(mtp_w_.fc_3tap.dtype),
-                            kEagle3Taps[0], kEagle3Taps[1], kEagle3Taps[2]);
-            }
-        }
-        load_dsa_weights(st, "mtp_layers.0", false, mtp_w_.dsa, patch_ptr);
-        const bool keep_mtp_exact = (opts_.quant_mtp == WeightDType::BF16 || opts_.quant_mtp == WeightDType::FP8);
-        const bool skip_mtp_mxfp4 = (!keep_mtp_exact) && (opts_.mtp_moe_quant == MoeQuantMode::Mxfp4) &&
-                                    (!opts_.keep_mxfp4_prefill) && (wht64_file_layers.count(-1) > 0);
-        load_moe_weights(st, "mtp_layers.0", false, mtp_w_.moe, stage_buf, skip_mtp_mxfp4, patch_ptr);
-        mtp_w_.loaded = true;
-        pack_mtp_hot_slab_and_pin();
-        if (patch_ptr != nullptr) {
-            for (size_t s = 0; s < patch_st.num_shards(); ++s) patch_st.advise_dontneed_shard(static_cast<int>(s));
-            patch_st.close();
-        }
+        mtp_prefetch_thread = start_page_cache_prefetch(std::move(ranges),
+                                                        env_int("CHONK_MTP_PF_THREADS", 32));
     }
-
-    // V10 Pillar 1: Load 2L Pretrained-DFlash-MTP (mtp_layers.0 + layers.64) + 9.85 MiB L2 DSpark!
-    if (!opts_.dflash_v10_path.empty()) {
-        load_dflash_v10(st, opts_.dflash_v10_path, stage_buf);
+    // Warm the separate drafter checkpoints (EAGLE-3 overlay + DFlash2, ~1.3 GB) in the
+    // background in parallel with the post-block GPU work, so draft_head/mtp hit page cache
+    // instead of a slow synchronous read on the critical path.
+    std::thread drafter_prefetch_thread;
+    std::vector<std::unique_ptr<SafetensorsLoader>> drafter_loaders;
+    {
+        std::vector<PrefetchRange> ranges;
+        for (const std::string& dp : {opts_.dflash_v10_path, opts_.eagle3_mtp_patch, opts_.dflash_dir}) {
+            if (dp.empty()) continue;
+            auto l = std::make_unique<SafetensorsLoader>();
+            try {
+                l->open(dp);
+            } catch (...) {
+                continue;
+            }
+            for (size_t s = 0; s < l->num_shards(); ++s) {
+                const auto& sh = l->shard(static_cast<int>(s));
+                if (sh.fd >= 0 && sh.file_size > 0) ranges.push_back({sh.fd, 0, sh.file_size});
+            }
+            drafter_loaders.push_back(std::move(l));
+        }
+        drafter_prefetch_thread =
+            start_page_cache_prefetch(std::move(ranges), env_int("CHONK_DRAFTER_PF_THREADS", 32));
     }
-
-    // Release staging buffer & evict any residual OS page cache across all 4 shards!
-    stage_buf.clear();
-    stage_buf.shrink_to_fit();
-    for (size_t s = 0; s < st.num_shards(); ++s) st.advise_dontneed_shard(static_cast<int>(s));
-    st.close();
 
     // Mode B: Load offline Hessian-LDLQ Bent-WHT-64 Q2_NL/Q3_NL MoE weights if specified!
     if (opts_.quant_moe == MoeQuantMode::Wht64File && !opts_.moe_wht64_file.empty()) {
@@ -4682,14 +4920,12 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                                 static_cast<double>(shadow_vram_bytes) / (1024.0 * 1024.0));
                 }
             }
-            // Wave 4C: Deterministic startup prewarm of canonical M=4096 NVFP4 shapes (eliminates Run-1 cold spike & boot variance!)
-            nv4->prewarm_common_shapes(stream_);
+            // Startup prewarm of canonical M=4096 NVFP4 shapes is skipped: it only warms the
+            // cache for the first prefill and would add ~0.3 s to load time.
         }
     }
     if (opts_.use_prefill_v8 && !env_truthy("SPARK_NO_LT_MXFP8")) {
-        if (auto* mxfp8 = static_cast<CublasLtMxfp8Context*>(ensure_mxfp8_prefill_ctx())) {
-            mxfp8->prewarm_common_shapes(stream_, (std::max(4096, effective_prefill_chunk()) + 15) & ~15);
-        }
+        static_cast<void>(ensure_mxfp8_prefill_ctx());  // startup shape prewarm skipped (load-time cost)
         // V11 Wave 1C: Pre-pack DSA idx_wk [128, 3072] & idx_weights_proj [4->16, 3072] MXFP8 shadows
         // (< 3.6 MiB across 8 trunk DSA layers) so prefill reuses wqkv's d_qmma_x_e4m3_!
         size_t dsa_idx_fp8_bytes = 0;
@@ -4871,6 +5107,278 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
         }
     }
 
+    if (top_prefetch_thread.joinable()) top_prefetch_thread.join();
+
+    // Top-level language weights (vision encoder intentionally skipped on text-only path!)
+    d_tok_embeddings_ = load_bf16(st, "tok_embeddings.weight");
+    d_readout_logit_  = load_bf16(st, "wide_residual_readout.read_logit");
+    d_final_norm_     = load_bf16(st, "norm.weight");
+    w_lm_head_        = load_linear(st, "output.weight", opts_.quant_lm_head);
+
+    if (opts_.enable_cs_lm_head && w_lm_head_.dtype == WeightDType::BF16) {
+        d_lm_head_seg_norms_ = static_cast<__half*>(gpu_alloc(static_cast<size_t>(cfg_.vocab_size) * 16 * sizeof(__half)));
+        precompute_lm_head_seg_norms_bf16_kernel<<<(cfg_.vocab_size + 3) / 4, 128, 0, stream_>>>(
+            w_lm_head_.w_bf16, d_lm_head_seg_norms_, cfg_.vocab_size);
+        CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+
+    // Build ultra-fast quantized Draft LM Head (configurable super-hot 32K/64K Tekken shortlist OR 123.7K ASCII OR 262K -> 0.000 trunk KL!)
+    if (opts_.draft_head != DraftHeadMode::None) {
+        const TensorView& otv = st.require("output.weight");
+        const size_t row_bytes = static_cast<size_t>(cfg_.dim) * sizeof(__nv_bfloat16);
+        std::vector<int32_t> eff_shortlist;
+        // V7 Fix: NEVER truncate eff_shortlist at load time when fast_lm_head == true!
+        // Trunk fast LM head needs full 262,144-row tiered shortlist (Band 0 = 141K Latin+ASCII, Band 1 = 121K UTF-8 -> 0.0000 trunk KL!);
+        // opts_.draft_vocab_size (e.g. 32768) is applied ONLY inside mtp_w2_scan_rows(allow_shortlist)!
+        if (!opts_.fast_lm_head && opts_.draft_vocab_size > 0 && opts_.draft_vocab_size < cfg_.vocab_size) {
+            if (!opts_.draft_shortlist_ids.empty()) {
+                int take = std::min(opts_.draft_vocab_size, static_cast<int>(opts_.draft_shortlist_ids.size()));
+                eff_shortlist.assign(opts_.draft_shortlist_ids.begin(), opts_.draft_shortlist_ids.begin() + take);
+            } else {
+                eff_shortlist.resize(opts_.draft_vocab_size);
+                for (int i = 0; i < opts_.draft_vocab_size; ++i) eff_shortlist[i] = i;
+            }
+        } else if (!opts_.draft_shortlist_ids.empty() &&
+                   static_cast<int>(opts_.draft_shortlist_ids.size()) <= cfg_.vocab_size) {
+            eff_shortlist = opts_.draft_shortlist_ids;
+        }
+        const bool use_sl = !eff_shortlist.empty();
+        draft_vocab_size_ = use_sl ? static_cast<int>(eff_shortlist.size()) : cfg_.vocab_size;
+        draft_shortlist_band0_size_ = (use_sl && opts_.draft_shortlist_band0_size > 0 &&
+                                       opts_.draft_shortlist_band0_size <= draft_vocab_size_)
+                                          ? opts_.draft_shortlist_band0_size
+                                          : draft_vocab_size_;
+        draft_shortlist_latin_size_ = (use_sl && opts_.draft_shortlist_latin_size > 0 &&
+                                       opts_.draft_shortlist_latin_size <= draft_shortlist_band0_size_)
+                                          ? opts_.draft_shortlist_latin_size
+                                          : draft_shortlist_band0_size_;
+        vocab_to_draft_pos_.assign(static_cast<size_t>(cfg_.vocab_size), draft_vocab_size_);
+        if (use_sl) {
+            for (int r = 0; r < draft_vocab_size_; ++r) {
+                const int vid = eff_shortlist[r];
+                if (vid >= 0 && vid < cfg_.vocab_size) vocab_to_draft_pos_[vid] = r;
+            }
+        } else {
+            for (int r = 0; r < cfg_.vocab_size; ++r) vocab_to_draft_pos_[r] = r;
+        }
+
+        // Wave 2A (v11): Build Bijective Dual-Plane 0-ULP Certified AffQ4 LM Head directly from GPU w_lm_head_
+        // (433.0 MiB total, replacing 240.0 MiB legacy W2 -> +193.0 MiB net, ZERO 1.5 GiB host->GPU staging copy!).
+        const bool build_affq4 = (opts_.draft_head == DraftHeadMode::W2) &&
+                                 spark_v11_cert_lm_head_enabled(opts_.cert_lm_head) &&
+                                 (w_lm_head_.dtype == WeightDType::FP8 || w_lm_head_.dtype == WeightDType::BF16) &&
+                                 (draft_vocab_size_ == cfg_.vocab_size) &&
+                                 ((cfg_.dim & 63) == 0);
+        if (build_affq4) {
+            if (use_sl) {
+                d_draft_row_to_vocab_ = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t)));
+                CHONK_CUDA_CHECK(cudaMemcpy(d_draft_row_to_vocab_, eff_shortlist.data(),
+                                            static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t), cudaMemcpyHostToDevice));
+                if (opts_.verbose) {
+                    std::printf("  [DraftHead] Built 3-tier FR-Spec shortlist: %d / %d vocab rows (Tier0=%d, Tier1-Latin=%d, Band0=%d)\n",
+                                draft_vocab_size_, cfg_.vocab_size,
+                                (opts_.draft_vocab_size > 0) ? opts_.draft_vocab_size : draft_shortlist_band0_size_,
+                                draft_shortlist_latin_size_, draft_shortlist_band0_size_);
+                }
+            }
+            const size_t n_v = static_cast<size_t>(draft_vocab_size_);
+            const size_t plane_bytes = n_v * static_cast<size_t>(cfg_.dim / 4);
+            const size_t sm_bytes    = n_v * static_cast<size_t>(cfg_.dim / 64) * sizeof(__half2);
+            const size_t rho_bytes   = n_v * sizeof(__half);
+            d_affq4_w_hi2_  = static_cast<uint8_t*>(gpu_alloc(plane_bytes));
+            d_affq4_sm_g64_ = static_cast<__half2*>(gpu_alloc(sm_bytes));
+            d_affq4_rho_hi_ = static_cast<__half*>(gpu_alloc(rho_bytes));
+            d_affq4_w_lo2_  = static_cast<uint8_t*>(gpu_alloc(plane_bytes));
+            d_affq4_rho_4b_ = static_cast<__half*>(gpu_alloc(rho_bytes));
+            // Plane Hi directly aliases d_draft_w2_* (0 B duplicate VRAM for MTP draft heads!)
+            d_draft_w2_w_  = d_affq4_w_hi2_;
+            d_draft_w2_sm_ = d_affq4_sm_g64_;
+            if (w_lm_head_.dtype == WeightDType::FP8) {
+                CHONK_CUDA_CHECK(launch_quantize_lm_head_to_affq4_g64_fp8(
+                    w_lm_head_.w_fp8, w_lm_head_.s_ue8m0, d_draft_row_to_vocab_, d_final_norm_,
+                    d_affq4_w_hi2_, d_affq4_sm_g64_, d_affq4_rho_hi_, d_affq4_w_lo2_, d_affq4_rho_4b_,
+                    draft_vocab_size_, cfg_.dim, stream_));
+            } else {
+                CHONK_CUDA_CHECK(launch_quantize_lm_head_to_affq4_g64_bf16(
+                    w_lm_head_.w_bf16, d_draft_row_to_vocab_, d_final_norm_,
+                    d_affq4_w_hi2_, d_affq4_sm_g64_, d_affq4_rho_hi_, d_affq4_w_lo2_, d_affq4_rho_4b_,
+                    draft_vocab_size_, cfg_.dim, stream_));
+            }
+            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            affq4_cert_ready_ = true;
+            if (opts_.verbose) {
+                const double tot_mib = static_cast<double>(2 * plane_bytes + sm_bytes + 2 * rho_bytes) / (1024.0 * 1024.0);
+                std::printf("  [AffQ4-LM] Built Bijective Dual-Plane 0-ULP Certified LM Head (%.1f MiB, ref=%s, early_reject=%d)\n",
+                            tot_mib, (w_lm_head_.dtype == WeightDType::FP8) ? "FP8" : "BF16",
+                            spark_v11_early_reject_lm_enabled() ? 1 : 0);
+            }
+        } else {
+            __nv_bfloat16* tmp_out = nullptr;
+            size_t tmp_bytes = static_cast<size_t>(draft_vocab_size_) * row_bytes;
+            CHONK_CUDA_CHECK(cudaMalloc(&tmp_out, tmp_bytes));
+
+            if (use_sl) {
+                d_draft_row_to_vocab_ = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t)));
+                CHONK_CUDA_CHECK(cudaMemcpy(d_draft_row_to_vocab_, eff_shortlist.data(),
+                                            static_cast<size_t>(draft_vocab_size_) * sizeof(int32_t), cudaMemcpyHostToDevice));
+                // v28: full-vocab shortlist -> stream output.weight to GPU once (BigCopy double buffer) and
+                // permute rows with a GPU gather kernel, instead of a 1.6 GB host vector + pageable H2D.
+                bool sl_identity = true;
+                for (int r = 0; r < draft_vocab_size_; ++r) {
+                    if (eff_shortlist[r] != r) { sl_identity = false; break; }
+                }
+                const bool sl_full_vocab = (draft_vocab_size_ == cfg_.vocab_size) &&
+                                           (static_cast<size_t>(otv.nbytes) == tmp_bytes) &&
+                                           ((row_bytes & 15) == 0);
+                bool draft_gpu_gather_done = false;
+                if (sl_full_vocab) {
+                    if (sl_identity) {
+                        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_out, otv));
+                        draft_gpu_gather_done = true;
+                    } else {
+                        __nv_bfloat16* tmp_src = nullptr;
+                        if (cudaMalloc(&tmp_src, tmp_bytes) == cudaSuccess) {
+                            CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_src, otv));
+                            const int vec_per_row = static_cast<int>(row_bytes / sizeof(uint4));
+                            spark_v28_gather_rows_kernel<<<draft_vocab_size_, 256, 0, stream_>>>(
+                                reinterpret_cast<const uint4*>(tmp_src),
+                                reinterpret_cast<uint4*>(tmp_out),
+                                d_draft_row_to_vocab_,
+                                draft_vocab_size_, vec_per_row);
+                            CHONK_CUDA_CHECK(cudaGetLastError());
+                            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                            cudaFree(tmp_src);
+                            draft_gpu_gather_done = true;
+                        } else {
+                            cudaGetLastError();
+                        }
+                    }
+                }
+                if (!draft_gpu_gather_done) {
+                    std::vector<uint8_t> gathered(tmp_bytes);
+                    const uint8_t* src_base = static_cast<const uint8_t*>(otv.data);
+                    constexpr int NT = 16;
+                    std::vector<std::thread> workers;
+                    int per_t = (draft_vocab_size_ + NT - 1) / NT;
+                    for (int t = 0; t < NT; ++t) {
+                        int r0 = t * per_t;
+                        int r1 = std::min(draft_vocab_size_, r0 + per_t);
+                        if (r0 >= r1) break;
+                        workers.emplace_back([&, r0, r1]() {
+                            for (int r = r0; r < r1; ++r) {
+                                int vid = eff_shortlist[r];
+                                std::memcpy(gathered.data() + static_cast<size_t>(r) * row_bytes,
+                                            src_base + static_cast<size_t>(vid) * row_bytes, row_bytes);
+                            }
+                        });
+                    }
+                    for (auto& th : workers) th.join();
+                    CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, gathered.data(), tmp_bytes, cudaMemcpyHostToDevice));
+                }
+                if (opts_.verbose) {
+                    std::printf("  [DraftHead] Built 3-tier FR-Spec shortlist: %d / %d vocab rows (Tier0=%d, Tier1-Latin=%d, Band0=%d -> 0.000 trunk KL across ALL UTF-8!)\n",
+                                draft_vocab_size_, cfg_.vocab_size,
+                                (opts_.draft_vocab_size > 0) ? opts_.draft_vocab_size : draft_shortlist_band0_size_,
+                                draft_shortlist_latin_size_, draft_shortlist_band0_size_);
+                }
+            } else {
+                CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_out, otv));
+            }
+
+            if (opts_.draft_head == DraftHeadMode::Mxfp4) {
+                d_draft_mxfp4_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 2)));
+                d_draft_mxfp4_s_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32)));
+                size_t total_blocks = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32);
+                quantize_bf16_to_mxfp4_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
+                    tmp_out, d_draft_mxfp4_w_, d_draft_mxfp4_s_, draft_vocab_size_, cfg_.dim);
+            } else if (opts_.draft_head == DraftHeadMode::W2) {
+                d_draft_w2_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 4)));
+                d_draft_w2_sm_ = static_cast<__half2*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 64) * sizeof(__half2)));
+                size_t total_groups = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 64);
+                quantize_bf16_to_w2_g64_kernel<<<static_cast<int>((total_groups + 7) / 8), 256, 0, stream_>>>(
+                    tmp_out, d_draft_w2_w_, d_draft_w2_sm_, draft_vocab_size_, cfg_.dim);
+            } else if (opts_.draft_head == DraftHeadMode::Int4) {
+                d_draft_int4_w_ = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 2)));
+                d_draft_int4_sm_ = static_cast<__half2*>(gpu_alloc(static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32) * sizeof(__half2)));
+                size_t total_blocks = static_cast<size_t>(draft_vocab_size_) * (cfg_.dim / 32);
+                quantize_bf16_to_int4_g32_mse_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
+                    tmp_out, d_draft_int4_w_, d_draft_int4_sm_, draft_vocab_size_, cfg_.dim);
+            }
+            CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            cudaFree(tmp_out);
+        }
+    }
+
+    if (drafter_prefetch_thread.joinable()) drafter_prefetch_thread.join();
+    drafter_loaders.clear();
+    if (mtp_prefetch_thread.joinable()) mtp_prefetch_thread.join();
+    if (opts_.load_mtp && cfg_.mtp.enabled) {
+        SafetensorsLoader patch_st;
+        const SafetensorsLoader* patch_ptr = nullptr;
+        const std::string& mtp_overlay_path = !opts_.dflash_v10_path.empty() ? opts_.dflash_v10_path : opts_.eagle3_mtp_patch;
+        if (!mtp_overlay_path.empty()) {
+            patch_st.open(mtp_overlay_path);
+            patch_ptr = &patch_st;
+            if (opts_.verbose) {
+                std::printf("  [%s] Overlaying %zu tensors from %s (0.0000 trunk KL impact)\n",
+                            !opts_.dflash_v10_path.empty() ? "DFlash-V10" : "EAGLE-3 MTP",
+                            patch_st.num_tensors(), mtp_overlay_path.c_str());
+            }
+        }
+        if (opts_.verbose) std::printf("  Loading MTP-3 drafter (mtp_layers.0)...\n");
+        mtp_w_.norm_e     = load_bf16(st, "mtp_norm_e.weight", patch_ptr);
+        mtp_w_.norm_h     = load_bf16(st, "mtp_norm_h.weight", patch_ptr);
+        mtp_w_.mtp_linear = load_linear(st, "mtp_linear.weight", opts_.quant_mtp, patch_ptr);
+        mtp_w_.mtp_norm   = load_bf16(st, "mtp_norm.weight", patch_ptr);
+        if ((patch_ptr != nullptr && patch_ptr->has("mtp_fc_3tap.weight")) || st.has("mtp_fc_3tap.weight")) {
+            mtp_w_.fc_3tap = load_linear(st, "mtp_fc_3tap.weight", opts_.quant_mtp, patch_ptr);
+            if (mtp_w_.fc_3tap.out_dim != cfg_.dim || mtp_w_.fc_3tap.in_dim != 3 * cfg_.dim) {
+                throw std::runtime_error(
+                    "mtp_fc_3tap.weight shape mismatch: expected [" + std::to_string(cfg_.dim) +
+                    ", " + std::to_string(3 * cfg_.dim) + "], got [" +
+                    std::to_string(mtp_w_.fc_3tap.out_dim) + ", " +
+                    std::to_string(mtp_w_.fc_3tap.in_dim) + "]");
+            }
+            mtp_w_.has_3tap = true;
+            if (opts_.verbose) {
+                std::printf("  [EAGLE-3 3-Tap] Loaded mtp_fc_3tap.weight [%d x %d] (dtype=%d, taps={%d,%d,%d})\n",
+                            mtp_w_.fc_3tap.out_dim, mtp_w_.fc_3tap.in_dim, static_cast<int>(mtp_w_.fc_3tap.dtype),
+                            kEagle3Taps[0], kEagle3Taps[1], kEagle3Taps[2]);
+            }
+        }
+        load_dsa_weights(st, "mtp_layers.0", false, mtp_w_.dsa, patch_ptr);
+        const bool keep_mtp_exact = (opts_.quant_mtp == WeightDType::BF16 || opts_.quant_mtp == WeightDType::FP8);
+        const bool skip_mtp_mxfp4 = (!keep_mtp_exact) && (opts_.mtp_moe_quant == MoeQuantMode::Mxfp4) &&
+                                    (!opts_.keep_mxfp4_prefill) && (wht64_file_layers.count(-1) > 0);
+        load_moe_weights(st, "mtp_layers.0", false, mtp_w_.moe, stage_buf, skip_mtp_mxfp4, patch_ptr);
+        mtp_w_.loaded = true;
+        pack_mtp_hot_slab_and_pin();
+        if (patch_ptr != nullptr) {
+            for (size_t s = 0; s < patch_st.num_shards(); ++s) patch_st.advise_dontneed_shard(static_cast<int>(s));
+            patch_st.close();
+        }
+    }
+
+    // V10 Pillar 1: Load 2L Pretrained-DFlash-MTP (mtp_layers.0 + layers.64) + 9.85 MiB L2 DSpark!
+    if (!opts_.dflash_v10_path.empty()) {
+        load_dflash_v10(st, opts_.dflash_v10_path, stage_buf);
+    }
+    if (non_expert_prefetch_thread.joinable()) non_expert_prefetch_thread.join();
+    // Release staging buffer & evict any residual OS page cache across all 4 shards!
+    stage_buf.clear();
+    stage_buf.shrink_to_fit();
+    FadviseEvictor::instance().drain();
+    // Drop the remaining non-MoE page-cache pages (per-tensor fadvise already evicted the MoE
+    // slabs) and close the shards on a background thread: whole-shard DONTNEED scans the page
+    // cache index of all 4 shards (~0.37 s) and would otherwise stall the critical path here.
+    std::thread shard_evict_thread([&st]() {
+        for (size_t s = 0; s < st.num_shards(); ++s) st.advise_dontneed_shard(static_cast<int>(s));
+        st.close();
+    });
+    struct ShardEvictJoinGuard {
+        std::thread& t;
+        ~ShardEvictJoinGuard() { if (t.joinable()) t.join(); }
+    } shard_evict_guard{shard_evict_thread};
     // Initialize all graph key arrays to -1 cleanly!
     destroy_graphs();
 
@@ -4896,6 +5404,10 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
         slab.s_fp16 = static_cast<__half*>(gpu_alloc(GdpStateFp16Slab::total_bytes(slab.num_layers)));
     };
     auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+    const bool batch_slots = use_compact_s && opts_.use_gdp_v8;
+    const size_t gdp_cq_b = 24ULL * 3 * 128 * sizeof(__nv_bfloat16);
+    const size_t gdp_ck_b = 24ULL * 3 * 3 * 128 * sizeof(__nv_bfloat16);
+    const size_t gdp_cv_b = 24ULL * 3 * 3 * 64 * sizeof(__nv_bfloat16);
     for (int s = 0; s < kMaxBatchSlots; ++s) {
         if (use_fp16_s) {
             alloc_fp16_slab(gdp_fp16_live_[s]);
@@ -4905,6 +5417,46 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
             if (s < kMaxMtpBatchSlots) alloc_fp8_slab(gdp_fp8_shadow_[s]);
         }
         gdp_slots_[s].resize(cfg_.num_gdp_layers);
+        if (batch_slots) {
+            const bool has_sh = (s < kMaxMtpBatchSlots);
+            const size_t t_cap = static_cast<size_t>(gdp_rollback_capacity(s));
+            const size_t b_kpost = align256(t_cap * 24ULL * 3 * 128 * sizeof(float));
+            const size_t b_vpost = align256(t_cap * 24ULL * 3 * 64 * sizeof(__nv_bfloat16));
+            const size_t b_dec   = align256(t_cap * 24ULL * sizeof(float));
+            const size_t b_beta  = align256(t_cap * 24ULL * 3 * sizeof(float));
+            const size_t b_rq    = align256(t_cap * 24ULL * 128 * sizeof(__nv_bfloat16));
+            const size_t b_rk    = align256(t_cap * 24ULL * 3 * 128 * sizeof(__nv_bfloat16));
+            const size_t b_rv    = align256(t_cap * 24ULL * 3 * 64 * sizeof(__nv_bfloat16));
+            const size_t delta_b = has_sh ? (b_kpost + b_vpost + b_dec + b_beta + b_rq + b_rk + b_rv) : 0;
+            const size_t cq_a = align256(gdp_cq_b), ck_a = align256(gdp_ck_b), cv_a = align256(gdp_cv_b);
+            const size_t per_layer = cq_a + ck_a + cv_a + (has_sh ? (cq_a + ck_a + cv_a + delta_b) : 0);
+            const size_t total = per_layer * static_cast<size_t>(cfg_.num_gdp_layers);
+            uint8_t* const base = static_cast<uint8_t*>(gpu_alloc(total));
+            g_gdp_batched_slot_base[s] = base;
+            uint8_t* cur = base;
+            for (auto& gs : gdp_slots_[s]) {
+                gs.conv_q = reinterpret_cast<__nv_bfloat16*>(cur); cur += cq_a;
+                gs.conv_k = reinterpret_cast<__nv_bfloat16*>(cur); cur += ck_a;
+                gs.conv_v = reinterpret_cast<__nv_bfloat16*>(cur); cur += cv_a;
+                if (has_sh) {
+                    gs.conv_q_shadow = reinterpret_cast<__nv_bfloat16*>(cur); cur += cq_a;
+                    gs.conv_k_shadow = reinterpret_cast<__nv_bfloat16*>(cur); cur += ck_a;
+                    gs.conv_v_shadow = reinterpret_cast<__nv_bfloat16*>(cur); cur += cv_a;
+                    uint8_t* db = cur;
+                    gs.delta_cache_base = db;
+                    size_t off = 0;
+                    gs.delta_cache.k_post = reinterpret_cast<float*>(db + off); off += b_kpost;
+                    gs.delta_cache.v_post = reinterpret_cast<__nv_bfloat16*>(db + off); off += b_vpost;
+                    gs.delta_cache.decay  = reinterpret_cast<float*>(db + off); off += b_dec;
+                    gs.delta_cache.beta   = reinterpret_cast<float*>(db + off); off += b_beta;
+                    gs.delta_cache.q_post = nullptr;
+                    gs.delta_cache.raw_q  = reinterpret_cast<__nv_bfloat16*>(db + off); off += b_rq;
+                    gs.delta_cache.raw_k  = reinterpret_cast<__nv_bfloat16*>(db + off); off += b_rk;
+                    gs.delta_cache.raw_v  = reinterpret_cast<__nv_bfloat16*>(db + off);
+                    cur += delta_b;
+                }
+            }
+        } else
         for (auto& gs : gdp_slots_[s]) {
             if (!use_compact_s) {
                 gs.S = static_cast<float*>(gpu_alloc(24ULL * 64 * 128 * sizeof(float)));
@@ -5148,7 +5700,10 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
         CHONK_CUDA_CHECK(cudaMemcpy(d_cgb_all_ck_shadow_, h_ck_s.data(), max_bl * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
         CHONK_CUDA_CHECK(cudaMemcpy(d_cgb_all_cv_shadow_, h_cv_s.data(), max_bl * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
         CHONK_CUDA_CHECK(cudaMemcpy(d_cgb_all_caches_, h_ac.data(), max_bl * sizeof(GdpDeltaCache), cudaMemcpyHostToDevice));
-        CHONK_CUDA_CHECK(cudaHostAlloc(&h_cgb_meta_pinned_, 3 * kMaxMtpBatchSlots * sizeof(int32_t), cudaHostAllocDefault));
+        if (h_cgb_meta_pinned_ == nullptr) {
+            // Normally pinned earlier on a background thread; fall back to a blocking alloc.
+            CHONK_CUDA_CHECK(cudaHostAlloc(&h_cgb_meta_pinned_, 3 * kMaxMtpBatchSlots * sizeof(int32_t), cudaHostAllocDefault));
+        }
         d_cgb_meta_dev_ = static_cast<int32_t*>(gpu_alloc(3 * kMaxMtpBatchSlots * sizeof(int32_t)));
     }
 
@@ -5432,6 +5987,12 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     for (int s = 0; s < kMaxBatchSlots; ++s) reset_slot(s);
     slot_in_use_[0] = true;
 
+    if (cgb_meta_thread.joinable()) cgb_meta_thread.join();
+    if (cublas_init_thread.joinable()) cublas_init_thread.join();
+    if (!cublas_bg_ok.load(std::memory_order_acquire)) {
+        throw std::runtime_error("cublasCreate/cublasSetStream failed");
+    }
+    cublas_handle_ = cublas_bg_ch;
     // Warm up cuBLAS Tensor Core kernels (BF16-out and FP32-out) ONCE at load time
     // (eliminates ~165 ms cold lazy-init penalty on first prefill, including sub-2048 FP32 router GEMMs!)
     if (cublas_handle_ != nullptr && d_normed_ != nullptr && d_mix_out_ != nullptr) {
