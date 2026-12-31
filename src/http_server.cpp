@@ -12,13 +12,16 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iomanip>
 #include <limits>
+#include <random>
 #include <sstream>
 
 namespace chonk {
@@ -27,8 +30,14 @@ namespace {
 
 struct ActiveGuard {
     std::atomic<uint64_t>& count;
+    bool active = true;
     explicit ActiveGuard(std::atomic<uint64_t>& c) : count(c) { count.fetch_add(1); }
-    ~ActiveGuard() { count.fetch_sub(1); }
+    ~ActiveGuard() { release(); }
+    void release() {
+        if (!active) return;
+        active = false;
+        count.fetch_sub(1);
+    }
 };
 
 int64_t now_epoch_sec() {
@@ -36,9 +45,59 @@ int64_t now_epoch_sec() {
     return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
 }
 
+int64_t now_epoch_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
 int64_t now_steady_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::string utf8_bounded_prefix(std::string_view value, size_t max_bytes) {
+    if (value.size() <= max_bytes) return std::string(value);
+    size_t end = max_bytes;
+    // If the byte at the boundary is a continuation byte, the code point
+    // starts earlier and must be excluded as a whole.
+    while (end > 0 && (static_cast<unsigned char>(value[end]) & 0xC0) == 0x80) --end;
+    return std::string(value.substr(0, end));
+}
+
+bool is_loopback_peer(int fd) {
+    sockaddr_storage addr{};
+    socklen_t len = sizeof(addr);
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return false;
+    if (addr.ss_family == AF_INET) {
+        const auto* peer = reinterpret_cast<const sockaddr_in*>(&addr);
+        return (ntohl(peer->sin_addr.s_addr) >> 24) == 127;
+    }
+    if (addr.ss_family == AF_INET6) {
+        const auto* peer = reinterpret_cast<const sockaddr_in6*>(&addr);
+        if (IN6_IS_ADDR_LOOPBACK(&peer->sin6_addr)) return true;
+        if (IN6_IS_ADDR_V4MAPPED(&peer->sin6_addr)) {
+            uint32_t ipv4 = 0;
+            std::memcpy(&ipv4, &peer->sin6_addr.s6_addr[12], sizeof(ipv4));
+            return (ntohl(ipv4) >> 24) == 127;
+        }
+    }
+    return false;
+}
+
+std::string new_stream_id() {
+    static std::mutex mutex;
+    static std::mt19937_64 rng([] {
+        std::random_device rd;
+        return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()) ^
+               static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    }());
+    std::lock_guard<std::mutex> lk(mutex);
+    const uint64_t hi = rng();
+    const uint64_t lo = rng();
+    char buf[33];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                  static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo));
+    return std::string(buf);
 }
 
 // Per-request stderr logging is opt-in only: record_metrics() runs on the
@@ -450,9 +509,9 @@ bool send_all(int fd, std::string_view s) {
     return send_all(fd, s.data(), s.size());
 }
 
-void send_http_response(int fd, int status_code, const char* status_text,
+bool send_http_response(int fd, int status_code, const char* status_text,
                         const char* content_type, std::string_view body,
-                        std::string_view extra_headers = {}) {
+                        std::string_view extra_headers = {}, bool allow_cors = true) {
     std::string hdr;
     hdr.reserve(256 + extra_headers.size() + body.size());
     hdr += "HTTP/1.1 " + std::to_string(status_code) + " " + status_text + "\r\n";
@@ -463,12 +522,14 @@ void send_http_response(int fd, int status_code, const char* status_text,
     if (!extra_headers.empty()) {
         hdr.append(extra_headers.data(), extra_headers.size());
     }
-    hdr += "Access-Control-Allow-Origin: *\r\n";
-    hdr += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n";
-    hdr += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+    if (allow_cors) {
+        hdr += "Access-Control-Allow-Origin: *\r\n";
+        hdr += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n";
+        hdr += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+    }
     hdr += "Connection: close\r\n\r\n";
     hdr.append(body.data(), body.size());
-    send_all(fd, hdr);
+    return send_all(fd, hdr);
 }
 
 void send_json_error(int fd, int status, const char* status_text,
@@ -1209,10 +1270,182 @@ void HttpServer::stop() {
     inflight_cv_.wait(lk, [this]() { return inflight_handlers_ == 0; });
 }
 
+void HttpServer::prune_streams_locked(bool make_room) {
+    const int64_t now = now_epoch_ms();
+    for (auto it = streams_.begin(); it != streams_.end();) {
+        const auto& snapshot = it->second.snapshot;
+        const bool expired = !snapshot.active && snapshot.finished_at_ms > 0 &&
+                             cfg_.stream_retention_ms >= 0 && now >= snapshot.finished_at_ms &&
+                             now - snapshot.finished_at_ms > cfg_.stream_retention_ms;
+        if (!it->second.delivering && expired) {
+            if (last_stream_id_ == it->first) last_stream_id_.clear();
+            it = streams_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Keep the newest completed request when capacity eviction removes the
+    // previous last_stream, rather than leaving the field empty.
+    while (streams_.size() > cfg_.max_stream_records ||
+           (make_room && streams_.size() >= cfg_.max_stream_records)) {
+        auto oldest = streams_.end();
+        for (auto it = streams_.begin(); it != streams_.end(); ++it) {
+            const auto& snapshot = it->second.snapshot;
+            if (snapshot.active || it->second.delivering) continue;
+            if (oldest == streams_.end() ||
+                snapshot.finished_at_ms < oldest->second.snapshot.finished_at_ms ||
+                (snapshot.finished_at_ms == oldest->second.snapshot.finished_at_ms &&
+                 snapshot.id < oldest->second.snapshot.id)) {
+                oldest = it;
+            }
+        }
+        if (oldest == streams_.end()) break;
+        if (last_stream_id_ == oldest->first) last_stream_id_.clear();
+        streams_.erase(oldest);
+    }
+
+    auto last = streams_.find(last_stream_id_);
+    if (last != streams_.end() && !last->second.snapshot.active) return;
+    last_stream_id_.clear();
+    int64_t newest_finished = -1;
+    for (const auto& entry : streams_) {
+        const auto& snapshot = entry.second.snapshot;
+        if (snapshot.active || snapshot.finished_at_ms <= 0) continue;
+        if (newest_finished < 0 || snapshot.finished_at_ms > newest_finished ||
+            (snapshot.finished_at_ms == newest_finished && snapshot.id > last_stream_id_)) {
+            newest_finished = snapshot.finished_at_ms;
+            last_stream_id_ = snapshot.id;
+        }
+    }
+}
+
+std::string HttpServer::begin_stream(const GenerationRequest& req) {
+    if (!cfg_.enable_stream_telemetry) return "";
+    std::lock_guard<std::mutex> lk(streams_mutex_);
+    prune_streams_locked(true);
+    const size_t active_count = static_cast<size_t>(std::count_if(
+        streams_.begin(), streams_.end(), [](const auto& entry) {
+            return entry.second.snapshot.active || entry.second.delivering;
+        }));
+    if (active_count >= cfg_.max_stream_records) return "";
+    const std::string id = new_stream_id();
+    auto& telemetry = streams_[id];
+    telemetry = StreamTelemetry{};
+    telemetry.started = std::chrono::steady_clock::now();
+    auto& snapshot = telemetry.snapshot;
+    snapshot.id = id;
+    snapshot.model = utf8_bounded_prefix(req.model, 256);
+    snapshot.active = true;
+    snapshot.streaming = req.stream;
+    snapshot.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+    snapshot.max_tokens = req.sampling.max_tokens;
+    snapshot.started_at_ms = now_epoch_ms();
+    return id;
+}
+
+bool HttpServer::record_stream_token(const std::string& id, bool only_if_empty) {
+    if (id.empty()) return false;
+    std::lock_guard<std::mutex> lk(streams_mutex_);
+    auto it = streams_.find(id);
+    if (it == streams_.end() || !it->second.snapshot.active) return false;
+    auto& telemetry = it->second;
+    auto& snapshot = telemetry.snapshot;
+    if (only_if_empty && snapshot.generated_tokens > 0) return false;
+    ++snapshot.generated_tokens;
+    if (!telemetry.has_first_token) {
+        const auto now = std::chrono::steady_clock::now();
+        telemetry.has_first_token = true;
+        telemetry.first_token = now;
+        snapshot.first_token_at_ms = now_epoch_ms();
+        snapshot.ttft_ms = std::chrono::duration<double, std::milli>(now - telemetry.started).count();
+        snapshot.state = "decode";
+    }
+    return true;
+}
+
+void HttpServer::begin_stream_delivery(const std::string& id) {
+    if (id.empty()) return;
+    std::lock_guard<std::mutex> lk(streams_mutex_);
+    auto it = streams_.find(id);
+    if (it == streams_.end() || !it->second.snapshot.active) return;
+    it->second.snapshot.active = false;
+    it->second.delivering = true;
+}
+
+void HttpServer::finish_stream(const std::string& id, const GenerationStats& stats) {
+    if (id.empty()) return;
+    std::lock_guard<std::mutex> lk(streams_mutex_);
+    auto it = streams_.find(id);
+    if (it == streams_.end()) return;
+    auto& telemetry = it->second;
+    auto& snapshot = telemetry.snapshot;
+    snapshot.active = false;
+    telemetry.delivering = false;
+    snapshot.finished_at_ms = now_epoch_ms();
+    snapshot.finish_reason = utf8_bounded_prefix(stats.finish_reason, 64);
+    const bool failed = !stats.error.empty() || stats.finish_reason == "error";
+    snapshot.state = failed ? "error" : stats.cancelled ? "cancelled" : "complete";
+    if (stats.prompt_tokens > 0) snapshot.prompt_tokens = stats.prompt_tokens;
+    snapshot.cached_tokens = std::clamp(stats.cached_prefix_tokens, 0, snapshot.prompt_tokens);
+    if (stats.completion_tokens > 0) snapshot.generated_tokens = stats.completion_tokens;
+    snapshot.ttft_ms = stats.ttft_ms >= 0.0 ? stats.ttft_ms : snapshot.ttft_ms;
+    snapshot.prefill_ms = stats.prefill_ms;
+    snapshot.decode_ms = stats.decode_ms;
+    snapshot.queue_ms = stats.queue_ms;
+    snapshot.e2e_ms = stats.e2e_ms;
+    if (snapshot.generated_tokens > 0 && snapshot.decode_ms > 0.0) {
+        snapshot.decode_tok_s = snapshot.generated_tokens / (snapshot.decode_ms / 1000.0);
+    } else if (telemetry.has_first_token && snapshot.generated_tokens > 1) {
+        const double elapsed = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - telemetry.first_token).count();
+        if (elapsed > 0.001) snapshot.decode_tok_s = (snapshot.generated_tokens - 1) / elapsed;
+    }
+    last_stream_id_ = id;
+}
+
+HttpServer::StreamTelemetrySnapshot HttpServer::stream_snapshot() {
+    std::lock_guard<std::mutex> lk(streams_mutex_);
+    prune_streams_locked();
+    StreamTelemetrySnapshot out;
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& entry : streams_) {
+        const auto& telemetry = entry.second;
+        if (!telemetry.snapshot.active) continue;
+        StreamSnapshot snapshot = telemetry.snapshot;
+        if (telemetry.has_first_token && snapshot.generated_tokens > 1) {
+            const double elapsed = std::chrono::duration<double>(now - telemetry.first_token).count();
+            if (elapsed > 0.001) snapshot.decode_tok_s = (snapshot.generated_tokens - 1) / elapsed;
+        }
+        out.streams.push_back(snapshot);
+    }
+    std::sort(out.streams.begin(), out.streams.end(), [](const StreamSnapshot& a, const StreamSnapshot& b) {
+        if (a.started_at_ms != b.started_at_ms) return a.started_at_ms < b.started_at_ms;
+        return a.id < b.id;
+    });
+    auto last = streams_.find(last_stream_id_);
+    if (last != streams_.end() && !last->second.snapshot.active) {
+        out.has_last = true;
+        out.last = last->second.snapshot;
+    }
+    return out;
+}
+
+HttpServer::StreamFinalizer::~StreamFinalizer() {
+    if (!server_ || id_.empty() || !stats_) return;
+    if (std::uncaught_exceptions() > 0 && stats_->error.empty()) {
+        stats_->error = "generation failed";
+        stats_->finish_reason = "error";
+        stats_->cancelled = false;
+    }
+    server_->finish_stream(id_, *stats_);
+}
+
 void HttpServer::dispatch_generation(int fd,
                                      const GenerationRequest& req,
                                      const TokenEmitFn& emit_token,
-                                     GenerationStats& stats) {
+                                     GenerationStats& stats,
+                                     StreamFinalizer& stream_finalizer) {
     // Measure TTFT / e2e on the handler thread. Merge after the call returns:
     // RequestHandle::stream() overwrites stats_out with scheduler state, so
     // assigning ttft/e2e inside the emit wrapper would be lost on that path.
@@ -1222,6 +1455,7 @@ void HttpServer::dispatch_generation(int fd,
     ClientAliveFn is_alive = [this, fd]() -> bool {
         return running_.load(std::memory_order_relaxed) && !is_client_disconnected(fd);
     };
+    const std::string& stream_id = stream_finalizer.id();
     if (!is_alive()) {
         stats.finish_reason = "stop";
         stats.cancelled = true;
@@ -1230,6 +1464,7 @@ void HttpServer::dispatch_generation(int fd,
     }
     TokenEmitFn timed_emit = [&](int32_t id) -> bool {
         if (!is_alive()) return false;
+        record_stream_token(stream_id);
         if (first_token) {
             first_token = false;
             ttft_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1238,15 +1473,24 @@ void HttpServer::dispatch_generation(int fd,
         if (!emit_token(id)) return false;
         return is_alive();
     };
-    if (scheduler_ != nullptr) {
-        // Concurrent non-blocking continuous batching path (NO gen_mutex_ lock!)
-        scheduler_->submit_and_stream_request(req, timed_emit, stats, is_alive);
-    } else {
-        std::unique_lock<std::mutex> gen_lock(gen_mutex_, std::defer_lock);
-        if (cfg_.serialize_generation) gen_lock.lock();
-        if (generate_fn_ && is_alive()) {
-            generate_fn_(req, timed_emit, stats);
+    try {
+        if (scheduler_ != nullptr) {
+            // Concurrent non-blocking continuous batching path (NO gen_mutex_ lock!)
+            scheduler_->submit_and_stream_request(req, timed_emit, stats, is_alive);
+        } else {
+            std::unique_lock<std::mutex> gen_lock(gen_mutex_, std::defer_lock);
+            if (cfg_.serialize_generation) gen_lock.lock();
+            if (generate_fn_ && is_alive()) {
+                generate_fn_(req, timed_emit, stats);
+            }
         }
+    } catch (...) {
+        if (stats.error.empty()) {
+            stats.error = "generation failed";
+            stats.finish_reason = "error";
+            stats.cancelled = false;
+        }
+        throw;
     }
     stats.e2e_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
                                          std::chrono::steady_clock::now() - t0).count()) / 1000.0;
@@ -1344,15 +1588,18 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
     // Prefill throughput (via TokenCounters::record_prefill) uses uncached
     // tokens: prefill_ms covers only computed chunks, so prompt_tokens /
     // prefill_ms would inflate throughput on cache hits.
-    const double prefill_ms = std::max(0.0, st.prefill_ms);
-    const double decode_ms = std::max(0.0, st.decode_ms);
-    // Namespaced histogram (<ns>_request_prefill_time_seconds): every request
-    // contributes an observation, even when measured 0.0. The unlabelled
+    const bool prefill_measured = std::isfinite(st.prefill_ms) && st.prefill_ms >= 0.0;
+    const bool decode_measured = std::isfinite(st.decode_ms) && st.decode_ms >= 0.0;
+    const double prefill_ms = prefill_measured ? st.prefill_ms : 0.0;
+    const double decode_ms = decode_measured ? st.decode_ms : 0.0;
+    // Namespaced histogram (<ns>_request_prefill_time_seconds): measured
+    // requests contribute an observation, including measured 0.0. Unmeasured
+    // (-1) and non-finite values are skipped. The unlabelled
     // vllm:request_prefill_time_seconds summary _count/_sum in handle_metrics
     // comes from the merged TokenCounters snapshot (timed prefills only, live).
     // Separate names keep each family a single # TYPE in the exposition.
-    prefill_seconds_.observe(prefill_ms / 1000.0);
-    decode_seconds_.observe(decode_ms / 1000.0);
+    if (prefill_measured) prefill_seconds_.observe(prefill_ms / 1000.0);
+    if (decode_measured) decode_seconds_.observe(decode_ms / 1000.0);
     if (decode_ms > 0.0 && completion > 0) {
         total_decode_ms_ += decode_ms;
         decode_completion_tokens_ += static_cast<uint64_t>(completion);
@@ -1506,6 +1753,11 @@ void HttpServer::handle_client(int client_fd) {
         return;
     }
 
+    if (req.method == "OPTIONS" && req.path == "/v1/streams") {
+        send_http_response(client_fd, 404, "Not Found", "application/json",
+                           "{\"error\":\"not found\"}", "", false);
+        return;
+    }
     if (req.method == "OPTIONS") {
         send_http_response(client_fd, 204, "No Content", "text/plain", "");
         return;
@@ -1517,6 +1769,10 @@ void HttpServer::handle_client(int client_fd) {
     }
     if (req.method == "GET" && req.path == "/v1/models") {
         handle_models(client_fd);
+        return;
+    }
+    if (req.method == "GET" && req.path == "/v1/streams") {
+        handle_streams(client_fd, req.headers);
         return;
     }
     if (req.method == "GET" && req.path == "/metrics") {
@@ -1550,8 +1806,118 @@ void HttpServer::handle_client(int client_fd) {
 }
 
 // ---------------------------------------------------------------------------
-// GET /health, GET /v1/models, GET /metrics
+// GET /health, GET /v1/models, GET /v1/streams, GET /metrics
 // ---------------------------------------------------------------------------
+
+bool HttpServer::stream_request_allowed(
+    const std::unordered_map<std::string, std::string>& headers) const {
+    auto trim = [](std::string value) {
+        const auto first = value.find_first_not_of(" \t");
+        if (first == std::string::npos) return std::string();
+        const auto last = value.find_last_not_of(" \t");
+        return value.substr(first, last - first + 1);
+    };
+    auto lower = [](std::string value) {
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return value;
+    };
+    auto host_it = headers.find("host");
+    if (host_it == headers.end()) return false;
+    const std::string authority = trim(host_it->second);
+    std::string hostname;
+    std::string port;
+    if (!authority.empty() && authority.front() == '[') {
+        const auto close = authority.find(']');
+        if (close == std::string::npos) return false;
+        hostname = authority.substr(1, close - 1);
+        if (close + 1 < authority.size()) {
+            if (authority[close + 1] != ':') return false;
+            port = authority.substr(close + 2);
+        }
+    } else {
+        const auto colon = authority.rfind(':');
+        if (colon != std::string::npos) {
+            if (authority.find(':') != colon) return false;
+            hostname = authority.substr(0, colon);
+            port = authority.substr(colon + 1);
+        } else {
+            hostname = authority;
+        }
+    }
+    hostname = lower(hostname);
+    if (!hostname.empty() && hostname.back() == '.') hostname.pop_back();
+    if (hostname != "localhost" && hostname != "127.0.0.1" && hostname != "::1") return false;
+    const int expected_port = bound_port_ > 0 ? bound_port_ : cfg_.port;
+    if (!port.empty() && port != std::to_string(expected_port)) return false;
+    if (!port.empty() && !std::all_of(port.begin(), port.end(), [](unsigned char c) {
+            return std::isdigit(c) != 0;
+        })) return false;
+
+    auto fetch_it = headers.find("sec-fetch-site");
+    if (fetch_it != headers.end()) {
+        const std::string fetch_site = lower(trim(fetch_it->second));
+        if (fetch_site != "none" && fetch_site != "same-origin") return false;
+    }
+    auto origin_it = headers.find("origin");
+    if (origin_it != headers.end()) {
+        // Origin has no path and must exactly match the validated authority.
+        if (lower(trim(origin_it->second)) != lower("http://" + authority)) return false;
+    }
+    return true;
+}
+
+void HttpServer::handle_streams(int fd,
+                                const std::unordered_map<std::string, std::string>& headers) {
+    if (!cfg_.enable_stream_telemetry || !is_loopback_peer(fd) ||
+        !stream_request_allowed(headers)) {
+        send_http_response(fd, 404, "Not Found", "application/json", "{\"error\":\"not found\"}",
+                           "", false);
+        return;
+    }
+    auto number = [](double value) {
+        if (!std::isfinite(value) || value < 0.0) return std::string("null");
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.3f", value);
+        return std::string(buf);
+    };
+    auto append_stream = [&](const StreamSnapshot& snapshot) {
+        std::string out = "{";
+        out += "\"id\":" + json_quote(snapshot.id);
+        out += ",\"model\":" + json_quote(snapshot.model);
+        out += ",\"state\":" + json_quote(snapshot.state);
+        out += ",\"active\":" + std::string(snapshot.active ? "true" : "false");
+        out += ",\"streaming\":" + std::string(snapshot.streaming ? "true" : "false");
+        out += ",\"prompt_tokens\":" + std::to_string(snapshot.prompt_tokens);
+        out += ",\"cached_tokens\":" + std::to_string(snapshot.cached_tokens);
+        out += ",\"generated_tokens\":" + std::to_string(snapshot.generated_tokens);
+        out += ",\"max_tokens\":" + std::to_string(snapshot.max_tokens);
+        out += ",\"ttft_ms\":" + number(snapshot.ttft_ms);
+        out += ",\"decode_tok_s\":" + number(snapshot.decode_tok_s);
+        out += ",\"prefill_ms\":" + number(snapshot.prefill_ms);
+        out += ",\"decode_ms\":" + number(snapshot.decode_ms);
+        out += ",\"queue_ms\":" + number(snapshot.queue_ms);
+        out += ",\"e2e_ms\":" + number(snapshot.e2e_ms);
+        out += ",\"started_at_ms\":" + std::to_string(snapshot.started_at_ms);
+        out += ",\"first_token_at_ms\":" + std::to_string(snapshot.first_token_at_ms);
+        out += ",\"finished_at_ms\":" + std::to_string(snapshot.finished_at_ms);
+        out += ",\"finish_reason\":" + json_quote(snapshot.finish_reason);
+        out += "}";
+        return out;
+    };
+
+    std::string body = "{\"streams\":[";
+    const auto snapshot = stream_snapshot();
+    for (size_t i = 0; i < snapshot.streams.size(); ++i) {
+        if (i) body += ",";
+        body += append_stream(snapshot.streams[i]);
+    }
+    body += "],\"last_stream\":";
+    body += snapshot.has_last ? append_stream(snapshot.last) : "null";
+    body += "}";
+    send_http_response(fd, 200, "OK", "application/json", body, "", false);
+}
 
 void HttpServer::handle_health(int fd) {
     std::string body = "{\"status\":\"ok\",\"ready\":true,\"model\":" + json_quote(cfg_.model_id) + "}";
@@ -2142,22 +2508,37 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
     ActiveGuard active_guard(active_requests_);
     // Teacher-forced prompt logprobs path (`echo=true, logprobs=1` or `prompt_logprobs>=0`)
     if ((want_echo && want_logprobs) || want_prompt_logprobs) {
+        GenerationStats st;
+        st.prompt_tokens = prompt_toks;
+        const std::string stream_id = begin_stream(req);
+        StreamFinalizer stream_finalizer(this, stream_id, st);
+        auto begin_delivery = [&] {
+            begin_stream_delivery(stream_finalizer.id());
+            active_guard.release();
+        };
         PromptLogprobsResult lp_res;
-        if (!dispatch_prompt_logprobs(fd, req.prompt_ids, lp_res) || !lp_res.ok) {
-            if (is_client_disconnected(fd)) return;
+        const bool lp_ok = dispatch_prompt_logprobs(fd, req.prompt_ids, lp_res) && lp_res.ok;
+        if (!lp_ok) {
+            if (is_client_disconnected(fd)) {
+                st.cancelled = true;
+                st.finish_reason = "stop";
+                record_metrics(st, req.request_id);
+                return;
+            }
+            st.error = "prompt logprobs failed";
+            st.finish_reason = "error";
+            begin_delivery();
+            record_metrics(st, req.request_id);
             send_json_error(fd, 501, "Not Implemented", "server_error",
                             lp_res.error.empty() ? "prompt logprobs not supported" : lp_res.error);
             return;
         }
-
-        GenerationStats st;
-        st.prompt_tokens = prompt_toks;
+        record_stream_token(stream_id);
         st.completion_tokens = 1;
         st.prefill_ms = lp_res.prefill_ms;
         st.ttft_ms = lp_res.prefill_ms;
         st.e2e_ms = lp_res.prefill_ms;
         st.finish_reason = "length";
-        record_metrics(st, req.request_id);
 
         std::vector<std::string> prompt_pieces(static_cast<size_t>(prompt_toks));
         std::string first_piece;
@@ -2210,12 +2591,21 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         resp += ",\"completion_tokens\":1,\"total_tokens\":";
         resp += std::to_string(prompt_toks + 1);
         resp += ",\"prompt_tokens_details\":{\"cached_tokens\":0}}}";
-        send_http_response(fd, 200, "OK", "application/json", resp);
+        begin_delivery();
+        record_metrics(st, req.request_id);
+        if (!send_http_response(fd, 200, "OK", "application/json", resp)) {
+            if (st.error.empty()) st.cancelled = true;
+        }
         return;
     }
 
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
+    auto stream_finalizer = StreamFinalizer(this, begin_stream(req), stats);
+    auto begin_delivery = [&] {
+        begin_stream_delivery(stream_finalizer.id());
+        active_guard.release();
+    };
     const int32_t probed_prefix = probe_prefix_match_tokens(req.prompt_ids);
 
     if (!req.stream) {
@@ -2237,7 +2627,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
             }
             if (seq_stopped) return false;
             return running_.load(std::memory_order_relaxed);
-        }, stats);
+        }, stats, stream_finalizer);
         const bool client_gone = is_client_disconnected(fd);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
         std::string generated_text;
@@ -2255,12 +2645,17 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         if (!client_gone && stats.error.empty() && stats.completion_tokens == 0 && stats.finish_reason == "stop") {
             // EOS generated on step 1 still counts as 1 completion token in OpenAI /v1/completions.
             stats.completion_tokens = 1;
+            record_stream_token(stream_finalizer.id(), /*only_if_empty=*/true);
         }
         if (client_gone && stats.error.empty()) stats.cancelled = true;
-        record_metrics(stats, req.request_id);
-        if (client_gone) return;
+        if (client_gone) {
+            record_metrics(stats, req.request_id);
+            return;
+        }
 
         if (!stats.error.empty()) {
+            begin_delivery();
+            record_metrics(stats, req.request_id);
             send_generation_json_error(fd, stats);
             return;
         }
@@ -2283,12 +2678,20 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         resp += "}}}";
         const int32_t cached_toks = std::max(0, stats.cached_prefix_tokens);
         const std::string cache_hdrs = format_spark_cache_headers(std::max(probed_prefix, cached_toks), cached_toks);
-        send_http_response(fd, 200, "OK", "application/json", resp, cache_hdrs);
+        begin_delivery();
+        record_metrics(stats, req.request_id);
+        if (!send_http_response(fd, 200, "OK", "application/json", resp, cache_hdrs)) {
+            if (stats.error.empty()) stats.cancelled = true;
+        }
         return;
     }
 
     // Streaming SSE path for /v1/completions (RigMark prefill & OpenAI completions)
-    if (!begin_sse_response(fd, format_spark_cache_headers(probed_prefix, probed_prefix))) return;
+    if (!begin_sse_response(fd, format_spark_cache_headers(probed_prefix, probed_prefix))) {
+        stats.cancelled = true;
+        record_metrics(stats, req.request_id);
+        return;
+    }
 
     const std::string chunk_hdr =
         "{\"id\":" + json_quote(req.request_id) +
@@ -2331,7 +2734,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
             }
         }
         return client_ok;
-    }, stats);
+    }, stats, stream_finalizer);
 
     if (is_client_disconnected(fd)) client_ok = false;
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
@@ -2356,8 +2759,8 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
     } else if (!client_ok && stats.error.empty()) {
         stats.cancelled = true;
     }
+    begin_delivery();
     record_metrics(stats, req.request_id);
-
     if (!stats.error.empty()) {
         if (client_ok) {
             std::string err_payload = openai_stream_error_payload(stats);
@@ -2385,9 +2788,10 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
         }
 
         if (client_ok) {
-            send_sse_data(fd, "[DONE]");
+            client_ok = send_sse_data(fd, "[DONE]");
         }
     }
+    if (!client_ok && stats.error.empty()) stats.cancelled = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2621,6 +3025,11 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     const int64_t created = now_epoch_sec();
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
+    auto stream_finalizer = StreamFinalizer(this, begin_stream(req), stats);
+    auto begin_delivery = [&] {
+        begin_stream_delivery(stream_finalizer.id());
+        active_guard.release();
+    };
     const int32_t probed_prefix = probe_prefix_match_tokens(req.prompt_ids);
 
     if (!req.stream) {
@@ -2641,7 +3050,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                 if (seq_stopped) return false;
             }
             return running_.load(std::memory_order_relaxed);
-        }, stats);
+        }, stats, stream_finalizer);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
         const bool client_gone = is_client_disconnected(fd);
         ParsedAssistantOutput parsed;
@@ -2662,10 +3071,14 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         std::string finish_reason = seq_stopped ? "stop"
                                                 : (!stats.cancelled && !parsed.tool_calls.empty() ? "tool_calls" : stats.finish_reason);
         if (!seq_stopped && !stats.cancelled && !parsed.tool_calls.empty()) stats.finish_reason = finish_reason;
-        record_metrics(stats, req.request_id);
-        if (client_gone) return;
+        if (client_gone) {
+            record_metrics(stats, req.request_id);
+            return;
+        }
 
         if (!stats.error.empty()) {
+            begin_delivery();
+            record_metrics(stats, req.request_id);
             send_generation_json_error(fd, stats);
             return;
         }
@@ -2709,12 +3122,20 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         resp += "}}";
         const int32_t cached_toks = std::max(0, stats.cached_prefix_tokens);
         const std::string cache_hdrs = format_spark_cache_headers(std::max(probed_prefix, cached_toks), cached_toks);
-        send_http_response(fd, 200, "OK", "application/json", resp, cache_hdrs);
+        begin_delivery();
+        record_metrics(stats, req.request_id);
+        if (!send_http_response(fd, 200, "OK", "application/json", resp, cache_hdrs)) {
+            if (stats.error.empty()) stats.cancelled = true;
+        }
         return;
     }
 
     // Streaming SSE path (OpenAI / OpenClaw / Claudio parity)
-    if (!begin_sse_response(fd, format_spark_cache_headers(probed_prefix, probed_prefix))) return;
+    if (!begin_sse_response(fd, format_spark_cache_headers(probed_prefix, probed_prefix))) {
+        stats.cancelled = true;
+        record_metrics(stats, req.request_id);
+        return;
+    }
 
     const std::string chunk_hdr =
         "{\"id\":" + json_quote(req.request_id) +
@@ -2769,7 +3190,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         parser.feed_token(token_id, emit_event);
         return client_ok && !seq_stopped;
-    }, stats);
+    }, stats, stream_finalizer);
 
     if (is_client_disconnected(fd)) client_ok = false;
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
@@ -2788,8 +3209,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     std::string finish_reason = seq_stopped ? "stop"
                                             : (!stats.cancelled && parser.has_tool_calls() ? "tool_calls" : stats.finish_reason);
     if (!seq_stopped && !stats.cancelled && parser.has_tool_calls()) stats.finish_reason = finish_reason;
+    begin_delivery();
     record_metrics(stats, req.request_id);
-
     if (!stats.error.empty()) {
         if (client_ok) {
             std::string err_payload = openai_stream_error_payload(stats);
@@ -2819,9 +3240,10 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
         // 3. Stream terminator
         if (client_ok) {
-            send_sse_data(fd, "[DONE]");
+            client_ok = send_sse_data(fd, "[DONE]");
         }
     }
+    if (!client_ok && stats.error.empty()) stats.cancelled = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -3100,6 +3522,11 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
 
     GenerationStats stats;
     stats.prompt_tokens = prompt_toks;
+    auto stream_finalizer = StreamFinalizer(this, begin_stream(req), stats);
+    auto begin_delivery = [&] {
+        begin_stream_delivery(stream_finalizer.id());
+        active_guard.release();
+    };
     const int32_t probed_prefix = probe_prefix_match_tokens(req.prompt_ids);
     auto map_stop_reason = [](const std::string& fr, bool has_tools, bool seq_stopped = false) -> const char* {
         if (seq_stopped) return "stop_sequence";
@@ -3126,7 +3553,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
                 if (seq_stopped) return false;
             }
             return running_.load(std::memory_order_relaxed);
-        }, stats);
+        }, stats, stream_finalizer);
         if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
         const bool client_gone = is_client_disconnected(fd);
         ParsedAssistantOutput parsed;
@@ -3146,10 +3573,14 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         }
         if (!seq_stopped && !stats.cancelled && !parsed.tool_calls.empty()) stats.finish_reason = "tool_calls";
         const char* stop_reason = map_stop_reason(stats.finish_reason, !parsed.tool_calls.empty(), seq_stopped);
-        record_metrics(stats, req.request_id);
-        if (client_gone) return;
+        if (client_gone) {
+            record_metrics(stats, req.request_id);
+            return;
+        }
 
         if (!stats.error.empty()) {
+            begin_delivery();
+            record_metrics(stats, req.request_id);
             send_generation_anthropic_error(fd, stats);
             return;
         }
@@ -3188,12 +3619,20 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         const int32_t cached_toks = std::max(0, stats.cached_prefix_tokens);
         const std::string cache_hdrs = format_spark_cache_headers(
             std::max(probed_prefix, cached_toks), cached_toks, cc_block_count);
-        send_http_response(fd, 200, "OK", "application/json", resp, cache_hdrs);
+        begin_delivery();
+        record_metrics(stats, req.request_id);
+        if (!send_http_response(fd, 200, "OK", "application/json", resp, cache_hdrs)) {
+            if (stats.error.empty()) stats.cancelled = true;
+        }
         return;
     }
 
     // Anthropic Messages Streaming SSE
-    if (!begin_sse_response(fd, format_spark_cache_headers(probed_prefix, probed_prefix, cc_block_count))) return;
+    if (!begin_sse_response(fd, format_spark_cache_headers(probed_prefix, probed_prefix, cc_block_count))) {
+        stats.cancelled = true;
+        record_metrics(stats, req.request_id);
+        return;
+    }
 
     const std::string msg_start =
         "{\"type\":\"message_start\",\"message\":{\"id\":" + json_quote(req.request_id) +
@@ -3312,7 +3751,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         if (token_id == tokenizer_.special().eos && !req.sampling.ignore_eos) return false;
         parser.feed_token(token_id, emit_event);
         return client_ok && !seq_stopped;
-    }, stats);
+    }, stats, stream_finalizer);
 
     if (is_client_disconnected(fd)) client_ok = false;
     if (stats.prompt_tokens <= 0) stats.prompt_tokens = prompt_toks;
@@ -3330,8 +3769,9 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         stats.cancelled = true;
     }
     if (!seq_stopped && !stats.cancelled && has_tools) stats.finish_reason = "tool_calls";
-    record_metrics(stats, req.request_id);
 
+    begin_delivery();
+    record_metrics(stats, req.request_id);
     if (!stats.error.empty()) {
         if (client_ok) {
             std::string err_payload = anthropic_stream_error_payload(stats);
@@ -3350,9 +3790,10 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             "},\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
             ",\"cache_read_input_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) +
             ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
-        send_anthropic_sse(fd, "message_delta", md);
-        send_anthropic_sse(fd, "message_stop", "{\"type\":\"message_stop\"}");
+        client_ok = send_anthropic_sse(fd, "message_delta", md);
+        if (client_ok) client_ok = send_anthropic_sse(fd, "message_stop", "{\"type\":\"message_stop\"}");
     }
+    if (!client_ok && stats.error.empty()) stats.cancelled = true;
 }
 
 } // namespace chonk

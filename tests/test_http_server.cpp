@@ -3,6 +3,8 @@
 #include "../src/json_min.hpp"
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -28,13 +30,14 @@ using namespace chonk;
         }                                                                        \
     } while (0)
 
-static std::string raw_http_call(int port, const std::string& raw_req) {
+static std::string raw_http_call(int port, const std::string& raw_req,
+                                 const std::string& host = "127.0.0.1") {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return {};
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(port));
-    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         ::close(fd);
         return {};
@@ -54,6 +57,24 @@ static std::string raw_http_call(int port, const std::string& raw_req) {
     }
     ::close(fd);
     return resp;
+}
+
+static std::string non_loopback_ipv4() {
+    ifaddrs* addrs = nullptr;
+    if (::getifaddrs(&addrs) != 0) return {};
+    std::string result;
+    for (auto* it = addrs; it != nullptr; it = it->ifa_next) {
+        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+        if (!(it->ifa_flags & IFF_UP) || (it->ifa_flags & IFF_LOOPBACK)) continue;
+        const auto* addr = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
+        char buf[INET_ADDRSTRLEN];
+        if (::inet_ntop(AF_INET, &addr->sin_addr, buf, sizeof(buf))) {
+            result = buf;
+            break;
+        }
+    }
+    ::freeifaddrs(addrs);
+    return result;
 }
 
 static std::string http_body(const std::string& resp) {
@@ -124,6 +145,14 @@ int main(int argc, char** argv) {
     int port = srv.start(&err);
     CHECK(port > 0);
     std::printf("[PASS] HttpServer listening on 127.0.0.1:%d\n", port);
+
+    // Stream telemetry is opt-in, and the old unnamespaced route is not exposed.
+    const std::string disabled_streams =
+        raw_http_call(port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const std::string legacy_streams =
+        raw_http_call(port, "GET /streams HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(disabled_streams.find("404 Not Found") != std::string::npos);
+    CHECK(legacy_streams.find("404 Not Found") != std::string::npos);
 
     // 1. GET /health
     {
@@ -1627,13 +1656,14 @@ int main(int argc, char** argv) {
 
         struct PromptLpFixture {
             int32_t first_token = -1;
+            bool measure_prefill = true;
             bool operator()(const std::vector<int32_t>& pids, PromptLogprobsResult& out) {
                 out.ok = true;
                 out.prompt_logprobs.assign(pids.size(), -1.0f);
                 if (!out.prompt_logprobs.empty()) out.prompt_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
                 out.first_token = first_token;
                 out.first_token_logprob = -0.25f;
-                out.prefill_ms = 1.0;
+                if (measure_prefill) out.prefill_ms = 1.0;
                 return true;
             }
         } lp;
@@ -1642,6 +1672,7 @@ int main(int argc, char** argv) {
         lcfg.host = "127.0.0.1";
         lcfg.port = 0;
         lcfg.model_id = "m";
+        lcfg.enable_stream_telemetry = true;
         auto noop_gen = [&](const GenerationRequest&, const TokenEmitFn&, GenerationStats&) {};
         HttpServer srv_lp(lcfg, tok, noop_gen);
         srv_lp.set_prompt_logprobs_fn(
@@ -1682,6 +1713,22 @@ int main(int argc, char** argv) {
         CHECK(joined_b == expected);
         CHECK(joined_b.find("\xEF\xBF\xBD") == std::string::npos);
         CHECK(j.at("choices").as_array()[0].at("text").as_string() == expected);
+        auto lp_telemetry = json::parse(http_body(raw_http_call(
+            lp_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n")));
+        CHECK(lp_telemetry.at("streams").as_array().empty());
+        CHECK(lp_telemetry.at("last_stream").at("state").as_string() == "complete");
+        CHECK(lp_telemetry.at("last_stream").at("finish_reason").as_string() == "length");
+        CHECK(lp_telemetry.at("last_stream").at("generated_tokens").as_int() == 1);
+        CHECK(lp_telemetry.at("last_stream").at("prompt_tokens").as_int() > 0);
+
+        lp.measure_prefill = false;
+        lp.first_token = bang;
+        r = post_lp(std::to_string(lead) + "," + std::to_string(cont));
+        CHECK(r.find("200 OK") != std::string::npos);
+        auto unmeasured_lp = json::parse(http_body(raw_http_call(
+            lp_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n")));
+        CHECK(unmeasured_lp.at("last_stream").at("prefill_ms").is_null());
+        CHECK(unmeasured_lp.at("last_stream").at("e2e_ms").is_null());
         srv_lp.stop();
         std::printf("[PASS] prompt logprobs persistent UTF-8 decoder across token strings/first_piece\n");
     }
@@ -2081,6 +2128,413 @@ int main(int argc, char** argv) {
         CHECK(!c1.get("stop_reason"));
         srv_g.stop();
         std::printf("[PASS] repetition-guard stop reported as choice stop_reason (stream + non-stream)\n");
+    }
+
+    // Per-request telemetry: active decode metrics become a prompt-free last request.
+    {
+        HttpServerConfig acfg;
+        acfg.host = "127.0.0.1";
+        acfg.port = 0;
+        acfg.model_id = "m";
+        acfg.serialize_generation = false;
+        acfg.enable_stream_telemetry = true;
+        std::atomic<bool> release{false};
+        std::atomic<bool> emitted{false};
+        auto blocking_gen = [&](const GenerationRequest& req,
+                                const TokenEmitFn& emit_token,
+                                GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.prefill_ms = 5.0;
+            const auto ids = tok.encode("OK");
+            for (size_t i = 0; i < 3; ++i) {
+                ++st.completion_tokens;
+                if (!emit_token(ids[i % ids.size()])) break;
+            }
+            emitted.store(true);
+            while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            st.decode_ms = 100.0;
+            st.finish_reason = "stop";
+        };
+        HttpServer active_srv(acfg, tok, blocking_gen);
+        const int active_port = active_srv.start(&err);
+        CHECK(active_port > 0);
+        std::thread client([&]() {
+            const std::string body =
+                "{\"model\":\"m\",\"stream\":true,\"max_tokens\":16,"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"block\"}]}";
+            const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                    "Content-Type: application/json\r\nContent-Length: " +
+                                    std::to_string(body.size()) + "\r\n\r\n" + body;
+            raw_http_call(active_port, req);
+        });
+        for (int i = 0; i < 100 && !emitted.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::string active_response;
+        bool saw_active = false;
+        auto consistent_snapshot = [](const std::string& response) {
+            auto root = json::parse(http_body(response));
+            std::string last_id;
+            if (root.has("last_stream") && !root.at("last_stream").is_null()) {
+                last_id = root.at("last_stream").at("id").as_string();
+            }
+            for (const auto& stream : root.at("streams").as_array()) {
+                if (!stream.at("active").as_bool()) return false;
+                if (!last_id.empty() && stream.at("id").as_string() == last_id) return false;
+            }
+            return true;
+        };
+        for (int i = 0; i < 100; ++i) {
+            active_response = raw_http_call(active_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            if (active_response.find("\"active\":true") != std::string::npos) {
+                saw_active = true;
+                CHECK(consistent_snapshot(active_response));
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        release.store(true);
+        client.join();
+        const std::string final_response =
+            raw_http_call(active_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        active_srv.stop();
+
+        CHECK(emitted.load());
+        CHECK(saw_active);
+        CHECK(consistent_snapshot(final_response));
+        auto active_json = json::parse(http_body(active_response));
+        CHECK(active_json.at("streams").as_array().size() == 1);
+        const auto& stream = active_json.at("streams").as_array()[0];
+        CHECK(stream.at("state").as_string() == "decode");
+        CHECK(stream.at("prompt_tokens").as_int() > 0);
+        CHECK(stream.at("generated_tokens").as_int() >= 3);
+        CHECK(stream.at("ttft_ms").as_double() >= 0.0);
+        CHECK(stream.at("id").as_string().size() == 32);
+        CHECK(!stream.has("prompt") && !stream.has("messages"));
+        CHECK(!stream.has("request_id") && !stream.has("error"));
+
+        auto final_json = json::parse(http_body(final_response));
+        CHECK(final_json.at("streams").as_array().empty());
+        CHECK(final_json.has("last_stream"));
+        const auto& last = final_json.at("last_stream");
+        CHECK(last.at("active").as_bool() == false);
+        CHECK(last.at("state").as_string() == "complete");
+        CHECK(last.at("generated_tokens").as_int() >= 3);
+        CHECK(last.at("decode_tok_s").as_double() > 0.0);
+        CHECK(last.at("id").as_string() == stream.at("id").as_string());
+        CHECK(!last.has("prompt") && !last.has("messages"));
+        CHECK(!last.has("request_id") && !last.has("error"));
+        std::printf("[PASS] GET /v1/streams (active decode and prompt-free last request)\n");
+    }
+
+    // Tool-call finish reasons are assigned by HTTP post-processing and must
+    // be reflected in the final telemetry snapshot.
+    {
+        HttpServerConfig tcfg;
+        tcfg.host = "127.0.0.1";
+        tcfg.port = 0;
+        tcfg.model_id = "m";
+        tcfg.enable_stream_telemetry = true;
+        HttpServer srv_tool(tcfg, tok, mock_gen);
+        const int tool_port = srv_tool.start(&err);
+        CHECK(tool_port > 0);
+        const std::string body =
+            "{\"model\":\"m\",\"max_tokens\":128,"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"}]}";
+        const std::string post =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body;
+        (void)raw_http_call(tool_port, post);
+        auto telemetry = json::parse(http_body(raw_http_call(
+            tool_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n")));
+        srv_tool.stop();
+        CHECK(telemetry.at("last_stream").at("state").as_string() == "complete");
+        CHECK(telemetry.at("last_stream").at("finish_reason").as_string() == "tool_calls");
+        std::printf("[PASS] GET /v1/streams tool-call finalization\n");
+    }
+
+    // A scheduler stop callback can temporarily mark stats cancelled; HTTP
+    // post-processing must be the final authority for telemetry.
+    {
+        struct StopScheduler final : IRequestScheduler {
+            const TekkenTokenizer& tok;
+            std::atomic<bool>& saw_cancel;
+            StopScheduler(const TekkenTokenizer& tokenizer, std::atomic<bool>& cancelled)
+                : tok(tokenizer), saw_cancel(cancelled) {}
+            void submit_and_stream_request(const GenerationRequest& req,
+                                           const TokenEmitFn& emit_token,
+                                           GenerationStats& stats) override {
+                submit_and_stream_request(req, emit_token, stats, ClientAliveFn{});
+            }
+            void submit_and_stream_request(const GenerationRequest& req,
+                                           const TokenEmitFn& emit_token,
+                                           GenerationStats& stats,
+                                           const ClientAliveFn&) override {
+                stats.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+                stats.prefill_ms = 1.0;
+                stats.decode_ms = 5.0;
+                const auto ids = tok.encode("Hello from STOP");
+                int emitted = 0;
+                for (int32_t id : ids) {
+                    ++emitted;
+                    if (!emit_token(id)) {
+                        stats.completion_tokens = emitted;
+                        stats.cancelled = true;
+                        stats.finish_reason = "stop";
+                        saw_cancel.store(true);
+                        return;
+                    }
+                }
+                stats.completion_tokens = emitted;
+                stats.finish_reason = "stop";
+            }
+            uint64_t waiting_count() const override { return 0; }
+        };
+        std::atomic<bool> saw_cancel{false};
+        StopScheduler scheduler(tok, saw_cancel);
+        HttpServerConfig scfg;
+        scfg.host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.model_id = "m";
+        scfg.enable_stream_telemetry = true;
+        scfg.serialize_generation = false;
+        HttpServer srv_stop(scfg, tok, scheduler);
+        const int stop_port = srv_stop.start(&err);
+        CHECK(stop_port > 0);
+        const std::string body =
+            "{\"model\":\"m\",\"prompt\":\"Hi\",\"stream\":true,\"max_tokens\":100,\"stop\":[\"STOP\"]}";
+        const std::string post =
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body;
+        (void)raw_http_call(stop_port, post);
+        const std::string telemetry_response = raw_http_call(
+            stop_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        srv_stop.stop();
+        CHECK(saw_cancel.load());
+        auto telemetry = json::parse(http_body(telemetry_response));
+        CHECK(telemetry.at("last_stream").at("state").as_string() == "complete");
+        CHECK(telemetry.at("last_stream").at("finish_reason").as_string() == "stop");
+        std::printf("[PASS] GET /v1/streams scheduler stop finalization\n");
+    }
+
+    // Telemetry finalizes exceptions as errors, without retaining exception text.
+    {
+        HttpServerConfig ecfg;
+        ecfg.host = "127.0.0.1";
+        ecfg.port = 0;
+        ecfg.model_id = "m";
+        ecfg.enable_stream_telemetry = true;
+        auto throwing_gen = [](const GenerationRequest&, const TokenEmitFn&, GenerationStats&) {
+            throw std::runtime_error("sensitive simulated failure");
+        };
+        HttpServer srv_error(ecfg, tok, throwing_gen);
+        const int error_port = srv_error.start(&err);
+        CHECK(error_port > 0);
+        const std::string body = "{\"model\":\"m\",\"prompt\":\"boom\",\"max_tokens\":4}";
+        const std::string post =
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body;
+        (void)raw_http_call(error_port, post);
+        const std::string telemetry_response = raw_http_call(
+            error_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        srv_error.stop();
+        CHECK(telemetry_response.find("200 OK") != std::string::npos);
+        CHECK(telemetry_response.find("sensitive simulated failure") == std::string::npos);
+        auto telemetry = json::parse(http_body(telemetry_response));
+        CHECK(telemetry.at("last_stream").at("state").as_string() == "error");
+        CHECK(telemetry.at("last_stream").at("finish_reason").as_string() == "error");
+        CHECK(!telemetry.at("last_stream").has("error"));
+        CHECK(telemetry.at("last_stream").at("prefill_ms").is_null());
+        CHECK(telemetry.at("last_stream").at("decode_ms").is_null());
+        std::printf("[PASS] GET /v1/streams exception finalization\n");
+    }
+
+    // EOS-first scheduler completions synthesize one completion token in HTTP
+    // post-processing; telemetry must record the corresponding first-token observation.
+    {
+        struct EosFirstScheduler final : IRequestScheduler {
+            void submit_and_stream_request(const GenerationRequest& req,
+                                           const TokenEmitFn& emit_token,
+                                           GenerationStats& stats) override {
+                submit_and_stream_request(req, emit_token, stats, ClientAliveFn{});
+            }
+            void submit_and_stream_request(const GenerationRequest& req,
+                                           const TokenEmitFn&,
+                                           GenerationStats& stats,
+                                           const ClientAliveFn&) override {
+                stats.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+                stats.prefill_ms = 1.0;
+                stats.decode_ms = 1.0;
+                stats.completion_tokens = 0;
+                stats.finish_reason = "stop";
+            }
+            uint64_t waiting_count() const override { return 0; }
+        };
+        EosFirstScheduler scheduler;
+        HttpServerConfig ecfg;
+        ecfg.host = "127.0.0.1";
+        ecfg.port = 0;
+        ecfg.model_id = "m";
+        ecfg.enable_stream_telemetry = true;
+        ecfg.serialize_generation = false;
+        HttpServer srv_eos(ecfg, tok, scheduler);
+        const int eos_port = srv_eos.start(&err);
+        CHECK(eos_port > 0);
+        const std::string body = "{\"model\":\"m\",\"prompt\":\"Hi\",\"max_tokens\":4}";
+        const std::string post =
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body;
+        const std::string response = raw_http_call(eos_port, post);
+        auto telemetry = json::parse(http_body(raw_http_call(
+            eos_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n")));
+        srv_eos.stop();
+        CHECK(response.find("200 OK") != std::string::npos);
+        CHECK(telemetry.at("last_stream").at("generated_tokens").as_int() == 1);
+        CHECK(!telemetry.at("last_stream").at("ttft_ms").is_null());
+        CHECK(telemetry.at("last_stream").at("first_token_at_ms").as_int() > 0);
+        std::printf("[PASS] GET /v1/streams EOS-first token timestamps\n");
+    }
+
+    // Unmeasured durations are null in telemetry and skipped by latency histograms.
+    {
+        HttpServerConfig mcfg;
+        mcfg.host = "127.0.0.1";
+        mcfg.port = 0;
+        mcfg.model_id = "m";
+        mcfg.enable_stream_telemetry = true;
+        auto failed_gen = [](const GenerationRequest&, const TokenEmitFn&, GenerationStats& st) {
+            st.error = "simulated failure";
+            st.finish_reason = "error";
+        };
+        HttpServer srv_metrics(mcfg, tok, failed_gen);
+        const int metrics_port = srv_metrics.start(&err);
+        CHECK(metrics_port > 0);
+        const std::string body = "{\"model\":\"m\",\"prompt\":\"Hi\",\"max_tokens\":4}";
+        const std::string post =
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body;
+        (void)raw_http_call(metrics_port, post);
+        const std::string metrics = raw_http_call(
+            metrics_port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        srv_metrics.stop();
+        CHECK(metrics.find("spark_cu_requests_total 1") != std::string::npos);
+        CHECK(metrics.find("spark_cu_request_prefill_time_seconds_count") != std::string::npos);
+        CHECK(metrics.find("spark_cu_request_prefill_time_seconds_count{model_name=\"m\"} 0") != std::string::npos);
+        CHECK(metrics.find("vllm:request_decode_time_seconds_count{model_name=\"m\"} 0") != std::string::npos);
+        std::printf("[PASS] unmeasured durations skipped by metrics histograms\n");
+    }
+
+    // Retention is enforced on reads, and retained model metadata is bounded.
+    {
+        HttpServerConfig rcfg;
+        rcfg.host = "127.0.0.1";
+        rcfg.port = 0;
+        rcfg.model_id = "m";
+        rcfg.enable_stream_telemetry = true;
+        rcfg.max_stream_records = 2;
+        rcfg.stream_retention_ms = 10;
+        auto retention_gen = [&](const GenerationRequest& req,
+                                 const TokenEmitFn& emit_token,
+                                 GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.completion_tokens = 1;
+            st.prefill_ms = 1.0;
+            st.decode_ms = 1.0;
+            st.finish_reason = "stop";
+            const auto ids = tok.encode("OK");
+            if (!ids.empty()) emit_token(ids[0]);
+        };
+        HttpServer srv_retention(rcfg, tok, retention_gen);
+        const int retention_port = srv_retention.start(&err);
+        CHECK(retention_port > 0);
+        const std::string long_model = std::string(255, 'x') + "\xC3\xA9" + std::string(44, 'y');
+        const std::string body =
+            "{\"model\":\"" + long_model + "\",\"prompt\":\"Hi\",\"max_tokens\":4}";
+        const std::string post =
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body;
+        (void)raw_http_call(retention_port, post);
+        auto initial = json::parse(http_body(raw_http_call(
+            retention_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n")));
+        CHECK(initial.at("last_stream").at("model").as_string() == std::string(255, 'x'));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        auto expired = json::parse(http_body(raw_http_call(
+            retention_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n")));
+        srv_retention.stop();
+        CHECK(expired.at("last_stream").is_null());
+        std::printf("[PASS] GET /v1/streams retention and metadata bounds\n");
+    }
+
+    // A non-loopback peer cannot enumerate telemetry even when the server binds
+    // to all interfaces and the feature flag is enabled.
+    {
+        HttpServerConfig rcfg;
+        rcfg.host = "0.0.0.0";
+        rcfg.port = 0;
+        rcfg.model_id = "m";
+        rcfg.enable_stream_telemetry = true;
+        auto noop_gen = [](const GenerationRequest&, const TokenEmitFn&, GenerationStats&) {};
+        HttpServer srv_remote(rcfg, tok, noop_gen);
+        const int remote_port = srv_remote.start(&err);
+        CHECK(remote_port > 0);
+        const std::string peer = non_loopback_ipv4();
+        std::string remote_response;
+        if (!peer.empty()) {
+            remote_response = raw_http_call(
+                remote_port, "GET /v1/streams HTTP/1.1\r\nHost: localhost\r\n\r\n", peer);
+        }
+        srv_remote.stop();
+        if (!peer.empty()) {
+            CHECK(!remote_response.empty());
+            CHECK(remote_response.find("404 Not Found") != std::string::npos);
+        }
+        std::printf("[PASS] GET /v1/streams non-loopback rejection%s\n",
+                    peer.empty() ? " (skipped: no non-loopback IPv4)" : "");
+    }
+
+    // Browser-facing requests cannot use DNS rebinding, cross-site fetch, or
+    // CORS to read the local telemetry endpoint.
+    {
+        HttpServerConfig bcfg;
+        bcfg.host = "127.0.0.1";
+        bcfg.port = 0;
+        bcfg.model_id = "m";
+        bcfg.enable_stream_telemetry = true;
+        auto noop_gen = [](const GenerationRequest&, const TokenEmitFn&, GenerationStats&) {};
+        HttpServer srv_browser(bcfg, tok, noop_gen);
+        const int browser_port = srv_browser.start(&err);
+        CHECK(browser_port > 0);
+        auto get_streams = [&](const std::string& headers) {
+            return raw_http_call(browser_port, "GET /v1/streams HTTP/1.1\r\n" + headers + "\r\n");
+        };
+        const std::string normal = get_streams("Host: localhost\r\n");
+        const std::string bad_host = get_streams("Host: attacker.example\r\n");
+        const std::string bad_fetch = get_streams(
+            "Host: localhost\r\nSec-Fetch-Site: cross-site\r\n");
+        const std::string bad_origin = get_streams(
+            "Host: localhost\r\nOrigin: http://attacker.example\r\n");
+        const std::string same_origin = get_streams(
+            "Host: localhost\r\nOrigin: http://localhost\r\nSec-Fetch-Site: same-origin\r\n");
+        const std::string preflight = raw_http_call(
+            browser_port,
+            "OPTIONS /v1/streams HTTP/1.1\r\nHost: localhost\r\n"
+            "Origin: http://attacker.example\r\nAccess-Control-Request-Method: GET\r\n\r\n");
+        srv_browser.stop();
+        CHECK(normal.find("200 OK") != std::string::npos);
+        CHECK(normal.find("Access-Control-Allow-Origin") == std::string::npos);
+        CHECK(same_origin.find("200 OK") != std::string::npos);
+        for (const auto* response : {&bad_host, &bad_fetch, &bad_origin, &preflight}) {
+            CHECK(response->find("404 Not Found") != std::string::npos);
+            CHECK(response->find("Access-Control-Allow-Origin") == std::string::npos);
+        }
+        std::printf("[PASS] GET /v1/streams browser-boundary hardening\n");
     }
 
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");

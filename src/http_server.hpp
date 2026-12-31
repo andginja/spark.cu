@@ -3,6 +3,7 @@
 #include "tekken.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -11,7 +12,9 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace chonk {
@@ -56,13 +59,14 @@ struct GenerationStats {
     int32_t completion_tokens    = 0;
     int32_t mtp_proposed         = 0;
     int32_t mtp_accepted         = 0;
-    double prefill_ms            = 0.0;
-    double decode_ms             = 0.0;
-    // Wall-clock timings measured by HttpServer around dispatch (ms).
+    // Wall-clock timings measured by HttpServer/scheduler (ms).
     // -1.0 means "not measured"; >= 0.0 is an observation (including 0.0), so
-    // Prometheus histograms can record measured-zero latencies instead of dropping them.
-    // ttft_ms: dispatch start -> first emitted token (queue + prefill included).
-    // e2e_ms: dispatch start -> dispatch return. queue_ms: scheduler enqueue -> admission (scheduler only).
+    // Prometheus histograms and telemetry can distinguish measured-zero from
+    // unmeasured values. ttft_ms: dispatch start -> first emitted token
+    // (queue + prefill included). e2e_ms: dispatch start -> dispatch return.
+    // queue_ms: scheduler enqueue -> admission (scheduler only).
+    double prefill_ms            = -1.0;
+    double decode_ms             = -1.0;
     double ttft_ms              = -1.0;
     double e2e_ms               = -1.0;
     double queue_ms             = -1.0;
@@ -95,7 +99,7 @@ struct PromptLogprobsResult {
     std::vector<float> prompt_logprobs;
     int32_t first_token = -1;
     float first_token_logprob = 0.0f;
-    double prefill_ms = 0.0;
+    double prefill_ms = -1.0; // -1 means the backend did not measure prefill time
 };
 
 using PromptLogprobsFn = std::function<bool(const std::vector<int32_t>& prompt_ids,
@@ -194,6 +198,10 @@ struct HttpServerConfig {
     // Serialize calls into GenerateFn with a mutex (safe for single-stream GPU engine).
     // Ignored (non-blocking concurrent) when a ContinuousBatchScheduler is attached.
     bool serialize_generation = true;
+    // Opt-in, loopback-only per-request telemetry at GET /v1/streams.
+    bool enable_stream_telemetry = false;
+    size_t max_stream_records = 128;
+    int64_t stream_retention_ms = 300000;
     // Max incoming HTTP request body size (default 32 MiB to accommodate 1M token-ID completion prompts).
     size_t max_body_bytes = 32u * 1024u * 1024u;
     // V12: Canonicalize tool schemas & tool-call argument JSON keys for higher prefix-cache hit rates.
@@ -243,6 +251,30 @@ struct MetricsSnapshot : TokenCounters {
     MetricHistogram decode_seconds;
     MetricHistogram request_prompt_tokens;
     MetricHistogram request_generation_tokens;
+};
+
+// Prompt-free telemetry for one generation request. Negative durations and
+// rates mean the engine has not measured them yet.
+struct StreamSnapshot {
+    std::string id;
+    std::string model;
+    std::string state = "prefill";
+    std::string finish_reason;
+    bool active = false;
+    bool streaming = false;
+    int32_t prompt_tokens = 0;
+    int32_t cached_tokens = 0;
+    int32_t generated_tokens = 0;
+    int32_t max_tokens = 0;
+    double ttft_ms = -1.0;
+    double decode_tok_s = -1.0;
+    double prefill_ms = -1.0;
+    double decode_ms = -1.0;
+    double queue_ms = -1.0;
+    double e2e_ms = -1.0;
+    int64_t started_at_ms = 0;
+    int64_t first_token_at_ms = 0;
+    int64_t finished_at_ms = 0;
 };
 
 // Zero-dependency POSIX HTTP/1.1 + SSE server for OpenAI & Anthropic APIs.
@@ -299,10 +331,33 @@ private:
     void handle_chat_completions(int fd, const std::string& body);
     void handle_anthropic_messages(int fd, const std::string& body);
 
+    class StreamFinalizer {
+    public:
+        StreamFinalizer() = default;
+        StreamFinalizer(HttpServer* server, std::string id, GenerationStats& stats)
+            : server_(server), id_(std::move(id)), stats_(&stats) {}
+        StreamFinalizer(StreamFinalizer&& other) noexcept
+            : server_(other.server_), id_(std::move(other.id_)), stats_(other.stats_) {
+            other.server_ = nullptr;
+            other.stats_ = nullptr;
+        }
+        const std::string& id() const { return id_; }
+        StreamFinalizer(const StreamFinalizer&) = delete;
+        StreamFinalizer& operator=(const StreamFinalizer&) = delete;
+        StreamFinalizer& operator=(StreamFinalizer&&) = delete;
+        ~StreamFinalizer();
+
+    private:
+        HttpServer* server_ = nullptr;
+        std::string id_;
+        GenerationStats* stats_ = nullptr;
+    };
+
     void dispatch_generation(int fd,
                              const GenerationRequest& req,
                              const TokenEmitFn& emit_token,
-                             GenerationStats& stats);
+                             GenerationStats& stats,
+                             StreamFinalizer& stream_finalizer);
 
     bool dispatch_prompt_logprobs(int fd,
                                   const std::vector<int32_t>& prompt_ids,
@@ -310,6 +365,32 @@ private:
 
     void init_histograms();
     void record_metrics(const GenerationStats& st, const std::string& request_id = "");
+
+    // Per-request telemetry is separate from aggregate metrics and never retains
+    // prompt text or message contents.
+    void handle_streams(int fd, const std::unordered_map<std::string, std::string>& headers);
+    bool stream_request_allowed(const std::unordered_map<std::string, std::string>& headers) const;
+    std::string begin_stream(const GenerationRequest& req);
+    bool record_stream_token(const std::string& id, bool only_if_empty = false);
+    void finish_stream(const std::string& id, const GenerationStats& stats);
+    void begin_stream_delivery(const std::string& id);
+    struct StreamTelemetrySnapshot {
+        std::vector<StreamSnapshot> streams;
+        bool has_last = false;
+        StreamSnapshot last;
+    };
+    StreamTelemetrySnapshot stream_snapshot();
+    void prune_streams_locked(bool make_room = false);
+    struct StreamTelemetry {
+        StreamSnapshot snapshot;
+        std::chrono::steady_clock::time_point started;
+        std::chrono::steady_clock::time_point first_token;
+        bool has_first_token = false;
+        bool delivering = false;
+    };
+    std::map<std::string, StreamTelemetry> streams_;
+    mutable std::mutex streams_mutex_;
+    std::string last_stream_id_;
 
     HttpServerConfig cfg_;
     const TekkenTokenizer& tokenizer_;
