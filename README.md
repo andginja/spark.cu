@@ -52,7 +52,7 @@ cd spark.cu
 make -j
 ```
 
-> **Arch target:** Defaults to `ARCH=sm_121a` (NVIDIA DGX Spark GB10 and RTX Spark N1X, native Blackwell `W4A4` Tensor Cores). The N1X mapping is based on the local v11 `sm_121a` build; v12 N1X runtime validation is still required. For RTX 50 / RTX PRO 6000 Blackwell (`sm_120a`), pass `make -j ARCH=sm_120a`.
+> **Arch target:** Defaults to `ARCH=sm_121a` (NVIDIA DGX Spark GB10 and RTX Spark N1X, native Blackwell `W4A4` Tensor Cores; validated on N1X with CUDA 13.4 + 1M context + Pixtral Vision). For RTX 50 / RTX PRO 6000 Blackwell (`sm_120a`), pass `make -j ARCH=sm_120a`.
 
 **Optional WebP, AVIF and HEIC input:** Install `pkg-config`, `libwebp-dev`, `libheif-dev`
 (libheif 1.13+), and the libheif AV1 and HEVC decoders (Ubuntu 24.04:

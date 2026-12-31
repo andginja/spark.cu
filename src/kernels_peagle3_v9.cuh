@@ -25,6 +25,8 @@
 // 100% CUDA-Graph & CUDA 13 Conditional IF Graph safe.
 // ============================================================================
 
+#include "safetensors_cuda.cuh"
+
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -294,6 +296,10 @@ public:
             throw std::runtime_error("PEagle3V9: mmap failed for " + path);
         }
         mapped_ = static_cast<uint8_t*>(p);
+        if (chonk::prefault_safetensor_region(mapped_, size_, path.c_str()) != cudaSuccess) {
+            close();
+            throw std::runtime_error("PEagle3V9: MADV_POPULATE_READ failed for " + path);
+        }
 
         uint64_t hdr_len = 0;
         std::memcpy(&hdr_len, mapped_, sizeof(uint64_t));
