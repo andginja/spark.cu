@@ -881,13 +881,13 @@ void ContinuousBatchScheduler::scheduler_loop() {
         return this_len;
     };
 
-    // Interleave up to N fast decode rounds (~100 ms) between 8K prefill chunks when
-    // active decode streams share the GPU with a long chunked prefill (Issue #67).
-    // Ignored when active.empty() so solo long prefills run at 100% speed; waiting short
-    // requests still preempt immediately via SRPT `pick_waiting`.
+    // Interleave 1 extra decode tick (2 decode rounds total, ~60 ms) between 8K prefill chunks
+    // when active decode streams share the GPU with a long chunked prefill (Issue #67 + sharp
+    // staggered-arrival TTFT). Ignored when active.empty() so solo long prefills run at 100% speed;
+    // waiting short requests still preempt immediately via SRPT `pick_waiting`.
     const int32_t decode_burst_between_chunks = []() {
         const char* e = std::getenv("SPARK_DECODE_BURST_BETWEEN_CHUNKS");
-        if (!e || !*e) return 4;
+        if (!e || !*e) return 1;
         return std::max<int32_t>(0, static_cast<int32_t>(std::atoi(e)));
     }();
     int32_t decode_burst_rem = 0;
@@ -1292,9 +1292,10 @@ void ContinuousBatchScheduler::scheduler_loop() {
                     sid, std::move(next_st), p_len, pr.cached_prefix_tokens, prefill_ms, pr.first_token);
                 prefill_tokens_spent += std::max<int32_t>(1, p_len - std::max<int32_t>(0, pr.cached_prefix_tokens));
 
-                // Yield to decode whenever we have active decode streams and just spent a substantial prefill
-                // (>= min(tick_budget, 16384)) so newly prefilled streams emit visible tokens immediately!
-                if (!active.empty() && prefill_tokens_spent >= std::min<int32_t>(tick_budget, 16384)) {
+                // Yield to decode whenever we have active decode streams and just completed a substantial
+                // prefill (>= min(tick_budget, 4096)) so newly prefilled streams emit visible tokens
+                // immediately instead of stacking back-to-back multi-second prefills!
+                if (!active.empty() && prefill_tokens_spent >= std::min<int32_t>(tick_budget, 4096)) {
                     break;
                 }
             } else if (best_pf_idx < prefilling.size()) {

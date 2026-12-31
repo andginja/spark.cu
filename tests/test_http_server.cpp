@@ -539,7 +539,36 @@ int main(int argc, char** argv) {
             CHECK(last_captured.images.size() == 1);
             CHECK(last_captured.images[0].media_type == "image/jpeg");
             CHECK(last_captured.images[0].data_base64 == "BBBB");
+            CHECK(last_captured.format_opts.prefill_empty_think == false);
             std::printf("[PASS] Reasoning effort, thinking_budget, tool_choice=none & multimodal OpenAI/Anthropic images\n");
+        }
+
+        // 9d2. Disabled thinking (`chat_template_kwargs.thinking=false` / `enable_thinking=false` / `reasoning_effort=none`)
+        //      must set `prefill_empty_think=true` so token #1 generated is immediately visible content.
+        {
+            const std::string bodies[] = {
+                "{\"model\":\"m\",\"max_tokens\":16,\"chat_template_kwargs\":{\"thinking\":false},"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+                "{\"model\":\"m\",\"max_tokens\":16,\"chat_template_kwargs\":{\"enable_thinking\":false},"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+                "{\"model\":\"m\",\"max_tokens\":16,\"reasoning_effort\":\"none\","
+                "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+            };
+            for (const auto& body : bodies) {
+                std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                  "Content-Type: application/json\r\nContent-Length: " +
+                                  std::to_string(body.size()) + "\r\n\r\n" + body;
+                auto r = raw_http_call(port2, req);
+                CHECK(r.find("200 OK") != std::string::npos);
+                std::lock_guard<std::mutex> lk(cap_mu);
+                CHECK(last_captured.sampling.thinking_budget == 0);
+                CHECK(last_captured.format_opts.reasoning_effort.empty());
+                CHECK(last_captured.format_opts.prefill_empty_think == true);
+                CHECK(last_captured.prompt_ids.size() >= 2);
+                CHECK(last_captured.prompt_ids[last_captured.prompt_ids.size() - 2] == tok.special().think);
+                CHECK(last_captured.prompt_ids.back() == tok.special().think_end);
+            }
+            std::printf("[PASS] Thinking-disabled prompt pre-closes [THINK][/THINK] for immediate visible TTFT\n");
         }
 
         // 9e. 4 concurrent non-blocking HTTP SSE clients overlap simultaneously

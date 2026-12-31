@@ -1910,7 +1910,125 @@ int main(int argc, char** argv) {
             CHECK(lens[0] == 32768); // Chunk 0 ran solo before peer arrived
             CHECK(lens[1] == 8192);  // Chunk 1 dropped to chunk_sz while peer was waiting!
         }
-        std::printf("[PASS] Issue #67: per-chunk prefill yielding (SRPT aging reset + waiting chunk_sz + ban_tool_calls)\n");
+
+        // 17c. Staggered 15.5K prompts under default SchedulerConfig (kDefaultPrefillChunkTokens=16384):
+        //      req 0 must yield to decode right after its solo prefill instead of stacking req 1 back-to-back,
+        //      and req 1 must complete single-shot (zero chunk split overhead) then immediately decode together!
+        {
+            CHECK(kDefaultPrefillChunkTokens == 16384);
+            class StaggeredYieldBackend : public IBatchBackend {
+            public:
+                int32_t max_batch_size() const override { return 4; }
+                bool supports_chunked_prefill() const override { return true; }
+
+                std::function<void()> on_req0_prefill_start;
+
+                PrefillResult prefill_slot(int32_t slot_id,
+                                           const std::vector<int32_t>& prompt_ids,
+                                           const SamplingParams& sampling,
+                                           const std::vector<ImageAttachment>&) override {
+                    if (sampling.seed == 300 && on_req0_prefill_start) on_req0_prefill_start();
+                    std::lock_guard<std::mutex> lk(mu_);
+                    slot_seed_[slot_id] = sampling.seed;
+                    events_.push_back("pf:" + std::to_string(sampling.seed) + ":" + std::to_string(prompt_ids.size()));
+                    PrefillResult r;
+                    r.ok = true;
+                    r.first_token = 100;
+                    return r;
+                }
+
+                PrefillResult prefill_slot_chunk(int32_t slot_id,
+                                                 const std::vector<int32_t>&,
+                                                 int32_t chunk_offset,
+                                                 int32_t chunk_len,
+                                                 bool is_final,
+                                                 const SamplingParams& sampling,
+                                                 const std::vector<ImageAttachment>&) override {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    slot_seed_[slot_id] = sampling.seed;
+                    events_.push_back("chunk:" + std::to_string(sampling.seed) + ":" +
+                                      std::to_string(chunk_offset) + "+" + std::to_string(chunk_len));
+                    PrefillResult r;
+                    r.ok = true;
+                    r.next_chunk_offset = chunk_offset + chunk_len;
+                    if (is_final) r.first_token = 100;
+                    return r;
+                }
+
+                std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& active) override {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    std::string tag = "dec:";
+                    std::vector<BatchStepOutput> out;
+                    for (const auto& d : active) {
+                        tag += std::to_string(slot_seed_[d.slot_id]) + ",";
+                        BatchStepOutput o;
+                        o.slot_id = d.slot_id;
+                        o.token_id = 101 + d.generated_tokens;
+                        out.push_back(o);
+                    }
+                    events_.push_back(tag);
+                    return out;
+                }
+
+                void free_slot(int32_t) override {}
+
+                std::vector<std::string> events() const {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    return events_;
+                }
+
+            private:
+                mutable std::mutex mu_;
+                std::unordered_map<int32_t, int64_t> slot_seed_;
+                std::vector<std::string> events_;
+            };
+
+            StaggeredYieldBackend backend;
+            SchedulerConfig cfg;
+            cfg.max_batch = 4;
+            cfg.burst_coalesce_max_us = 0;
+            cfg.pin_pcore = false;
+            ContinuousBatchScheduler sched(backend, cfg);
+
+            std::shared_ptr<RequestHandle> h1;
+            std::atomic<bool> r1_sent{false};
+            backend.on_req0_prefill_start = [&]() {
+                if (!r1_sent.exchange(true)) {
+                    ScheduledRequest r1;
+                    r1.request_id = "stagger-1";
+                    r1.prompt_ids.assign(15461, 2);
+                    r1.sampling.seed = 301;
+                    r1.sampling.max_tokens = 4;
+                    h1 = sched.submit(std::move(r1));
+                }
+            };
+
+            sched.start();
+            ScheduledRequest r0;
+            r0.request_id = "stagger-0";
+            r0.prompt_ids.assign(15458, 1);
+            r0.sampling.seed = 300;
+            r0.sampling.max_tokens = 8;
+            auto h0 = sched.submit(std::move(r0));
+
+            (void)h0->wait();
+            CHECK(r1_sent.load());
+            (void)h1->wait();
+            sched.stop();
+
+            const auto ev = backend.events();
+            // Expected sequence prefix:
+            //   [0] pf:300:15458  (req 0 solo prefill)
+            //   [1] dec:300,      (req 0 yields to decode BEFORE req 1 starts!)
+            //   [2] pf:301:15461  (req 1 single-shot prefill without chunk split overhead)
+            //   [3] dec:300,301,  (both decode together immediately!)
+            CHECK(ev.size() >= 4);
+            CHECK(ev[0] == "pf:300:15458");
+            CHECK(ev[1] == "dec:300,");
+            CHECK(ev[2] == "pf:301:15461");
+            CHECK(ev[3] == "dec:300,301,");
+        }
+        std::printf("[PASS] Issue #67 + staggered C4: per-chunk prefill yielding (SRPT aging reset + waiting chunk_sz + immediate post-prefill decode yield + ban_tool_calls)\n");
     }
 
     std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");

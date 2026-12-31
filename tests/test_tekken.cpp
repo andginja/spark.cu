@@ -211,6 +211,20 @@ int main(int argc, char** argv) {
         auto none_ids = tok.format_chat_v15({{"user", "Hi", "", {}, ""}}, none_opts);
         CHECK(tok.decode(none_ids, false) == "<s>[INST]Hi[/INST]");
 
+        // Verify prefill_empty_think appends [THINK][/THINK] for fresh assistant turns,
+        // and never corrupts assistant prefix continuation.
+        ChatFormatOptions nothink_opts;
+        nothink_opts.reasoning_effort = "";
+        nothink_opts.prefill_empty_think = true;
+        auto nothink_ids = tok.format_chat_v15({{"user", "Hi", "", {}, ""}}, nothink_opts);
+        CHECK(tok.decode(nothink_ids, false) == "<s>[INST]Hi[/INST][THINK][/THINK]");
+
+        ChatFormatOptions cont_opts = nothink_opts;
+        cont_opts.continue_final_message = true;
+        auto cont_ids = tok.format_chat_v15(
+            {{"user", "Hi", "", {}, ""}, {"assistant", "Partial", "", {}, ""}}, cont_opts);
+        CHECK(tok.decode(cont_ids, false) == "<s>[INST]Hi[/INST]Partial");
+
         std::printf("[PASS] Mistral v15 chat template (system/tools/model_settings low|high|max/think/tool_calls/tool_results)\n");
     }
 

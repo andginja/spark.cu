@@ -99,6 +99,9 @@ struct ChatFormatOptions {
     bool add_bos = true;
     // If true and final message is assistant, do not append </s> (prefix continuation).
     bool continue_final_message = false;
+    // If true (thinking explicitly disabled), append [THINK][/THINK] after [/INST] so
+    // generation starts immediately with visible content on token 1 (0 wasted completion tokens).
+    bool prefill_empty_think = false;
     // Optional: include [CALL_ID] token in tool calls/results (false = standard Tekken v15 wire format).
     bool include_call_id = false;
 };

@@ -1081,11 +1081,14 @@ void parse_reasoning_and_budget(const json::Value& root,
     //    `extra_body.reasoning_effort`, Anthropic `output_config.effort`)
     const json::Value* ctk = root.get("chat_template_kwargs");
     if (ctk && ctk->is_object()) {
-        if (const auto* et = ctk->get("enable_thinking"); et && et->is_bool() && !et->b_val) {
+        const auto* et = ctk->get("enable_thinking");
+        const auto* tk = ctk->get("thinking");
+        if ((et && et->is_bool() && !et->b_val) || (tk && tk->is_bool() && !tk->b_val)) {
             thinking_disabled = true;
             req.sampling.thinking_budget = 0;
             req.sampling.reasoning_effort = "none";
             req.format_opts.reasoning_effort = "";
+            req.format_opts.prefill_empty_think = true;
         }
     }
 
@@ -1134,6 +1137,7 @@ void parse_reasoning_and_budget(const json::Value& root,
 
     if (req.sampling.thinking_budget == 0) {
         req.format_opts.reasoning_effort = "";
+        req.format_opts.prefill_empty_think = true;
         if (req.sampling.reasoning_effort.empty()) req.sampling.reasoning_effort = "none";
     }
 }

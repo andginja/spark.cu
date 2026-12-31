@@ -2724,6 +2724,15 @@ FormattedChatPrompt TekkenTokenizer::format_chat_v15_multimodal(
         }
     }
 
+    // When thinking is explicitly disabled and we are starting a fresh assistant turn,
+    // pre-close an empty [THINK][/THINK] block so token #1 generated after prefill is
+    // immediately visible content (zero wasted completion tokens, immediate visible TTFT).
+    if (opts.prefill_empty_think && !messages.empty() &&
+        !(messages.back().role == "assistant" && opts.continue_final_message)) {
+        tokens.push_back(special_.think);
+        tokens.push_back(special_.think_end);
+    }
+
     return out;
 }
 
