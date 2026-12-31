@@ -363,6 +363,16 @@ int main(int argc, char** argv) {
         }
         CHECK(frames.size() >= 4);
         CHECK(frames.back() == "[DONE]");
+        // Every frame before [DONE] MUST parse as JSON: the finish chunk once
+        // dropped the closing brace of its choice object, which strict clients
+        // (LiteLLM, the OpenAI SDK) reject at the end of an otherwise good stream.
+        for (size_t i = 0; i + 1 < frames.size(); ++i) {
+            (void)json::parse(frames[i]);
+        }
+        // Frame right before the usage chunk carries finish_reason inside a
+        // complete choice object.
+        auto finish_frame = json::parse(frames[frames.size() - 3]);
+        CHECK(finish_frame.at("choices").as_array()[0].at("finish_reason").as_string() == "stop");
         // Frame right before [DONE] MUST have choices: [] and exact usage!
         auto usage_frame = json::parse(frames[frames.size() - 2]);
         CHECK(usage_frame.at("choices").as_array().empty());
