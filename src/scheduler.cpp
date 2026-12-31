@@ -719,6 +719,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
         slot.desc.prompt_tokens = p_len;
         slot.desc.generated_tokens = 0;
         slot.desc.sampling = slot.state->req.sampling;
+        slot.desc.ban_tool_calls = slot.state->req.sampling.ban_tool_calls;
         slot.desc.think_end_token_id = think_end_id;
         slot.use_think_guard = cfg_.enable_think_guard && slot.state->req.enable_think_guard;
         slot.decode_start_us = now_steady_us();
@@ -821,10 +822,11 @@ void ContinuousBatchScheduler::scheduler_loop() {
             return 0;
         }
         const int32_t rem = ps.prompt_tokens - ps.chunk_offset;
-        // Interleave at fine `chunk_sz` (8192 tok ~0.75s) whenever decode streams are active;
+        // Interleave at fine `chunk_sz` whenever decode streams are active OR peers are waiting;
         // run full 32768-tok chunks when solo unless SPARK_PREFILL_CHUNK was explicitly set.
         const int32_t solo_chunk = has_explicit_chunk ? chunk_sz : std::max<int32_t>(chunk_sz, 32768);
-        const int32_t eff_chunk_sz = active.empty() ? solo_chunk : chunk_sz;
+        const int32_t eff_chunk_sz =
+            (active.empty() && waiting_count_.load(std::memory_order_relaxed) == 0) ? solo_chunk : chunk_sz;
         const int32_t this_len = std::min(rem, eff_chunk_sz);
         const bool is_final = (ps.chunk_offset + this_len >= ps.prompt_tokens);
 
@@ -865,6 +867,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                                      ? std::min(pr.next_chunk_offset, ps.prompt_tokens)
                                      : (ps.chunk_offset + this_len);
         ps.chunk_offset = next_off;
+        ps.last_progress_us = now_steady_us();
 
         if (is_final || ps.chunk_offset >= ps.prompt_tokens) {
             ps.done = true;
@@ -877,6 +880,17 @@ void ContinuousBatchScheduler::scheduler_loop() {
         }
         return this_len;
     };
+
+    // Interleave up to N fast decode rounds (~100 ms) between 8K prefill chunks when
+    // active decode streams share the GPU with a long chunked prefill (Issue #67).
+    // Ignored when active.empty() so solo long prefills run at 100% speed; waiting short
+    // requests still preempt immediately via SRPT `pick_waiting`.
+    const int32_t decode_burst_between_chunks = []() {
+        const char* e = std::getenv("SPARK_DECODE_BURST_BETWEEN_CHUNKS");
+        if (!e || !*e) return 4;
+        return std::max<int32_t>(0, static_cast<int32_t>(std::atoi(e)));
+    }();
+    int32_t decode_burst_rem = 0;
 
     while (true) {
       try {
@@ -1129,15 +1143,17 @@ void ContinuousBatchScheduler::scheduler_loop() {
             const bool has_free_slot =
                 static_cast<int32_t>(active.size() + prefilling.size()) < max_batch_;
 
-            // Find best in-progress chunked prefill by SRPT (shortest remaining tokens)
+            // Find best in-progress chunked prefill by SRPT (shortest remaining tokens).
+            // Age from `last_progress_us` rather than `enqueued_us` so an actively advancing
+            // long prompt never accumulates phantom wait aging and starves late short requests.
             size_t best_pf_idx = prefilling.size();
             double best_pf_score = std::numeric_limits<double>::infinity();
             for (size_t i = 0u; i < prefilling.size(); ++i) {
                 if (prefilling[i].done) continue;
                 const int32_t rem = std::max<int32_t>(1, prefilling[i].prompt_tokens - prefilling[i].chunk_offset);
                 const double sc = cfg_.enable_srpt
-                                      ? srpt_priority_score(rem, prefilling[i].state->enqueued_us, now_us)
-                                      : static_cast<double>(i);
+                                      ? srpt_priority_score(rem, prefilling[i].last_progress_us, now_us)
+                                      : static_cast<double>(rem);
                 if (sc < best_pf_score) {
                     best_pf_score = sc;
                     best_pf_idx = i;
@@ -1208,6 +1224,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                     ps.prompt_tokens = prompt_len;
                     ps.chunk_offset = 0;
                     ps.started_us = now_us;
+                    ps.last_progress_us = now_us;
                     prefilling.push_back(std::move(ps));
                     prefilling_slots_count_.store(prefilling.size(), std::memory_order_relaxed);
 
@@ -1218,6 +1235,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                         prefilling.pop_back();
                         prefilling_slots_count_.store(prefilling.size(), std::memory_order_relaxed);
                     }
+                    decode_burst_rem = decode_burst_between_chunks;
                     // Yield right after one long chunk so active decode slots run without stalling
                     // (or if no active slots yet, loop back to check for shorter SRPT arrivals!).
                     break;
@@ -1280,6 +1298,10 @@ void ContinuousBatchScheduler::scheduler_loop() {
                     break;
                 }
             } else if (best_pf_idx < prefilling.size()) {
+                if (!active.empty() && decode_burst_rem > 0) {
+                    --decode_burst_rem;
+                    break;
+                }
                 // Advance the highest-priority (shortest remaining) chunked prefill by ONE chunk
                 const int32_t spent = step_one_prefill_chunk(prefilling[best_pf_idx]);
                 prefill_tokens_spent += spent;
@@ -1288,6 +1310,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                     prefilling.erase(prefilling.begin() + static_cast<std::ptrdiff_t>(best_pf_idx));
                     prefilling_slots_count_.store(prefilling.size(), std::memory_order_relaxed);
                 }
+                decode_burst_rem = decode_burst_between_chunks;
                 // Always yield after one chunk so active decodes run and new short SRPT arrivals can preempt!
                 break;
             } else {
@@ -1351,6 +1374,7 @@ void ContinuousBatchScheduler::scheduler_loop() {
                 dst.generated_tokens = src.generated_tokens;
                 dst.think_end_logit_bias = src.think_end_logit_bias;
                 dst.force_close_think = src.force_close_think;
+                dst.ban_tool_calls = src.ban_tool_calls;
             }
             if (active[i].use_think_guard) {
                 const auto& tg = active[i].think_guard;

@@ -777,7 +777,8 @@ __global__ void __launch_bounds__(128, 4) dflash_gqa_attn_bf16_kernel(
     int B, int n_q_heads, int n_kv_heads, int head_dim,
     int ctx_len_imm, const int32_t* __restrict__ d_ctx_len,
     int ring_size, int window,
-    int ctx_delta = 0, int cache_cap = 0, int is_causal = 0) {
+    int ctx_delta = 0, int cache_cap = 0, int is_causal = 0,
+    int ctx_start_imm = 0, const int32_t* __restrict__ d_ctx_start = nullptr) {
 
     const int h = blockIdx.x;
     const int b = blockIdx.y;
@@ -795,7 +796,8 @@ __global__ void __launch_bounds__(128, 4) dflash_gqa_attn_bf16_kernel(
     const float scale = rsqrtf(static_cast<float>(head_dim));
 
     // Exact sliding window visibility: query_pos = ctx_len + b; visible if (query_pos - key_pos < window)
-    int kv_start = 0;
+    int kv_start = (d_ctx_start != nullptr) ? *d_ctx_start : ctx_start_imm;
+    if (kv_start < 0) kv_start = 0;
     if (window > 0) {
         const int min_pos = (ctx_len + b) - window + 1;
         if (min_pos > kv_start) kv_start = min_pos;
@@ -953,7 +955,8 @@ __global__ void __launch_bounds__(256, 3) dflash_gqa_attn_grouped3_bf16_kernel(
     int B, int n_q_heads, int n_kv_heads,
     int ctx_len_imm, const int32_t* __restrict__ d_ctx_len,
     int ring_size, int window,
-    int ctx_delta = 0, int cache_cap = 0, int is_causal = 0) {
+    int ctx_delta = 0, int cache_cap = 0, int is_causal = 0,
+    int ctx_start_imm = 0, const int32_t* __restrict__ d_ctx_start = nullptr) {
 
     const int qg  = static_cast<int>(blockIdx.x);
     const int b   = static_cast<int>(blockIdx.y);
@@ -972,7 +975,8 @@ __global__ void __launch_bounds__(256, 3) dflash_gqa_attn_grouped3_bf16_kernel(
     if (ring_size <= 0 && cache_cap > 0 && ctx_len > cache_cap) ctx_len = cache_cap;
     const float scale = rsqrtf(static_cast<float>(kHeadDim));
 
-    int kv_start = 0;
+    int kv_start = (d_ctx_start != nullptr) ? *d_ctx_start : ctx_start_imm;
+    if (kv_start < 0) kv_start = 0;
     if (window > 0) {
         const int min_pos = (ctx_len + b) - window + 1;
         if (min_pos > kv_start) kv_start = min_pos;
@@ -1179,7 +1183,8 @@ __global__ void __launch_bounds__(512, 2) dflash_gqa_attn_shared_kv_kernel(
     int ctx_len_imm, const int32_t* __restrict__ d_ctx_len,
     int ring_size, int window,
     int ctx_delta, int cache_cap, int is_causal,
-    int num_splits) {
+    int num_splits,
+    int ctx_start_imm = 0, const int32_t* __restrict__ d_ctx_start = nullptr) {
 
     constexpr int kHeadDim = 128;
     const int ratio           = n_q_heads / n_kv_heads;
@@ -1196,7 +1201,8 @@ __global__ void __launch_bounds__(512, 2) dflash_gqa_attn_shared_kv_kernel(
     if (ring_size <= 0 && cache_cap > 0 && ctx_len > cache_cap) ctx_len = cache_cap;
 
     // Earliest cached KV position needed by ANY token b in 0..B-1 is b = 0
-    int cta_kv_start = 0;
+    int cta_kv_start = (d_ctx_start != nullptr) ? *d_ctx_start : ctx_start_imm;
+    if (cta_kv_start < 0) cta_kv_start = 0;
     if (window > 0) {
         const int min_pos0 = ctx_len - window + 1;
         if (min_pos0 > cta_kv_start) cta_kv_start = min_pos0;
@@ -1487,7 +1493,8 @@ __global__ void __launch_bounds__(32, 16) dflash_gqa_attn_shared_kv_reduce_kerne
     int ctx_len_imm, const int32_t* __restrict__ d_ctx_len,
     int ring_size, int window,
     int ctx_delta, int cache_cap,
-    int num_splits) {
+    int num_splits,
+    int ctx_start_imm = 0, const int32_t* __restrict__ d_ctx_start = nullptr) {
 
     const int h = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
@@ -1497,7 +1504,8 @@ __global__ void __launch_bounds__(32, 16) dflash_gqa_attn_shared_kv_reduce_kerne
     if (ctx_len < 0) ctx_len = 0;
     if (ring_size <= 0 && cache_cap > 0 && ctx_len > cache_cap) ctx_len = cache_cap;
 
-    int cta_kv_start = 0;
+    int cta_kv_start = (d_ctx_start != nullptr) ? *d_ctx_start : ctx_start_imm;
+    if (cta_kv_start < 0) cta_kv_start = 0;
     if (window > 0) {
         const int min_pos0 = ctx_len - window + 1;
         if (min_pos0 > cta_kv_start) cta_kv_start = min_pos0;
@@ -1563,7 +1571,8 @@ inline bool launch_dflash_gqa_attn_shared_kv_impl(
     int ctx_len_imm, const int32_t* d_ctx_len,
     int ring_size, int window,
     int ctx_delta, int cache_cap, int is_causal,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int ctx_start_imm = 0, const int32_t* d_ctx_start = nullptr) {
 
     if (B < 4 || B > 16 || head_dim != 128 || n_q_heads <= 0 || n_kv_heads <= 0 ||
         (n_q_heads % n_kv_heads) != 0) {
@@ -1585,12 +1594,14 @@ inline bool launch_dflash_gqa_attn_shared_kv_impl(
             q, k_cache_bf16, v_cache_bf16, k_cache_fp8, v_cache_fp8, kv_scale_cache,
             k_noise, v_noise, out,
             B, n_q_heads, n_kv_heads,
-            ctx_len_imm, d_ctx_len, ring_size, window, ctx_delta, cache_cap, is_causal, num_splits);
+            ctx_len_imm, d_ctx_len, ring_size, window, ctx_delta, cache_cap, is_causal, num_splits,
+            ctx_start_imm, d_ctx_start);
 
         if (num_splits > 1) {
             dflash_gqa_attn_shared_kv_reduce_kernel<<<dim3(n_q_heads, B), 32, 0, stream>>>(
                 out, B, n_q_heads,
-                ctx_len_imm, d_ctx_len, ring_size, window, ctx_delta, cache_cap, num_splits);
+                ctx_len_imm, d_ctx_len, ring_size, window, ctx_delta, cache_cap, num_splits,
+                ctx_start_imm, d_ctx_start);
         }
         return true;
     };
@@ -1612,11 +1623,13 @@ inline bool launch_dflash_gqa_attn_shared_kv_bf16(
     int ctx_len_imm, const int32_t* d_ctx_len,
     int ring_size, int window,
     int ctx_delta = 0, int cache_cap = 0, int is_causal = 0,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    int ctx_start_imm = 0, const int32_t* d_ctx_start = nullptr) {
     return launch_dflash_gqa_attn_shared_kv_impl<false>(
         q, k_cache, v_cache, nullptr, nullptr, nullptr, k_noise, v_noise, out,
         B, n_q_heads, n_kv_heads, head_dim,
-        ctx_len_imm, d_ctx_len, ring_size, window, ctx_delta, cache_cap, is_causal, stream);
+        ctx_len_imm, d_ctx_len, ring_size, window, ctx_delta, cache_cap, is_causal, stream,
+        ctx_start_imm, d_ctx_start);
 }
 
 inline bool launch_dflash_gqa_attn_shared_kv_fp8(
@@ -1631,11 +1644,13 @@ inline bool launch_dflash_gqa_attn_shared_kv_fp8(
     int ctx_len_imm, const int32_t* d_ctx_len,
     int ring_size, int window,
     int ctx_delta = 0, int cache_cap = 0, int is_causal = 0,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    int ctx_start_imm = 0, const int32_t* d_ctx_start = nullptr) {
     return launch_dflash_gqa_attn_shared_kv_impl<true>(
         q, nullptr, nullptr, k_cache_fp8, v_cache_fp8, kv_scale_cache, k_noise, v_noise, out,
         B, n_q_heads, n_kv_heads, head_dim,
-        ctx_len_imm, d_ctx_len, ring_size, window, ctx_delta, cache_cap, is_causal, stream);
+        ctx_len_imm, d_ctx_len, ring_size, window, ctx_delta, cache_cap, is_causal, stream,
+        ctx_start_imm, d_ctx_start);
 }
 
 inline void launch_dflash_gqa_attn_bf16(
@@ -1649,27 +1664,31 @@ inline void launch_dflash_gqa_attn_bf16(
     int ctx_len_imm, const int32_t* d_ctx_len,
     int ring_size, int window,
     int ctx_delta = 0, int cache_cap = 0, int is_causal = 0,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    int ctx_start_imm = 0, const int32_t* d_ctx_start = nullptr) {
     if (B <= 0 || n_q_heads <= 0 || n_kv_heads <= 0) return;
     if (dflash_shared_kv_enabled() &&
         launch_dflash_gqa_attn_shared_kv_bf16(
             q, k_cache, v_cache, k_noise, v_noise, out,
             B, n_q_heads, n_kv_heads, head_dim,
             ctx_len_imm, d_ctx_len, ring_size, window,
-            ctx_delta, cache_cap, is_causal, stream)) {
+            ctx_delta, cache_cap, is_causal, stream,
+            ctx_start_imm, d_ctx_start)) {
         return;
     }
     if (head_dim == 128 && (n_q_heads % n_kv_heads) == 0 && ((n_q_heads / n_kv_heads) % 3) == 0) {
         dflash_gqa_attn_grouped3_bf16_kernel<<<dim3(n_q_heads / 3, B), 256, 0, stream>>>(
             q, k_cache, v_cache, k_noise, v_noise, out,
             B, n_q_heads, n_kv_heads, ctx_len_imm, d_ctx_len,
-            ring_size, window, ctx_delta, cache_cap, is_causal);
+            ring_size, window, ctx_delta, cache_cap, is_causal,
+            ctx_start_imm, d_ctx_start);
     } else {
         dflash_gqa_attn_bf16_kernel<<<dim3(n_q_heads, B), 128, 0, stream>>>(
             q, k_cache, v_cache, k_noise, v_noise, out,
             B, n_q_heads, n_kv_heads, head_dim,
             ctx_len_imm, d_ctx_len, ring_size, window,
-            ctx_delta, cache_cap, is_causal);
+            ctx_delta, cache_cap, is_causal,
+            ctx_start_imm, d_ctx_start);
     }
 }
 
@@ -1689,7 +1708,8 @@ __global__ void __launch_bounds__(128, 4) dflash_gqa_attn_fp8_kernel(
     int B, int n_q_heads, int n_kv_heads, int head_dim,
     int ctx_len_imm, const int32_t* __restrict__ d_ctx_len,
     int ring_size, int window,
-    int ctx_delta = 0, int cache_cap = 0, int is_causal = 0) {
+    int ctx_delta = 0, int cache_cap = 0, int is_causal = 0,
+    int ctx_start_imm = 0, const int32_t* __restrict__ d_ctx_start = nullptr) {
 
     const int h = blockIdx.x;
     const int b = blockIdx.y;
@@ -1703,7 +1723,8 @@ __global__ void __launch_bounds__(128, 4) dflash_gqa_attn_fp8_kernel(
     if (ring_size <= 0 && cache_cap > 0 && ctx_len > cache_cap) ctx_len = cache_cap;
     const float scale = rsqrtf(static_cast<float>(head_dim));
 
-    int kv_start = 0;
+    int kv_start = (d_ctx_start != nullptr) ? *d_ctx_start : ctx_start_imm;
+    if (kv_start < 0) kv_start = 0;
     if (window > 0) {
         const int min_pos = (ctx_len + b) - window + 1;
         if (min_pos > kv_start) kv_start = min_pos;
@@ -1872,7 +1893,8 @@ __global__ void __launch_bounds__(256, 3) dflash_gqa_attn_grouped3_fp8_kernel(
     int B, int n_q_heads, int n_kv_heads,
     int ctx_len_imm, const int32_t* __restrict__ d_ctx_len,
     int ring_size, int window,
-    int ctx_delta = 0, int cache_cap = 0, int is_causal = 0) {
+    int ctx_delta = 0, int cache_cap = 0, int is_causal = 0,
+    int ctx_start_imm = 0, const int32_t* __restrict__ d_ctx_start = nullptr) {
 
     const int qg   = static_cast<int>(blockIdx.x);
     const int b    = static_cast<int>(blockIdx.y);
@@ -1891,7 +1913,8 @@ __global__ void __launch_bounds__(256, 3) dflash_gqa_attn_grouped3_fp8_kernel(
     if (ring_size <= 0 && cache_cap > 0 && ctx_len > cache_cap) ctx_len = cache_cap;
     const float scale = rsqrtf(static_cast<float>(kHeadDim));
 
-    int kv_start = 0;
+    int kv_start = (d_ctx_start != nullptr) ? *d_ctx_start : ctx_start_imm;
+    if (kv_start < 0) kv_start = 0;
     if (window > 0) {
         const int min_pos = (ctx_len + b) - window + 1;
         if (min_pos > kv_start) kv_start = min_pos;
@@ -2093,27 +2116,31 @@ inline void launch_dflash_gqa_attn_fp8(
     int ctx_len_imm, const int32_t* d_ctx_len,
     int ring_size, int window,
     int ctx_delta = 0, int cache_cap = 0, int is_causal = 0,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    int ctx_start_imm = 0, const int32_t* d_ctx_start = nullptr) {
     if (B <= 0 || n_q_heads <= 0 || n_kv_heads <= 0) return;
     if (dflash_shared_kv_enabled() &&
         launch_dflash_gqa_attn_shared_kv_fp8(
             q, k_cache_fp8, v_cache_fp8, kv_scale_cache, k_noise, v_noise, out,
             B, n_q_heads, n_kv_heads, head_dim,
             ctx_len_imm, d_ctx_len, ring_size, window,
-            ctx_delta, cache_cap, is_causal, stream)) {
+            ctx_delta, cache_cap, is_causal, stream,
+            ctx_start_imm, d_ctx_start)) {
         return;
     }
     if (head_dim == 128 && (n_q_heads % n_kv_heads) == 0 && ((n_q_heads / n_kv_heads) % 3) == 0) {
         dflash_gqa_attn_grouped3_fp8_kernel<<<dim3(n_q_heads / 3, B), 256, 0, stream>>>(
             q, k_cache_fp8, v_cache_fp8, kv_scale_cache, k_noise, v_noise, out,
             B, n_q_heads, n_kv_heads, ctx_len_imm, d_ctx_len,
-            ring_size, window, ctx_delta, cache_cap, is_causal);
+            ring_size, window, ctx_delta, cache_cap, is_causal,
+            ctx_start_imm, d_ctx_start);
     } else {
         dflash_gqa_attn_fp8_kernel<<<dim3(n_q_heads, B), 128, 0, stream>>>(
             q, k_cache_fp8, v_cache_fp8, kv_scale_cache, k_noise, v_noise, out,
             B, n_q_heads, n_kv_heads, head_dim,
             ctx_len_imm, d_ctx_len, ring_size, window,
-            ctx_delta, cache_cap, is_causal);
+            ctx_delta, cache_cap, is_causal,
+            ctx_start_imm, d_ctx_start);
     }
 }
 

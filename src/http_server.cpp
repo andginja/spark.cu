@@ -533,7 +533,8 @@ bool send_http_response(int fd, int status_code, const char* status_text,
 }
 
 void send_json_error(int fd, int status, const char* status_text,
-                     const char* err_type, std::string_view msg, const char* code = nullptr) {
+                     const char* err_type, std::string_view msg, const char* code = nullptr,
+                     std::string_view extra_headers = {}) {
     std::string body = "{\"error\":{\"message\":";
     append_json_escaped(body, msg);
     body += ",\"type\":";
@@ -543,17 +544,18 @@ void send_json_error(int fd, int status, const char* status_text,
         append_json_escaped(body, code);
     }
     body += "}}";
-    send_http_response(fd, status, status_text, "application/json", body);
+    send_http_response(fd, status, status_text, "application/json", body, extra_headers);
 }
 
 void send_anthropic_error(int fd, int status, const char* status_text,
-                          const char* err_type, std::string_view msg) {
+                          const char* err_type, std::string_view msg,
+                          std::string_view extra_headers = {}) {
     std::string body = "{\"type\":\"error\",\"error\":{\"type\":";
     append_json_escaped(body, err_type);
     body += ",\"message\":";
     append_json_escaped(body, msg);
     body += "}}";
-    send_http_response(fd, status, status_text, "application/json", body);
+    send_http_response(fd, status, status_text, "application/json", body, extra_headers);
 }
 
 // OpenAI error `type`/`code` of a failed generation, shared by the HTTP and SSE error payloads
@@ -649,13 +651,22 @@ std::string to_lower_ascii(std::string_view s) {
     return out;
 }
 
-struct HttpRequest {
-    std::string method;
-    std::string path;
-    std::string query;
-    std::unordered_map<std::string, std::string> headers; // lowercased keys
-    std::string body;
-};
+std::string_view trim_ascii_ws(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+    return sv;
+}
+
+bool constant_time_equals(std::string_view a, std::string_view b) {
+    const size_t max_len = std::max(a.size(), b.size());
+    volatile unsigned char diff = (a.size() == b.size()) ? 0u : 1u;
+    for (size_t i = 0; i < max_len; ++i) {
+        const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0u;
+        const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0u;
+        diff = static_cast<unsigned char>(diff | static_cast<unsigned char>(ca ^ cb));
+    }
+    return diff == 0u;
+}
 
 enum class ChunkedStatus {
     Incomplete,
@@ -1736,6 +1747,28 @@ void HttpServer::accept_loop() {
     }
 }
 
+bool HttpServer::is_authorized(const HttpRequest& req) const {
+    if (cfg_.api_key.empty()) return true;
+
+    if (auto it = req.headers.find("authorization"); it != req.headers.end()) {
+        std::string_view val = trim_ascii_ws(it->second);
+        constexpr size_t kBearerLen = 6; // "bearer"
+        if (val.size() > kBearerLen &&
+            to_lower_ascii(val.substr(0, kBearerLen)) == "bearer" &&
+            (val[kBearerLen] == ' ' || val[kBearerLen] == '\t')) {
+            std::string_view token = trim_ascii_ws(val.substr(kBearerLen));
+            if (constant_time_equals(token, cfg_.api_key)) return true;
+        }
+    }
+
+    if (auto it = req.headers.find("x-api-key"); it != req.headers.end()) {
+        std::string_view token = trim_ascii_ws(it->second);
+        if (constant_time_equals(token, cfg_.api_key)) return true;
+    }
+
+    return false;
+}
+
 void HttpServer::handle_client(int client_fd) {
     HttpRequest req;
     int read_status = 0;
@@ -1767,14 +1800,6 @@ void HttpServer::handle_client(int client_fd) {
         handle_health(client_fd);
         return;
     }
-    if (req.method == "GET" && req.path == "/v1/models") {
-        handle_models(client_fd);
-        return;
-    }
-    if (req.method == "GET" && req.path == "/v1/streams") {
-        handle_streams(client_fd, req.headers);
-        return;
-    }
     if (req.method == "GET" && req.path == "/metrics") {
         bool want_json = (req.query.find("format=json") != std::string::npos);
         auto it = req.headers.find("accept");
@@ -1782,6 +1807,32 @@ void HttpServer::handle_client(int client_fd) {
             want_json = true;
         }
         handle_metrics(client_fd, want_json);
+        return;
+    }
+
+    if (!cfg_.api_key.empty()) {
+        const bool protected_path =
+            (req.path.rfind("/v1/", 0) == 0) || (req.path == "/tokenize");
+        if (protected_path && !is_authorized(req)) {
+            if (req.path == "/v1/messages") {
+                send_anthropic_error(client_fd, 401, "Unauthorized", "authentication_error",
+                                     "Invalid or missing API key",
+                                     "WWW-Authenticate: Bearer\r\n");
+            } else {
+                send_json_error(client_fd, 401, "Unauthorized", "authentication_error",
+                                "Invalid or missing API key", "invalid_api_key",
+                                "WWW-Authenticate: Bearer\r\n");
+            }
+            return;
+        }
+    }
+
+    if (req.method == "GET" && req.path == "/v1/models") {
+        handle_models(client_fd);
+        return;
+    }
+    if (req.method == "GET" && req.path == "/v1/streams") {
+        handle_streams(client_fd, req.headers);
         return;
     }
     if (req.method == "POST" && (req.path == "/tokenize" || req.path == "/v1/tokenize")) {
@@ -2950,6 +3001,9 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             }
         }
     }
+    req.sampling.ban_tool_calls =
+        (req.format_opts.tools_json.empty() && req.format_opts.tools.empty()) ||
+        req.format_opts.tool_choice == "none";
 
     // Messages (text + multimodal image_url/image + assistant tool_calls + tool name/tool_call_id)
     const auto* msgs = root.get("messages");
@@ -3362,6 +3416,9 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
             return;
         }
     }
+    req.sampling.ban_tool_calls =
+        (req.format_opts.tools_json.empty() && req.format_opts.tools.empty()) ||
+        req.format_opts.tool_choice == "none";
 
     // Optional top-level `system` (string OR array of {type:"text", text, cache_control?})
     if (const auto* sys = root.get("system")) {

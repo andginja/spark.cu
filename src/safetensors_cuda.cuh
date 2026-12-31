@@ -39,6 +39,11 @@ struct PinnedStage {
         }
         return ptr;
     }
+    void release() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (ptr) { cudaFreeHost(ptr); ptr = nullptr; }
+        cap = 0;
+    }
     ~PinnedStage() { if (ptr) cudaFreeHost(ptr); }
 };
 
@@ -68,23 +73,32 @@ struct PreadPool {
     int done_count = 0;
 
     explicit PreadPool(int n) : n_workers(std::max(1, n)) {
+        spawn_locked();
+    }
+    void spawn_locked() {
+        if (!threads.empty()) return;
+        stop = false;
         const uint64_t start_gen = gen;
         threads.reserve(static_cast<size_t>(n_workers));
         for (int i = 0; i < n_workers; ++i) {
             threads.emplace_back([this, start_gen]() { worker(start_gen); });
         }
     }
-    ~PreadPool() {
+    void release() {
+        std::vector<std::thread> to_join;
         {
             std::lock_guard<std::mutex> lk(mu);
+            if (threads.empty()) return;
             stop = true;
             ++gen;
+            to_join.swap(threads);
         }
         cv_start.notify_all();
-        for (auto& t : threads) {
+        for (auto& t : to_join) {
             if (t.joinable()) t.join();
         }
     }
+    ~PreadPool() { release(); }
     void worker(uint64_t seen) {
         for (;;) {
             int fd = -1;
@@ -121,6 +135,7 @@ struct PreadPool {
     }
     bool read_all(int fd, uint64_t off, uint8_t* dst, size_t len, size_t max_chunk) {
         std::unique_lock<std::mutex> lk(mu);
+        if (threads.empty()) spawn_locked();
         job_fd = fd; job_off = off; job_dst = dst; job_len = len;
         size_t cs = (len + static_cast<size_t>(n_workers) - 1) / static_cast<size_t>(n_workers);
         const size_t min_chunk = 64ULL << 10;
@@ -153,12 +168,14 @@ struct BigCopyBufs {
     size_t cap = 0;
     cudaEvent_t ev[2] = {nullptr, nullptr};
     bool pending[2] = {false, false};
-    ~BigCopyBufs() {
+    ~BigCopyBufs() { release(); }
+    void release() {
         for (int i = 0; i < 2; ++i) {
-            if (pending[i] && ev[i]) cudaEventSynchronize(ev[i]);
-            if (ev[i]) cudaEventDestroy(ev[i]);
-            if (buf[i]) cudaFreeHost(buf[i]);
+            if (pending[i] && ev[i]) { cudaEventSynchronize(ev[i]); pending[i] = false; }
+            if (ev[i]) { cudaEventDestroy(ev[i]); ev[i] = nullptr; }
+            if (buf[i]) { cudaFreeHost(buf[i]); buf[i] = nullptr; }
         }
+        cap = 0;
     }
     bool ensure(size_t n) {
         if (cap >= n) return true;
@@ -209,6 +226,14 @@ inline bool pread_into(int fd, uint64_t off, uint8_t* dst, size_t len) {
         static_cast<size_t>(std::max(64, env_int("CHONK_PREAD_CHUNK_KB", 512))) << 10;
     if (len <= (256ULL << 10)) return pread_exact(fd, off, dst, len);
     return pread_pool().read_all(fd, off, dst, len, max_chunk);
+}
+
+// Reclaim per-thread pinned staging buffers (~256 MiB) and idle pread worker threads
+// right after model loading completes so they do not linger during long-running serving.
+inline void release_loader_resources() {
+    pinned_stage().release();
+    big_copy_bufs().release();
+    pread_pool().release();
 }
 
 }  // namespace load_io

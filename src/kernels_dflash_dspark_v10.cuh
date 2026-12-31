@@ -1232,6 +1232,161 @@ __global__ void __launch_bounds__(256, 4) dspark_gather_beam_cond_emb_v12_kernel
         : __float2bfloat16_rn(0.0f);
 }
 
+// Build W=3 Batched-Beam causal conditioning token IDs + Pass-1 root prior snapshot (CUDA-Graph safe, 0 spills!)
+//   - m == 0:               anchor_tok (*d_anchor_tok)
+//   - w == 0, m > 0:        beam_toks[0 * M + (m - 1)]
+//   - w > 0, 0 < m <= fp:   beam_toks[0 * M + (m - 1)]
+//   - w > 0, m > fp:        beam_toks[w * M + (m - 1)]
+//   - d_beam_root_prior[w]: snapshots Pass-1 d_beam_surv[w * M + fp] BEFORE survival head overwrites d_beam_surv!
+// Grid: W, Block: 32
+__global__ void __launch_bounds__(32, 8) dspark_build_beam3_cond_ids_v12_kernel(
+    const int32_t* __restrict__ d_anchor_tok,       // [1] root anchor token
+    const int32_t* __restrict__ d_beam_toks,        // [W, M] Pass-1 drafted tokens
+    const float*   __restrict__ d_beam_surv,        // [W, M] Pass-1 beam survivals
+    const int32_t* __restrict__ d_beam_fork_pos,    // [W] fork depths ({0, 0, 0 or 1})
+    int32_t*       __restrict__ d_beam_cond_ids,    // [W, M] output conditioning token IDs
+    float*         __restrict__ d_beam_root_prior,  // optional [W] Pass-1 root prior snapshot
+    int W,
+    int M) {
+
+    const int w = static_cast<int>(blockIdx.x);
+    if (w >= W || M <= 0) return;
+
+    int fp = (d_beam_fork_pos != nullptr) ? d_beam_fork_pos[w] : ((w == 2) ? 1 : 0);
+    if (w == 0 || fp < 0) fp = 0;
+    if (fp >= M) fp = M - 1;
+
+    const int32_t anchor = (d_anchor_tok != nullptr) ? *d_anchor_tok : -1;
+    for (int m = static_cast<int>(threadIdx.x); m < M; m += static_cast<int>(blockDim.x)) {
+        int32_t cid;
+        if (m == 0) {
+            cid = anchor;
+        } else if (w == 0 || m <= fp) {
+            cid = d_beam_toks[m - 1];
+        } else {
+            cid = d_beam_toks[static_cast<size_t>(w) * M + (m - 1)];
+        }
+        d_beam_cond_ids[static_cast<size_t>(w) * M + m] = cid;
+    }
+    if (threadIdx.x == 0 && d_beam_root_prior != nullptr) {
+        d_beam_root_prior[w] = (d_beam_surv != nullptr)
+            ? d_beam_surv[static_cast<size_t>(w) * M + fp]
+            : 0.0f;
+    }
+}
+
+// Merge DSpark-refined Top-32 logits into d_beam_toks[w * M + m] (CUDA-Graph safe, 0 spills!)
+//   - w == 0:    updates all m in [0..M-1] (greedy argmax at T=0, exact Top-32 sample at T>0)
+//                and refreshes out_primary_toks + out_probs for lossless T>0 verification.
+//   - w == 1, 2: updates ONLY m > fp, STRICTLY PRESERVING d_beam_toks[w * M + fp] (causality
+//                invariant: at m == 0 all 3 beams see identical (h_bb[0], anchor_tok), so
+//                overwriting m == fp would collapse stems 1 & 2 into stem 0!).
+// Grid: M, Block: 32 (1 warp per slot)
+__global__ void __launch_bounds__(32, 8) dspark_merge_refined_beam_toks_v12_kernel(
+    const float*    __restrict__ top_v,            // [M, 32] refined Top-32 logits for beam w
+    const int32_t*  __restrict__ top_i,            // [M, 32] refined Top-32 vocab IDs for beam w
+    const int32_t*  __restrict__ d_beam_fork_pos,  // [W] fork depths ({0, 0, 0 or 1})
+    int32_t*        __restrict__ d_beam_toks,      // [W, M] in-place beam tokens
+    int32_t*        __restrict__ out_primary_toks, // optional [M] (pass for w == 0)
+    float*          __restrict__ out_probs,        // optional [M, 32] (pass for w == 0)
+    const float*    __restrict__ d_temp,           // optional [1] device temperature (pass for w == 0)
+    const uint64_t* __restrict__ d_seed,           // optional [1] device RNG seed (pass for w == 0)
+    int w,
+    int M) {
+
+    const int m    = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x); // 0..31
+    if (m >= M) return;
+
+    if (w > 0) {
+        int fp = (d_beam_fork_pos != nullptr) ? d_beam_fork_pos[w] : ((w == 2) ? 1 : 0);
+        if (fp < 0) fp = 0;
+        if (fp >= M) fp = M - 1;
+        if (m <= fp) return;
+        if (d_beam_toks[static_cast<size_t>(w) * M + fp] < 0) return;
+    }
+
+    const int32_t tid_k = top_i[static_cast<size_t>(m) * 32 + lane];
+    const float   raw_v = top_v[static_cast<size_t>(m) * 32 + lane];
+    const float   val_k = (tid_k >= 0 && isfinite(raw_v)) ? raw_v : -INFINITY;
+
+    float   bv = val_k;
+    int32_t bi = tid_k;
+    int     bk = lane;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        const int     ok = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+        const bool better = (ov != bv)
+            ? (ov > bv)
+            : (((oi >= 0) ? static_cast<uint32_t>(oi) : 0xFFFFFFFFu) <
+               ((bi >= 0) ? static_cast<uint32_t>(bi) : 0xFFFFFFFFu));
+        if (better) {
+            bv = ov;
+            bi = oi;
+            bk = ok;
+        }
+    }
+
+    if (w > 0) {
+        if (lane == 0 && bi >= 0) {
+            d_beam_toks[static_cast<size_t>(w) * M + m] = bi;
+        }
+        return;
+    }
+
+    const float eff_temp  = (d_temp != nullptr) ? *d_temp : 0.0f;
+    const float eff_inv_t = (eff_temp > 0.0f) ? (1.0f / eff_temp) : 1.0f;
+    const float w_k = isfinite(bv)
+        ? (isfinite(val_k) ? expf((val_k - bv) * eff_inv_t) : 0.0f)
+        : ((lane == bk) ? 1.0f : 0.0f);
+    float sum_w = w_k;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_w += __shfl_xor_sync(0xFFFFFFFFu, sum_w, off);
+    }
+    const float prob_k = (sum_w > 0.0f) ? (w_k / sum_w) : ((lane == bk) ? 1.0f : 0.0f);
+    if (out_probs != nullptr) {
+        out_probs[static_cast<size_t>(m) * 32 + lane] = prob_k;
+    }
+
+    __shared__ float   s_p[32];
+    __shared__ int32_t s_id[32];
+    s_p[lane]  = prob_k;
+    s_id[lane] = tid_k;
+    __syncwarp();
+
+    if (lane == 0) {
+        int chosen_k = bk;
+        if (eff_temp > 0.0f) {
+            uint64_t rng = ((d_seed != nullptr) ? *d_seed : 0ULL) +
+                           0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(m + 17);
+            rng = (rng ^ (rng >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            rng = (rng ^ (rng >> 27)) * 0x94D049BB133111EBULL;
+            rng ^= (rng >> 31);
+            const float u = static_cast<float>((rng >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+            float cdf = 0.0f;
+            bool picked = false;
+            int last_pos_k = bk;
+            for (int k = 0; k < 32; ++k) {
+                if (s_p[k] > 0.0f && s_id[k] >= 0) last_pos_k = k;
+                cdf += s_p[k];
+                if (!picked && u < cdf && s_id[k] >= 0) {
+                    chosen_k = k;
+                    picked = true;
+                }
+            }
+            if (!picked) chosen_k = last_pos_k;
+        }
+        const int32_t chosen_tok = s_id[chosen_k];
+        if (chosen_tok >= 0) {
+            d_beam_toks[m] = chosen_tok;
+            if (out_primary_toks != nullptr) out_primary_toks[m] = chosen_tok;
+        }
+    }
+}
+
 // Calibrated EVICT Per-(Beam, Slot) Survival Head (`d_head=768 -> 64 -> 1`, SiLU + sigmoid)
 // Grid: W * M, Block: 64 (1 thread per hidden unit j in 0..63, < 3 us, 0 spills!)
 __global__ void __launch_bounds__(64, 8) dspark_l2_survival_head_v12_kernel(

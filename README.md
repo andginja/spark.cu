@@ -1,32 +1,33 @@
 # spark.cu
 
-![spark.cu v12.0 — Bare-Metal CUDA 13 Inference Engine for NVIDIA DGX Spark](assets/benchmark_card.png)
+![spark.cu v12.1 — Bare-Metal CUDA 13 Inference Engine for NVIDIA DGX Spark](assets/benchmark_card.png)
 
 **Standalone Bare-Metal C++17 / CUDA 13 LLM Inference Engine Engineered for NVIDIA DGX Spark (`GB10 sm_121a`)**
 
 No Python. No PyTorch. No Docker. No vLLM. One static CUDA 13 binary (`build/spark-cu`) written from scratch (`base_engine: null`) to saturate GB10's `273 GB/s` unified LPDDR5X bus and Blackwell `sm_121a` `W4A4` NVFP4/MXFP4 Tensor Cores.
 
-> **🏆 `spark.cu v12.0` (`v12-crown`) sets a new `#1` All-Time SparkModelBench Ranked Protocol 5 Record (`SparkIndex 99.4` strict `--no-global-sam`)** for `NemoChonk-Nano-95B-A7B-Preview` on 1× DGX Spark — widening the lead over **both** `SparkChonk 0.8.0` (`98.6` Legacy / `97.1` Protocol 5) and `spark.cu v11.0.1` (`99.0`), while **`v12-turbo` hits `99.0` (`12/12` Quality, `117.5 tok/s` Prose, `121.2 tok/s` at real `temp=1.0`)**. New 1× Spark family records in **Staggered C4 (`14.25s`, `0.039s` gap)**, **Concurrency (`242.5` C4 / `354.9` C8 strict)**, **Prose Decode (`117.5 tok/s`)**, and **128K Cold Prefill (`10,589 tok/s`)**, with **`12/12` Quality**, **`24/24` Needles (`57.4s`)**, **`98/100` GSM8K**, **cleaner-than-SparkChonk Fidelity (`+0.0110–0.0119` short / `+0.0102` 32K, `lossy: null`)**, and **`6/6` Capabilities** — with **zero extra weight files and zero custom env vars**.
+> **🏆 `spark.cu v12.1` (`v12-crown`) sets a new `#1` All-Time SparkModelBench Ranked Protocol 5 Record (`SparkIndex 99.44` strict `--no-global-sam`, `+0.88` pts ahead of `v12.0.0`)** for `NemoChonk-Nano-95B-A7B-Preview` on 1× DGX Spark — with **`12/12` Quality solved `95.6 s` faster (`332.7 s` vs `428.3 s`)**, **`196/200 (98.0%)` GSM8K-200** (matching `v12-lossless` & Basalt v0.12.0), **`391.3 tok/s` C8 concurrency (`394.4` peak — NEW #1 record, `+37.5 tok/s`)**, **`14.30 s` Staggered C4 (`0.04 s` gap — NEW #1 record)**, **`10,664 tok/s` 131K Cold Prefill (NEW #1 record)**, **`118.7–124.1 tok/s` at real `temp=1.0`** (`DFlash2-v13-Soup50`), **`2×–10.5×` faster cold model startup** (PR #80 parallel `pread` pipeline), **0/5 Thinking-OFF phantom `[TOOL_CALLS]`**, **fixed streaming tool-call SSE JSON** (PR #76), **multi-yield chunked prefill + optional `--api-key`** (Issue #67), and **zero extra quant files**.
 
 ---
 
 ## Official SparkModelBench Ranked Protocol 5 Scoreboard (1× DGX Spark, TP=1)
 
-Verified uninterrupted single-session 7-lane + 6-capability runs on `mistralai/NemoChonk-Nano-95B-A7B-Preview` (strict `--no-global-sam`, 1M context + FP8 Pixtral Vision, `v12.0` certified build):
+Verified uninterrupted single-session 7-lane runs on `mistralai/NemoChonk-Nano-95B-A7B-Preview` (strict `--no-global-sam`, 1M context + FP8 Pixtral Vision, `v12.1` certified build):
 
-| Engine (1× DGX Spark, TP=1) | Protocol | SparkIndex | Quality | Fidelity (Short / 32K ΔNLL · Needles) | Staggered C4 (Wall / Gap) | Concurrency (C1 / C4 / C8) | Cold Prefill (8K / 32K / 128K) | Decode (Code / Prose / Struct) |
+| Engine (1× DGX Spark, TP=1) | Protocol | SparkIndex | Quality | Fidelity (NLL · Needles) | Staggered C4 (Wall / Gap) | Concurrency (C1 / C4 / C8) | Cold Prefill (8K / 32K / 131K) | Decode (Code / Prose / Struct · GM) |
 |---|---|---:|---:|---|---|---|---|---|
-| **`spark.cu v12.0` (`v12-crown`)** | **P5 (`--no-global-sam`)** | **`99.4`** (`99.41`) | **`12/12`** (`25.0`) | **`+0.0119 / +0.0102` (`lossy: null`) · `24/24` (`57.4s`)** | **`14.25s` / `0.039s`** (`20.0`) | **`105.5 / 242.5 / 354.9`** (`8.0`) | `10,293 / 11,171 / 10,549` (`14.7`) | `111.5` / `103.4` / **`254.3`** (`11.7`) |
-| **`spark.cu v12.0` (`v12-turbo`)** | **P5 (`--no-global-sam`)** | **`99.0`** (`99.02`) | **`12/12`** (`25.0`) | **`+0.0110 / +0.0113` (`lossy: null`) · `24/24`** | `14.64s` / `0.041s` (`19.7`) | `101.6 / 232.0 / 336.7` (`7.6`) | `10,341 / 11,212 /` **`10,589`** (`14.8`) | `111.7` / **`117.5`** / `235.5` (`11.9`) |
-| `spark.cu v11.0.1` (`v11-crown`) | P5 (`--no-global-sam`) | `99.0` (`98.96`) | `12/12` (`25.0`) | `+0.0140 / +0.0124` (`lossy: null`) · `24/24` | `14.35s` / `0.040s` (`20.0`) | `106.6 / 244.3 / 362.5` (`8.0`) | `10,066 / 11,171 / 10,397` (`14.6`) | **`121.8`** / `94.5` / `232.9` (`11.3`) |
-| `SparkChonk 0.8.0` (Spark) | Legacy (P4) | `98.6` (`98.63`) | `12/12` (`25.0`) | `+0.0127 / +0.013` (`lossy: null`) · `24/24` | `15.2s` (`19.2`) | `— / — / 330.9` (`7.4`) | `— /` **`11,646`** `/ —` (`15.0`) | `110.3` / `114.4` / `252.7` (`12.0`) |
-| `SparkChonk 0.8.0` (P5) | P5 | `97.1` (`97.06`) | `12/12` (`25.0`) | `+0.0122 / +0.0112` · `24/24` (`90.5s`) | `15.23s` / `0.51s` (`19.2`) | `86.8 / 217.8 / 324.2` (`7.3`) | `— / 11,620 / 10,557` (`15.0`) | `105.1` / `89.1` / `237.0` (`10.6`) |
-| `spark.cu v12.0` (`v12-lossless`) | P5 (`--no-global-sam`) | **`95.8`** (`95.78`) | **`12/12`** (`25.0`) | **`+0.0120 / +0.0129` (`lossy: null`) · `24/24`** | `15.24s` / `0.057s` (`19.2`) | `94.7 / 215.0 / 319.1` (`7.2`) | **`10,372`** `/ 11,065 / 10,434` (`14.7`) | `104.2` / `81.0` / `200.1` (`9.7`) |
-| `Sparkles v3.23.0` | P5 | `93.9` | `12/12` | `+0.007` (`lossy: null`) · `24/24` | `16.4s` | `— / — / 318.5` | `— / 8,866 / —` | `101.8` / `113.5` / `157.9` |
+| **`spark.cu v12.1` (`v12-crown`)** | **P5 (`--no-global-sam`)** | **`99.44`** 🏆 | **`12/12` (`332.7 s`)** | **`20.0/20` (`lossy: null`) · `24/24` (`57.2 s`)** | **`14.30 s` / `0.04 s`** (`20.0`) | **`100.6 / 244.3 / 391.3`** (`8.0`) | **`10,497 / 11,181 / 10,664`** (`14.8`) | `113.6 / 96.7 /` **`265.9`** (`142.9`) |
+| `spark.cu v12.0` (`v12-crown`) | P5 (`--no-global-sam`) | `98.56` *(re-anchored)* | `12/12` (`428.3 s`) | `20.0/20` (`lossy: null`) · `24/24` (`57.9 s`) | `14.41 s` / `0.04 s` (`19.9`) | `101.7 / 243.1 / 353.8` (`7.4`) | `10,250 / 11,067 / 10,435` (`14.6`) | `117.7 / 92.6 / 264.6` (`142.3`) |
+| `spark.cu v12.0` (`v12-turbo`) | P5 (`--no-global-sam`) | `99.0` *(v12.0 board)* | `12/12` (`25.0`) | `20.0/20` (`lossy: null`) · `24/24` | `14.64 s` / `0.04 s` | `101.6 / 232.0 / 336.7` | `10,341 / 11,212 / 10,589` | `111.7 /` **`117.5`** `/ 235.5` (`145.7`) |
+| `SparkChonk 0.8.0` (Spark) | Legacy (P4) | `98.6` | `12/12` (`25.0`) | `+0.0127` (`lossy: null`) · `24/24` | `15.2 s` | `— / — / 330.9` | `— /` **`11,646`** `/ —` | `110.3 / 114.4 / 252.7` |
+| `SparkChonk 0.8.0` (P5) | P5 | `97.1` | `12/12` (`25.0`) | `+0.0122 / +0.0112` · `24/24` (`90.5 s`) | `15.23 s` / `0.51 s` | `86.8 / 217.8 / 324.2` | `— / 11,620 / 10,557` | `105.1 / 89.1 / 237.0` (`130.4`) |
+| `spark.cu v12.0` (`v12-lossless`) | P5 (`--no-global-sam`) | `95.8` | `12/12` (`25.0`) | `+0.0120 / +0.0129` (`lossy: null`) · `24/24` | `15.24 s` / `0.057 s` | `94.7 / 215.0 / 319.1` | `10,372 / 11,065 / 10,434` | `104.2 / 81.0 / 200.1` (`119.1`) |
+| `Sparkles v3.23.0` | P5 | `93.9` | `12/12` | `+0.007` (`lossy: null`) · `24/24` | `16.4 s` | `— / — / 318.5` | `— / 8,866 / —` | `101.8 / 113.5 / 157.9` |
 
-- **Capabilities (`6/6` PASS across all 3 `v12` tiers):** `text`, `chat`, `tools`, `reasoning`, `context` (`1,048,576` tokens), `vision` (native FP8 Pixtral).
-- **Warm Prefix-Cache Replay (`v12-crown`):** `6 ms` @ 8K · `9 ms` @ 32K (`367×`) · `13 ms` @ 64K · `17 ms` @ 131K · **`29 ms` @ 262K** (`9.1M+ tok/s`).
-- **262K Cold Prefill:** `9,182 tok/s` (`v12-crown`) · `9,159 tok/s` (`v12-turbo`) · `9,116 tok/s` (`v12-lossless`).
+- **Capabilities (`6/6` PASS):** `text`, `chat`, `tools`, `reasoning`, `context` (`1,048,576` tokens), `vision` (native FP8 Pixtral).
+- **Warm Prefix-Cache Replay (`v12.1`):** `5–6 ms` @ 8K · `8–9 ms` @ 32K · `12 ms` @ 64K · `16 ms` @ 131K · **`28–30 ms` @ 262K** (`8.7M+ tok/s`).
+- **262K Cold Prefill:** **`9,256 tok/s`** (`v12.1-crown`, `+157 tok/s` vs `v12.0.0`).
+- **Real-World `v12.1` Throughput (`DFlash2-v13-Soup50`):** Tech2Wild C1 **`118.7–124.1 tok/s`** at real `temp=1.0` (`152–158` Math, `130–134` Reasoning/Prose, `121–124` Coding), **`134.9–137.3 tok/s`** at `temp=0.0`, **`196/200 (98.0%)` GSM8K-200**, and **`~30 s` cold startup** on Spark (`~10 s` on Gen5 NVMe).
 
 ### 3-Tier `v12.0` Certified Matrix (Protocol 5 + Tech2Wild `temp=0.0` & Real `temp=1.0` + GSM8K-100)
 
@@ -71,9 +72,9 @@ Without this option, the bundled stb decoder needs no additional libraries.
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --local-dir ./models/NemoChonk-Nano-95B-A7B-Preview
 
-# Recommended v12 Soft-KL K=32 DFlash2 block drafter (warm-started from tlwu; +11 tok/s @ temp=1.0)
-hf download andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12 \
-  --local-dir ./models/NemoChonk-Nano-95B-A7B-DFlash2-v12
+# Recommended v12.1 DFlash2-v13-Soup50 block drafter (18.5M on-policy Thinking-ON/OFF soup; 119–124 tok/s @ temp=1.0)
+hf download andginja/NemoChonk-Nano-95B-A7B-DFlash2-v13 \
+  --local-dir ./models/NemoChonk-Nano-95B-A7B-DFlash2-v13
 
 # Public 100K-trace 3-Tap EAGLE-3 drafter
 hf download andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap \
@@ -91,8 +92,25 @@ Out of the box (`.env.example`), `./scripts/launch.sh` launches **`v12-crown`** 
 > **Long Context (`>64K` up to `1M`) — Runtime Flags, No Rebuild Required:**
 > Context length and KV pool capacity are **pure runtime flags** — you never need to recompile `spark-cu` for `>64K` jobs. Either set `SPARK_MAX_SEQ` / `SPARK_KV_TOKENS` in `.env` (used by `./scripts/launch.sh`, which defaults to `1048576` / `2097152`) or pass `--max-seq 1048576 --kv-tokens 2097152` directly to `./build/spark-cu --serve` (direct `--serve` defaults to `--max-seq 131072` when omitted).
 
-> **Important — Fine-tunes & Uncensored Checkpoints (e.g., `Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked`):**
-> `andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12` (and `tlwu/NemoChonk-Nano-95B-A7B-DFlash2`) were distilled on the **Stock** checkpoint's hidden states. When serving a fine-tune like `Blackfrost-Derisked`, leave `DFLASH_DIR=` empty in `.env` so `spark.cu` uses **3-Tap EAGLE-3 + SAM** (`~100–115 tok/s` thinking / `130+ tok/s` direct `:fast`, plus full `11.2K tok/s` prefill and `355+ tok/s` concurrency).
+> **Uncensored / Derisked Checkpoint (`Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked`):**
+> `spark.cu v12.1` + **`DFlash2-v13-Soup50`** + **3-Tap EAGLE-3** works at full speed on **both** official `mistralai/NemoChonk-Nano-95B-A7B-Preview` and `Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked` (exact same `1M` context, FP8 Vision, `99.44` SparkIndex, `391 tok/s` C8, and `11.2K` cold prefill).
+>
+> ```bash
+> # 1. Download the uncensored/derisked checkpoint + DFlash2-v13 + EAGLE-3
+> hf download Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked \
+>   --local-dir ./models/NemoChonk-Nano-95B-A7B-Blackfrost-Derisked
+> hf download andginja/NemoChonk-Nano-95B-A7B-DFlash2-v13 \
+>   --local-dir ./models/NemoChonk-Nano-95B-A7B-DFlash2-v13
+> hf download andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap \
+>   eagle3_v10_crown.safetensors --local-dir ./models
+>
+> # 2. Point .env at the derisked checkpoint and launch
+> cp .env.example .env
+> sed -i 's|NemoChonk-Nano-95B-A7B-Preview|NemoChonk-Nano-95B-A7B-Blackfrost-Derisked|' .env
+> ./scripts/launch.sh
+> ```
+>
+> *(For other heavily fine-tuned checkpoints whose hidden states diverge from Stock/Derisked, leave `DFLASH_DIR=` empty in `.env` so `spark.cu` uses **3-Tap EAGLE-3 + SAM** automatically.)*
 
 ---
 
@@ -102,7 +120,7 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 
 | Preset | What It Runs | Extra Files | Best For |
 |---|---|---:|---|
-| **`v12-crown`** *(Default)* | Native MXFP4 + Bit-Plane W1 (`c=0.45`) + Adaptive Routing (`k_min=6`) + GDP PTX 8.10 ring fix + PA-MoE-Spec + EVICT + 118 tok/s Rate Bandit + M≤32 Sparse-List W2 | **`0 B`** | **Recommended daily driver & `#1` Protocol 5 (`99.4` strict, `14.25s` C4, `354.9` C8, `120.0 tok/s` @ `temp=1.0`, `12/12` Quality, `98/100` GSM8K, `lossy: null`)** |
+| **`v12-crown`** *(Default)* | Native MXFP4 + Bit-Plane W1 (`c=0.45`) + Adaptive Routing (`k_min=6`) + `PA_MIN_T=8` + Unbroken 28L SM121a PDL + EVICT + Measured-Rate Bandit + M≤32 Sparse-List W2 + `ban_tool_calls` | **`0 B`** | **Recommended daily driver & `#1` Protocol 5 (`99.44` strict, `14.30 s` C4, `391.3` C8, `119–124 tok/s` @ `temp=1.0`, `12/12` Quality in `332.7 s`, `98.0%` GSM8K-200, `lossy: null`)** |
 | **`v12-turbo`** | Non-MoE Hessian-FITQ (`1.15 GiB`) + **100% Native MXFP4 MoE** + Adaptive Routing (`k_min=6`) + EVICT + Rate Bandit (`FITQ_EORA_FILE=...`) | `1.15 GiB` | **Peak single-stream speed (`99.0` SparkIndex, `117.5 tok/s` Prose, `145.7` Decode GM, `121.2 tok/s` @ `temp=1.0`, `10,589` 128K Prefill, `12/12` Quality, `+0.0110` short ΔNLL)** |
 | **`v12-lossless`** | Strict exact `k=10` Native MXFP4 + 0-ULP `AffQ4Cert` LM Head + GDP PTX 8.10 ring fix + M≤32 Sparse-List W2 | **`0 B`** | **Strict exact `k=10` routing (`95.8` SparkIndex, `12/12` Quality, `98/100` GSM8K, `112.9 tok/s` @ `temp=1.0`, `lossy: null`)** |
 | `v11-crown` / `v11-lossless` / `v11-turbo` | Legacy `v11.0.3` presets preserved for A/B comparison | `0 B` / `1.15 GiB` | Reproducibility / A/B benchmarking |
@@ -119,6 +137,7 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_NO_GLOBAL_SAM` | `0` | Set `1` (`--no-global-sam`) for strict isolated benchmarks |
 | `SPARK_BITPLANE_INPLACE` | `0` | Set `1` for lower VRAM (`~55 GiB` instead of `~77 GiB`) |
 | `SPARK_NO_VISION` / `SPARK_EXTRA_FLAGS` | `0` / *(empty)* | Disable Pixtral Vision / pass extra CLI flags verbatim |
+| `SPARK_API_KEY` | *(empty)* | Optional API key (`--api-key`) checked via `Authorization: Bearer` or `x-api-key` (`/health`, `/metrics`, `OPTIONS` exempt; kept in env, never on `argv`) |
 | `SPARK_METRICS_NAMESPACE` | `spark_cu` | Prometheus prefix for spark-specific metrics (matches the direct binary default) — see [Observability — `/metrics`](#observability--metrics) |
 | `SPARK_ENABLE_STREAM_TELEMETRY` | `0` | Set `1` to enable the loopback-only `GET /v1/streams` diagnostic endpoint (`--enable-stream-telemetry`) |
 | `SPARK_SAM_MIN_MATCH` / `SPARK_SAM_MIN_DRAFT` | `8` / `6` | Minimum SAM match/draft lengths during EAGLE/MTP decode |
@@ -134,18 +153,18 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_PREFILL_PREALLOC_CAP` / `SPARK_SKIP_PREFILL_WARMUP` | *(auto)* / `0` | Prefill scratch preallocation cap / skip load-time prefill warmup |
 | `SPARK_V11_PF_*` | *(preset)* | v11 prefill A/B toggles (Split-2 GDP, DSA MQA MXFP8, W2 T128 TMA, exact tap skip, dual-stream, `WHT16_SHW2/GDPWO` ...; empty string means default) |
 
-### Recommended `.env` Configurations (KV Headroom)
+### Recommended `.env` Configurations (GB10 128 GB UMA Headroom)
 
-The FP8 KV pool uses `~5.8 KiB/token` (`~11.6 GiB` per 2M tokens) and also holds prefix snapshots. Keep `SPARK_KV_TOKENS` above `SPARK_MAX_BATCH * SPARK_MAX_SEQ` for your expected full-length workload; otherwise startup logs warn that few full-length chats fit, and long bursts can evict snapshots or exhaust the pool.
+The FP8 KV pool uses **`6,004 B/token`** (`5.59 GiB` per 1M tokens; `11.18 GiB` per 2M tokens) and also holds prefix snapshots. On a **128 GB DGX Spark / GB10**, stock `v12-crown` (`SPARK_BITPLANE_INPLACE=0`) uses `~76.4 GiB` weights + workspace, leaving **`~18.5 GiB` `MemAvailable`** at `SPARK_KV_TOKENS=2097152`. Setting **`SPARK_BITPLANE_INPLACE=1`** frees **`~22 GiB`** so you can scale the KV pool to 4M–6M tokens safely.
 
-| Workload | `SPARK_MAX_BATCH` / `SPARK_BATCH_MTP` | `SPARK_MAX_SEQ` | `SPARK_KV_TOKENS` | Full-length slots | KV VRAM |
+| Workload | `SPARK_MAX_BATCH` / `BATCH_MTP` | `SPARK_MAX_SEQ` | `SPARK_KV_TOKENS` | KV Pool | Est. GB10 `MemAvailable` (`INPLACE=0` / `INPLACE=1`) |
 |---|---:|---:|---:|---:|---:|
-| Single user / manual long-context | 2 / 2 | 1,048,576 | 3,145,728 | 3 | ~17.4 GiB |
-| Balanced 4-way | 4 / 4 | 1,048,576 | 6,291,456 | 6 | ~34.8 GiB |
-| 8-way 512K | 8 / 8 | 524,288 | 5,242,880 | 10 | ~29.0 GiB |
-| 8-way 256K | 8 / 8 | 262,144 | 3,145,728 | 12 | ~17.4 GiB |
+| Default 8-agent (`2M` pool) | 8 / 8 | 1,048,576 | 2,097,152 | 11.2 GiB | **~18.5 GiB** / ~40 GiB |
+| Single user / 3× 1M | 2 / 2 | 1,048,576 | 3,145,728 | 16.8 GiB | ~13 GiB / **~35 GiB** |
+| 8-way 256K–450K agents | 8 / 8 | 524,288 | 4,194,304 | 22.4 GiB | ~7 GiB (tight) / **~29 GiB** |
+| Balanced 4-way 1M (`INPLACE=1`) | 4 / 4 | 1,048,576 | 6,291,456 | 33.6 GiB | OOM (`INPLACE=0`) / **~18 GiB** |
 
-Start with the row matching your expected concurrent long-context workload; lower `SPARK_MAX_BATCH` or `SPARK_MAX_SEQ` if unified memory is tight, or set `SPARK_BITPLANE_INPLACE=1` to free VRAM.
+Start with the row matching your expected concurrent long-context workload; set `SPARK_BITPLANE_INPLACE=1` whenever `SPARK_KV_TOKENS >= 3,145,728` on 128 GB GB10.
 
 ---
 

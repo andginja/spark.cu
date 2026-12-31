@@ -2573,6 +2573,257 @@ int main(int argc, char** argv) {
         std::printf("[PASS] GET /v1/streams browser-boundary hardening\n");
     }
 
+    // Thinking-OFF phantom [TOOL_CALLS] fix: ban_tool_calls plumbing on OpenAI & Anthropic endpoints.
+    {
+        HttpServerConfig bcfg;
+        bcfg.host = "127.0.0.1";
+        bcfg.port = 0;
+        bcfg.model_id = "m";
+        std::atomic<int> last_ban_flag{-1};
+        auto capture_gen = [&](const GenerationRequest& req,
+                               const TokenEmitFn& emit_token,
+                               GenerationStats& st) {
+            last_ban_flag.store(req.sampling.ban_tool_calls ? 1 : 0);
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.completion_tokens = 1;
+            st.prefill_ms = 1.0;
+            st.decode_ms = 1.0;
+            st.finish_reason = "stop";
+            const auto ids = tok.encode("OK");
+            if (!ids.empty()) emit_token(ids[0]);
+        };
+        HttpServer srv_ban(bcfg, tok, capture_gen);
+        const int ban_port = srv_ban.start(&err);
+        CHECK(ban_port > 0);
+
+        auto post_ban = [&](const std::string& path, const std::string& body) {
+            return raw_http_call(
+                ban_port,
+                "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n" + body);
+        };
+
+        // OpenAI /v1/chat/completions: no tools -> ban_tool_calls == true
+        last_ban_flag.store(-1);
+        auto r = post_ban("/v1/chat/completions",
+                          "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(last_ban_flag.load() == 1);
+
+        // OpenAI /v1/chat/completions: tools provided + tool_choice=="none" -> ban_tool_calls == true
+        last_ban_flag.store(-1);
+        r = post_ban("/v1/chat/completions",
+                     "{\"model\":\"m\",\"tool_choice\":\"none\","
+                     "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}],"
+                     "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(last_ban_flag.load() == 1);
+
+        // OpenAI /v1/chat/completions: tools provided -> ban_tool_calls == false
+        last_ban_flag.store(-1);
+        r = post_ban("/v1/chat/completions",
+                     "{\"model\":\"m\","
+                     "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}],"
+                     "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(last_ban_flag.load() == 0);
+
+        // Anthropic /v1/messages: no tools -> ban_tool_calls == true
+        last_ban_flag.store(-1);
+        r = post_ban("/v1/messages",
+                     "{\"model\":\"m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(last_ban_flag.load() == 1);
+
+        // Anthropic /v1/messages: tools provided + tool_choice={"type":"none"} -> ban_tool_calls == true
+        last_ban_flag.store(-1);
+        r = post_ban("/v1/messages",
+                     "{\"model\":\"m\",\"max_tokens\":16,\"tool_choice\":{\"type\":\"none\"},"
+                     "\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],"
+                     "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(last_ban_flag.load() == 1);
+
+        // Anthropic /v1/messages: tools provided -> ban_tool_calls == false
+        last_ban_flag.store(-1);
+        r = post_ban("/v1/messages",
+                     "{\"model\":\"m\",\"max_tokens\":16,"
+                     "\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],"
+                     "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(last_ban_flag.load() == 0);
+
+        srv_ban.stop();
+        std::printf("[PASS] SamplingParams::ban_tool_calls plumbing (OpenAI + Anthropic)\n");
+    }
+
+    // Issue #67: Optional API key authentication (Authorization: Bearer & x-api-key).
+    {
+        auto ok_gen = [&](const GenerationRequest& req,
+                          const TokenEmitFn& emit_token,
+                          GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.completion_tokens = 1;
+            st.prefill_ms = 1.0;
+            st.decode_ms = 1.0;
+            st.finish_reason = "stop";
+            const auto ids = tok.encode("OK");
+            if (!ids.empty()) emit_token(ids[0]);
+        };
+
+        // 1. Auth disabled (default empty api_key): protected endpoints allow unauthenticated requests.
+        {
+            HttpServerConfig acfg;
+            acfg.host = "127.0.0.1";
+            acfg.port = 0;
+            acfg.model_id = "m";
+            acfg.api_key = "";
+            HttpServer srv_open(acfg, tok, ok_gen);
+            const int open_port = srv_open.start(&err);
+            CHECK(open_port > 0);
+            auto r_models = raw_http_call(open_port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(r_models.find("200 OK") != std::string::npos);
+            const std::string tbody = "{\"prompt\":\"hello\"}";
+            auto r_tok = raw_http_call(
+                open_port,
+                "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(tbody.size()) + "\r\n\r\n" + tbody);
+            CHECK(r_tok.find("200 OK") != std::string::npos);
+            srv_open.stop();
+        }
+
+        // 2. Auth enabled: enforce 401 on /v1/*, /tokenize, /v1/tokenize; exempt OPTIONS, /health, /metrics.
+        {
+            HttpServerConfig acfg;
+            acfg.host = "127.0.0.1";
+            acfg.port = 0;
+            acfg.model_id = "m";
+            acfg.api_key = "sk-spark-secret-key-42";
+            HttpServer srv_auth(acfg, tok, ok_gen);
+            const int auth_port = srv_auth.start(&err);
+            CHECK(auth_port > 0);
+
+            auto send_req = [&](const std::string& method, const std::string& path,
+                                const std::string& extra_hdrs, const std::string& body = "") {
+                std::string raw = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" + extra_hdrs;
+                if (!body.empty()) {
+                    raw += "Content-Type: application/json\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\n";
+                }
+                raw += "\r\n" + body;
+                return raw_http_call(auth_port, raw);
+            };
+
+            // Exempt endpoints work without credentials
+            CHECK(send_req("GET", "/health", "").find("200 OK") != std::string::npos);
+            CHECK(send_req("GET", "/metrics", "").find("200 OK") != std::string::npos);
+            CHECK(send_req("OPTIONS", "/v1/chat/completions", "").find("204 No Content") != std::string::npos);
+
+            const std::string chat_body =
+                "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+            const std::string msg_body =
+                "{\"model\":\"m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+            const std::string tok_body = "{\"prompt\":\"hello\"}";
+
+            // Missing key -> 401 with WWW-Authenticate: Bearer + OpenAI error JSON on OpenAI/tokenize routes
+            for (const auto& resp : {
+                     send_req("GET", "/v1/models", ""),
+                     send_req("POST", "/v1/chat/completions", "", chat_body),
+                     send_req("POST", "/tokenize", "", tok_body),
+                     send_req("POST", "/v1/tokenize", "", tok_body),
+                 }) {
+                CHECK(resp.find("401 Unauthorized") != std::string::npos);
+                CHECK(resp.find("WWW-Authenticate: Bearer") != std::string::npos);
+                auto j = json::parse(http_body(resp));
+                CHECK(j.at("error").at("type").as_string() == "authentication_error");
+                CHECK(j.at("error").at("code").as_string() == "invalid_api_key");
+            }
+
+            // Missing & invalid key on /v1/messages -> 401 with WWW-Authenticate: Bearer + Anthropic error JSON
+            for (const auto& resp : {
+                     send_req("POST", "/v1/messages", "", msg_body),
+                     send_req("POST", "/v1/messages", "x-api-key: wrong-key\r\n", msg_body),
+                     send_req("POST", "/v1/messages", "Authorization: Bearer sk-spark-secret-key-4\r\n", msg_body),
+                     send_req("POST", "/v1/messages", "Authorization: Bearersk-spark-secret-key-42\r\n", msg_body),
+                 }) {
+                CHECK(resp.find("401 Unauthorized") != std::string::npos);
+                CHECK(resp.find("WWW-Authenticate: Bearer") != std::string::npos);
+                auto j = json::parse(http_body(resp));
+                CHECK(j.at("type").as_string() == "error");
+                CHECK(j.at("error").at("type").as_string() == "authentication_error");
+            }
+
+            // Valid Bearer (exact, lowercase, uppercase) -> 200 OK
+            CHECK(send_req("GET", "/v1/models", "Authorization: Bearer sk-spark-secret-key-42\r\n").find("200 OK") != std::string::npos);
+            CHECK(send_req("POST", "/v1/chat/completions", "Authorization: bearer sk-spark-secret-key-42\r\n", chat_body).find("200 OK") != std::string::npos);
+            CHECK(send_req("POST", "/v1/tokenize", "Authorization: BEARER  sk-spark-secret-key-42\r\n", tok_body).find("200 OK") != std::string::npos);
+
+            // Valid x-api-key -> 200 OK
+            CHECK(send_req("POST", "/v1/messages", "x-api-key: sk-spark-secret-key-42\r\n", msg_body).find("200 OK") != std::string::npos);
+            CHECK(send_req("POST", "/tokenize", "X-API-Key: sk-spark-secret-key-42\r\n", tok_body).find("200 OK") != std::string::npos);
+
+            srv_auth.stop();
+        }
+        std::printf("[PASS] Issue #67: optional API key auth (disabled, Bearer, x-api-key, 401 OpenAI/Anthropic, exemptions)\n");
+    }
+
+    // 36. Every streaming SSE `data: {...}` frame on /v1/chat/completions (including final finish_reason + usage)
+    //     must be strictly valid JSON!
+    {
+        auto sse_gen = [&](const GenerationRequest& req, const TokenEmitFn& emit_token, GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            for (int32_t id : tok.encode("Hello world")) {
+                ++st.completion_tokens;
+                if (!emit_token(id)) break;
+            }
+            emit_token(tok.special().eos);
+            st.finish_reason = "stop";
+        };
+        HttpServerConfig scfg = cfg;
+        scfg.port = 0;
+        HttpServer srv_sse(scfg, tok, sse_gen);
+        int p_sse = srv_sse.start(&err);
+        CHECK(p_sse > 0);
+        const std::string body =
+            "{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":true},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+        std::string raw = raw_http_call(
+            p_sse,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body);
+        CHECK(raw.find("200 OK") != std::string::npos);
+        std::string sse = http_body(raw);
+        int parsed_frames = 0;
+        bool saw_finish = false;
+        bool saw_usage = false;
+        bool saw_done = false;
+        size_t pos = 0;
+        while (pos < sse.size()) {
+            size_t nl = sse.find('\n', pos);
+            std::string line = (nl == std::string::npos) ? sse.substr(pos) : sse.substr(pos, nl - pos);
+            pos = (nl == std::string::npos) ? sse.size() : nl + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("data: ", 0) != 0) continue;
+            std::string payload = line.substr(6);
+            if (payload == "[DONE]") { saw_done = true; continue; }
+            auto j = json::parse(payload);
+            ++parsed_frames;
+            if (j.has("choices") && !j.at("choices").as_array().empty()) {
+                const auto& c0 = j.at("choices").as_array()[0];
+                if (c0.has("finish_reason") && !c0.at("finish_reason").is_null()) {
+                    CHECK(c0.at("finish_reason").as_string() == "stop");
+                    saw_finish = true;
+                }
+            }
+            if (j.has("usage") && !j.at("usage").is_null()) saw_usage = true;
+        }
+        CHECK(parsed_frames >= 3 && saw_finish && saw_usage && saw_done);
+        srv_sse.stop();
+        std::printf("[PASS] Streaming /v1/chat/completions SSE frame JSON integrity (%d frames)\n", parsed_frames);
+    }
+
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");
     return 0;
 }

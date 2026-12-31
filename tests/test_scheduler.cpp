@@ -1672,6 +1672,247 @@ int main(int argc, char** argv) {
         std::printf("[PASS] prefill client_error classification propagates through scheduler\n");
     }
 
+    // 17. Issue #67: Per-chunk prefill yielding (SRPT aging-inversion fix, waiting chunk-size cap,
+    //     and SlotDescriptor::ban_tool_calls propagation).
+    {
+        class PreemptChunkedBackend : public IBatchBackend {
+        public:
+            explicit PreemptChunkedBackend(int32_t max_b = 4, int chunk_sleep_ms = 15)
+                : max_b_(max_b), chunk_sleep_ms_(chunk_sleep_ms) {}
+
+            int32_t max_batch_size() const override { return max_b_; }
+            bool supports_chunked_prefill() const override { return true; }
+
+            std::function<void(int32_t chunk_idx, int32_t chunk_offset, int32_t chunk_len)> on_chunk;
+
+            PrefillResult prefill_slot(int32_t,
+                                       const std::vector<int32_t>& prompt_ids,
+                                       const SamplingParams& sampling,
+                                       const std::vector<ImageAttachment>&) override {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    short_prefill_chunk_idx_[sampling.seed] = long_chunks_completed_;
+                }
+                PrefillResult pr;
+                pr.ok = true;
+                pr.prompt_tokens = static_cast<int32_t>(prompt_ids.size());
+                pr.first_token = 5000 + static_cast<int32_t>(sampling.seed);
+                pr.prefill_ms = 0.5;
+                return pr;
+            }
+
+            PrefillResult prefill_slot_chunk(int32_t,
+                                             const std::vector<int32_t>& prompt_ids,
+                                             int32_t chunk_offset,
+                                             int32_t chunk_len,
+                                             bool is_final_chunk,
+                                             const SamplingParams&,
+                                             const std::vector<ImageAttachment>&) override {
+                int32_t my_idx = 0;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    my_idx = long_chunks_started_++;
+                    chunk_lens_.push_back(chunk_len);
+                }
+                if (on_chunk) on_chunk(my_idx, chunk_offset, chunk_len);
+                if (chunk_sleep_ms_ > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(chunk_sleep_ms_));
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    ++long_chunks_completed_;
+                }
+                PrefillResult pr;
+                pr.ok = true;
+                pr.prompt_tokens = static_cast<int32_t>(prompt_ids.size());
+                pr.next_chunk_offset = std::min<int32_t>(pr.prompt_tokens, chunk_offset + chunk_len);
+                pr.prefill_ms = static_cast<double>(chunk_sleep_ms_);
+                if (is_final_chunk || pr.next_chunk_offset >= pr.prompt_tokens) {
+                    pr.first_token = 2; // EOS so long finishes right after final chunk
+                }
+                return pr;
+            }
+
+            std::vector<BatchStepOutput> step_batch(const std::vector<SlotDescriptor>& active_slots) override {
+                std::lock_guard<std::mutex> lk(mu_);
+                std::vector<BatchStepOutput> outs;
+                outs.reserve(active_slots.size());
+                for (const auto& d : active_slots) {
+                    ban_tool_calls_seen_[d.sampling.seed] = d.ban_tool_calls;
+                    BatchStepOutput o;
+                    o.slot_id = d.slot_id;
+                    o.token_id = 2; // EOS on step 1
+                    outs.push_back(o);
+                }
+                return outs;
+            }
+
+            void free_slot(int32_t) override {}
+
+            int32_t short_prefill_chunk_idx(int64_t seed) const {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = short_prefill_chunk_idx_.find(seed);
+                return (it != short_prefill_chunk_idx_.end()) ? it->second : -1;
+            }
+            int32_t long_chunks_completed() const {
+                std::lock_guard<std::mutex> lk(mu_);
+                return long_chunks_completed_;
+            }
+            std::vector<int32_t> chunk_lens() const {
+                std::lock_guard<std::mutex> lk(mu_);
+                return chunk_lens_;
+            }
+            bool ban_tool_calls_seen(int64_t seed) const {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = ban_tool_calls_seen_.find(seed);
+                return (it != ban_tool_calls_seen_.end()) ? it->second : false;
+            }
+
+        private:
+            int32_t max_b_;
+            int chunk_sleep_ms_;
+            mutable std::mutex mu_;
+            int32_t long_chunks_started_ = 0;
+            int32_t long_chunks_completed_ = 0;
+            std::vector<int32_t> chunk_lens_;
+            std::unordered_map<int64_t, int32_t> short_prefill_chunk_idx_;
+            std::unordered_map<int64_t, bool> ban_tool_calls_seen_;
+        };
+
+        // 17a. After advancing >50% of a long chunked prompt under heavy SRPT aging,
+        //      late-arriving 1st, 2nd, and 3rd short requests must still preempt within 1 chunk!
+        {
+            PreemptChunkedBackend backend(/*max_b=*/4, /*chunk_sleep_ms=*/15);
+            SchedulerConfig cfg;
+            cfg.max_batch = 4;
+            cfg.enable_srpt = true;
+            cfg.prefill_chunk_tokens = 8192;
+            cfg.prefill_token_budget_per_tick = 8192;
+            // Aggressive aging: 5M tok/s so 60ms of elapsed wall time from enqueued_us
+            // would yield 300k tokens of phantom aging (> entire 262k prompt!) if not reset
+            // per chunk via last_progress_us.
+            cfg.srpt_aging_tokens_per_sec = 5000000.0;
+            cfg.burst_coalesce_max_us = 0;
+            cfg.pin_pcore = false;
+            ContinuousBatchScheduler sched(backend, cfg);
+
+            std::shared_ptr<RequestHandle> h_s1, h_s2, h_s3;
+            std::atomic<bool> s1_submitted{false};
+            std::atomic<bool> s23_submitted{false};
+            std::atomic<int32_t> s1_trigger_chunk{-1};
+            std::atomic<int32_t> s23_trigger_chunk{-1};
+
+            backend.on_chunk = [&](int32_t chunk_idx, int32_t chunk_offset, int32_t /*chunk_len*/) {
+                // Once >50% of the 262144-token prompt is already prefilled (>= 131072),
+                // submit short #1 during that chunk, and short #2 + #3 during the next chunk.
+                if (chunk_offset >= 131072 && !s1_submitted.exchange(true)) {
+                    s1_trigger_chunk.store(chunk_idx);
+                    ScheduledRequest s1;
+                    s1.request_id = "short-1";
+                    s1.prompt_ids.assign(32, 7);
+                    s1.sampling.seed = 101;
+                    s1.sampling.max_tokens = 8;
+                    s1.sampling.ban_tool_calls = true;
+                    h_s1 = sched.submit(std::move(s1));
+                } else if (s1_submitted.load() && chunk_idx > s1_trigger_chunk.load() &&
+                           !s23_submitted.exchange(true)) {
+                    s23_trigger_chunk.store(chunk_idx);
+                    ScheduledRequest s2;
+                    s2.request_id = "short-2";
+                    s2.prompt_ids.assign(32, 8);
+                    s2.sampling.seed = 102;
+                    s2.sampling.max_tokens = 8;
+                    s2.sampling.ban_tool_calls = false;
+                    h_s2 = sched.submit(std::move(s2));
+
+                    ScheduledRequest s3;
+                    s3.request_id = "short-3";
+                    s3.prompt_ids.assign(48, 9);
+                    s3.sampling.seed = 103;
+                    s3.sampling.max_tokens = 8;
+                    s3.sampling.ban_tool_calls = true;
+                    h_s3 = sched.submit(std::move(s3));
+                }
+            };
+
+            sched.start();
+            ScheduledRequest long_req;
+            long_req.request_id = "long-chunked";
+            long_req.prompt_ids.assign(262144, 42);
+            long_req.sampling.seed = 100;
+            long_req.sampling.max_tokens = 4;
+            auto h_long = sched.submit(std::move(long_req));
+
+            GenerationStats st_long = h_long->wait();
+            CHECK(s1_submitted.load() && s23_submitted.load());
+            GenerationStats st_s1 = h_s1->wait();
+            GenerationStats st_s2 = h_s2->wait();
+            GenerationStats st_s3 = h_s3->wait();
+            sched.stop();
+
+            CHECK(st_long.error.empty() && st_s1.error.empty() && st_s2.error.empty() && st_s3.error.empty());
+            const int32_t total_long_chunks = backend.long_chunks_completed();
+            // Short #1 arrived during chunk `s1_trigger_chunk` (completed count = s1_trigger_chunk + 1)
+            // and must preempt immediately after that 1 chunk!
+            CHECK(backend.short_prefill_chunk_idx(101) == s1_trigger_chunk.load() + 1);
+            CHECK(backend.short_prefill_chunk_idx(101) < total_long_chunks);
+            // Short #2 and #3 arrived during `s23_trigger_chunk` and must ALSO preempt within 1 chunk!
+            CHECK(backend.short_prefill_chunk_idx(102) == s23_trigger_chunk.load() + 1);
+            CHECK(backend.short_prefill_chunk_idx(103) == s23_trigger_chunk.load() + 1);
+            CHECK(backend.short_prefill_chunk_idx(102) < total_long_chunks);
+            CHECK(backend.short_prefill_chunk_idx(103) < total_long_chunks);
+            // Verify SlotDescriptor::ban_tool_calls propagated faithfully per request.
+            CHECK(backend.ban_tool_calls_seen(101) == true);
+            CHECK(backend.ban_tool_calls_seen(102) == false);
+            CHECK(backend.ban_tool_calls_seen(103) == true);
+        }
+
+        // 17b. When waiting_count_ > 0, step_one_prefill_chunk uses `chunk_sz` instead of `solo_chunk=32768`.
+        {
+            PreemptChunkedBackend backend(/*max_b=*/1, /*chunk_sleep_ms=*/5);
+            SchedulerConfig cfg;
+            cfg.max_batch = 1;
+            cfg.enable_srpt = true;
+            cfg.prefill_chunk_tokens = 8192;
+            cfg.prefill_token_budget_per_tick = 8192;
+            cfg.burst_coalesce_max_us = 0;
+            cfg.pin_pcore = false;
+            ContinuousBatchScheduler sched(backend, cfg);
+
+            std::shared_ptr<RequestHandle> h_wait;
+            std::atomic<bool> waiter_submitted{false};
+            backend.on_chunk = [&](int32_t chunk_idx, int32_t, int32_t) {
+                if (chunk_idx == 0 && !waiter_submitted.exchange(true)) {
+                    ScheduledRequest w;
+                    w.request_id = "waiting-peer";
+                    w.prompt_ids.assign(64, 5);
+                    w.sampling.seed = 201;
+                    w.sampling.max_tokens = 4;
+                    h_wait = sched.submit(std::move(w));
+                }
+            };
+
+            sched.start();
+            ScheduledRequest long_req;
+            long_req.request_id = "long-with-waiter";
+            long_req.prompt_ids.assign(65536, 42);
+            long_req.sampling.seed = 200;
+            long_req.sampling.max_tokens = 4;
+            auto h_long = sched.submit(std::move(long_req));
+
+            (void)h_long->wait();
+            CHECK(waiter_submitted.load());
+            (void)h_wait->wait();
+            sched.stop();
+
+            const auto lens = backend.chunk_lens();
+            CHECK(lens.size() >= 2);
+            CHECK(lens[0] == 32768); // Chunk 0 ran solo before peer arrived
+            CHECK(lens[1] == 8192);  // Chunk 1 dropped to chunk_sz while peer was waiting!
+        }
+        std::printf("[PASS] Issue #67: per-chunk prefill yielding (SRPT aging reset + waiting chunk_sz + ban_tool_calls)\n");
+    }
+
     std::printf("ALL CONTINUOUS BATCHING SCHEDULER TESTS PASSED!\n");
     return 0;
 }

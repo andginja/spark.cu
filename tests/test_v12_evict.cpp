@@ -4,6 +4,7 @@
 // Build & Run (macOS / Linux):
 //   clang++ -std=c++17 -O2 -Wall -Wextra -Isrc tests/test_v12_evict.cpp -o /tmp/test_v12_evict && /tmp/test_v12_evict
 
+#include "content_hint.hpp"
 #include "mtp_adaptive.hpp"
 
 #include <cassert>
@@ -528,7 +529,7 @@ int main() {
             for (int r = 0; r < 31; ++r) {
                 assert(!ctrl.on_eagle_round(3, false, round_ms_for_rate(3, 120.0f)));
             }
-            // Round 32 triggers 2-round DFlash2 re-check (since eg=120 < 125)
+            // Round 32 triggers 2-round DFlash2 re-check
             assert(ctrl.on_eagle_round(3, false, round_ms_for_rate(3, 120.0f)));
             assert(ctrl.state.prefer_dflash && ctrl.dflash_recheck_rem == 2);
             // DFlash2 still at 114 -> after 2 rounds demotes right back to EAGLE-3
@@ -596,7 +597,7 @@ int main() {
             }
 
             // Subtle shift caught by 32-round periodic re-check:
-            // Code (df=105, eg=120) -> new regime where eg=112 (>= 105*0.98, < 125) and df=122!
+            // Code (df=105, eg=120) -> new regime where eg=112 (>= 105*0.98) and df=122!
             auto ctrl2 = make_bandit_ctrl();
             for (int r = 0; r < 4; ++r) {
                 ctrl2.on_dflash_round(3, ctrl2.state.dflash_cur_block, 3.0f, 0.12f, 3.2f, p_code, 7, round_ms_for_rate(3, 105.0f));
@@ -698,6 +699,157 @@ int main() {
             assert(!ctrl.eagle_rate_init);
             std::puts("  [Bandit Tech2Wild short-turn df=135] -> 0 EAGLE rounds OK");
         }
+
+        // 9h. Thinking-ON Bug #2: Thinking-prose -> EAGLE-3 -> [/THINK] -> Code immediately
+        //     resets stale prose EMAs and re-promotes to DFlash2! Also verify 16-round re-check
+        //     has no 125 tok/s ceiling and probes at B=12 when eagle_ema_acc >= 3.5.
+        {
+            auto ctrl = make_bandit_ctrl();
+            float p_prose[15]; fill_const(p_prose, 15, 0.68f);
+            float p_code[15];  fill_const(p_code, 15, 0.88f);
+
+            // Thinking prose phase: DFlash2 ~105 tok/s, EAGLE-3 ~116 tok/s -> bandit picks EAGLE-3
+            for (int r = 0; r < 4; ++r) {
+                ctrl.on_dflash_round(2, ctrl.state.dflash_cur_block, 2.2f, 0.1f, 2.4f, p_prose, 5, round_ms_for_rate(2, 105.0f));
+            }
+            for (int r = 0; r < 3; ++r) {
+                ctrl.on_eagle_round(3, false, round_ms_for_rate(3, 116.0f));
+            }
+            assert(!ctrl.state.prefer_dflash);
+            assert(ctrl.eagle_probe_done);
+            assert(ctrl.dflash_rate_init && ctrl.dflash_rate_ema < 110.0f);
+            assert(ctrl.eagle_rate_init && ctrl.eagle_rate_ema > 114.0f);
+
+            // [/THINK] closes -> on_think_end() immediately resets stale prose EMAs and promotes to lean DFlash2 B=8!
+            const bool promoted = ctrl.on_think_end();
+            assert(promoted);
+            assert(ctrl.state.prefer_dflash);
+            assert(ctrl.state.dflash_cur_block == 8);
+            assert(!ctrl.dflash_rate_init && !ctrl.eagle_rate_init);
+            assert(!ctrl.eagle_probe_done && !ctrl.slot_q_init);
+
+            // Post-[/THINK] Code runs at ~165 tok/s in DFlash2 -> stays in DFlash2 with 0 EAGLE-3 rounds!
+            for (int r = 0; r < 20; ++r) {
+                const bool demoted = ctrl.on_dflash_round(
+                    7, ctrl.state.dflash_cur_block, 6.8f, 0.35f, 7.2f, p_code, 11, round_ms_for_rate(7, 165.0f));
+                assert(!demoted);
+                assert(ctrl.state.prefer_dflash);
+            }
+            assert(ctrl.eagle_probe_done && !ctrl.eagle_rate_init);
+
+            // Periodic 32-round re-check respects eagle_rate_ema < 125 tok/s ceiling
+            // (never interrupts EAGLE-3 cruising at >= 125 tok/s!), and when < 125 tok/s
+            // probes at B=12 when eagle_ema_acc >= 3.5!
+            auto ctrl_hi = make_bandit_ctrl();
+            for (int r = 0; r < 4; ++r) {
+                ctrl_hi.on_dflash_round(3, ctrl_hi.state.dflash_cur_block, 3.0f, 0.12f, 3.2f, p_prose, 7, round_ms_for_rate(3, 110.0f));
+            }
+            for (int r = 0; r < 3; ++r) {
+                ctrl_hi.on_eagle_round(4, false, round_ms_for_rate(4, 140.0f));
+            }
+            assert(!ctrl_hi.state.prefer_dflash);
+            assert(ctrl_hi.eagle_rate_ema >= 135.0f);
+            for (int r = 0; r < 40; ++r) {
+                assert(!ctrl_hi.on_eagle_round(4, false, round_ms_for_rate(4, 140.0f)));
+            }
+            assert(!ctrl_hi.state.prefer_dflash);
+
+            // Below 125 tok/s with eagle_ema_acc >= 3.5 -> round 32 probes at B=12!
+            auto ctrl_med = make_bandit_ctrl();
+            for (int r = 0; r < 4; ++r) {
+                ctrl_med.on_dflash_round(3, ctrl_med.state.dflash_cur_block, 3.0f, 0.12f, 3.2f, p_prose, 7, round_ms_for_rate(3, 108.0f));
+            }
+            for (int r = 0; r < 3; ++r) {
+                ctrl_med.on_eagle_round(4, false, round_ms_for_rate(4, 118.0f));
+            }
+            assert(!ctrl_med.state.prefer_dflash);
+            for (int r = 0; r < 31; ++r) {
+                assert(!ctrl_med.on_eagle_round(4, false, round_ms_for_rate(4, 118.0f)));
+            }
+            assert(ctrl_med.state.eagle_ema_acc >= 3.5f);
+            assert(ctrl_med.on_eagle_round(4, false, round_ms_for_rate(4, 118.0f)));
+            assert(ctrl_med.state.prefer_dflash);
+            assert(ctrl_med.state.dflash_cur_block == 12);
+            assert(ctrl_med.dflash_recheck_rem == 2);
+            // DFlash2 on Code runs at 185 tok/s -> stays in DFlash2!
+            assert(!ctrl_med.on_dflash_round(8, 12, 8.0f, 0.4f, 8.5f, p_code, 11, round_ms_for_rate(8, 185.0f)));
+            assert(!ctrl_med.on_dflash_round(8, 12, 8.0f, 0.4f, 8.5f, p_code, 11, round_ms_for_rate(8, 185.0f)));
+            assert(ctrl_med.state.prefer_dflash && ctrl_med.dflash_recheck_rem == 0);
+
+            // Non-EVICT (v11) mode: on_think_end() also promotes cleanly from EAGLE-3 to DFlash2 B=16 (3-round probe)
+            HybridDrafterController ctrl_v11;
+            ctrl_v11.evict_prose_enabled = false;
+            ctrl_v11.reset(false, 16);
+            assert(!ctrl_v11.state.prefer_dflash);
+            assert(ctrl_v11.on_think_end());
+            assert(ctrl_v11.state.prefer_dflash && ctrl_v11.state.dflash_cur_block == 16);
+            assert(ctrl_v11.state.dflash_probe_rounds == 3);
+            std::puts("  [Bandit Thinking->EAGLE3->[/THINK]->Code + 32-round B=12 recheck] OK");
+        }
+    }
+
+    // 10. ContentHintState: JSON ({/[), Markdown code fences (```), and think_just_closed event flag
+    {
+        auto decode = [](int32_t tk) -> std::string {
+            switch (tk) {
+                case 100: return "{";
+                case 101: return "[";
+                case 102: return "```python\n";
+                case 103: return "`";
+                case 104: return "``";
+                case 105: return "code";
+                case 106: return " \n";
+                default:  return "hello";
+            }
+        };
+
+        // 10a. Natural [/THINK] after >= 24 think tokens sets think_just_closed and single-token ``` fence triggers promotion
+        {
+            chonk::ContentHintState h;
+            int32_t think_toks[25];
+            for (int i = 0; i < 24; ++i) think_toks[i] = 200;
+            think_toks[24] = 35;
+            h.observe(35, think_toks, 25, decode);
+            assert(h.think_ended && h.think_just_closed && !h.checked);
+            assert(h.consume_think_just_closed());
+            assert(!h.think_just_closed);
+
+            const int32_t fence[] = {106, 102};
+            h.observe(35, fence, 2, decode);
+            assert(h.checked && !h.json_promote_pending && h.code_fence_promote_pending);
+        }
+
+        // 10b. Empty/short (<24 tokens) [THINK][/THINK] does NOT fire think_just_closed,
+        //      and split-token ``` fence (` + ``) across rounds sets code_fence_promote_pending
+        //      WITHOUT setting json_promote_pending (so EVICT + Bandit stay active on Code).
+        {
+            chonk::ContentHintState h;
+            const int32_t end_and_tick[] = {35, 103};
+            h.observe(35, end_and_tick, 2, decode);
+            assert(h.think_ended && !h.think_just_closed && !h.checked && !h.json_promote_pending);
+            const int32_t two_ticks[] = {104};
+            h.observe(35, two_ticks, 1, decode);
+            assert(h.checked && !h.json_promote_pending && h.code_fence_promote_pending);
+        }
+
+        // 10c. Inline backtick (`code`) does NOT trigger structured/code-fence promotion
+        {
+            chonk::ContentHintState h;
+            const int32_t seq[] = {35, 103, 105};
+            h.observe(35, seq, 3, decode);
+            assert(h.think_ended && !h.think_just_closed && h.checked);
+            assert(!h.json_promote_pending && !h.code_fence_promote_pending);
+        }
+
+        // 10d. JSON `{` right after [/THINK] still triggers promotion without code_fence flag
+        {
+            chonk::ContentHintState h;
+            const int32_t seq[] = {35, 106, 100};
+            h.observe(35, seq, 3, decode);
+            assert(h.think_ended && !h.think_just_closed && h.checked);
+            assert(h.json_promote_pending && !h.code_fence_promote_pending);
+        }
+        std::puts("  [ContentHintState JSON + ``` fence + think_just_closed] OK");
     }
 
     std::puts("test_v12_evict: ALL PASSED");

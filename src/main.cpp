@@ -1317,6 +1317,9 @@ public:
             }
 
             // Final chunk complete: sample first token and finalize active slot state!
+            if (sampling.ban_tool_calls && tok_.special().tool_calls >= 0) {
+                eng_.mask_last_logits_token(tok_.special().tool_calls);
+            }
             int32_t first_tok = 0;
             if (sampling.temperature <= 0.0f) {
                 first_tok = eng_.argmax_last_logits();
@@ -1547,13 +1550,18 @@ public:
                 const int32_t* tok_ptrs[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
                 int lens_arr[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
                 int32_t argmax_out[chonk::NemoChonkEngine::kMaxBatchSlots] = {};
+                int32_t ban_toks_arr[chonk::NemoChonkEngine::kMaxBatchSlots];
                 bool any_stoch = false;
+                bool any_ban = false;
                 bool skip_tail = (load_hint_ > max_mtp_batch_size());
                 for (int c = 0; c < Bc; ++c) {
                     const int b = cold_indices[c];
                     slots_arr[c] = items[b].slot_id;
                     tok_ptrs[c]  = items[b].prompt_ids->data();
                     lens_arr[c]  = static_cast<int>(items[b].prompt_ids->size());
+                    ban_toks_arr[c] = (items[b].sampling.ban_tool_calls && tok_.special().tool_calls >= 0)
+                                          ? tok_.special().tool_calls : -1;
+                    if (ban_toks_arr[c] >= 0) any_ban = true;
                     if (items[b].sampling.temperature > 0.0f) any_stoch = true;
                 }
                 std::vector<int32_t> cids;
@@ -1564,7 +1572,8 @@ public:
                 }
                 eng_.prefill_batch_slots(
                     Bc, slots_arr, tok_ptrs, lens_arr, skip_tail, argmax_out,
-                    any_stoch ? cids.data() : nullptr, any_stoch ? cvals.data() : nullptr);
+                    any_stoch ? cids.data() : nullptr, any_stoch ? cvals.data() : nullptr,
+                    any_ban ? ban_toks_arr : nullptr);
 
                 auto t1 = std::chrono::steady_clock::now();
                 const double avg_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(Bc);
@@ -1791,6 +1800,9 @@ public:
             }
 
             // Sample first token from prefill logits
+            if (sampling.ban_tool_calls && tok_.special().tool_calls >= 0) {
+                eng_.mask_last_logits_token(tok_.special().tool_calls);
+            }
             int32_t first_tok = 0;
             if (sampling.temperature <= 0.0f) {
                 first_tok = eng_.argmax_last_logits();
@@ -2004,6 +2016,130 @@ public:
             const int global_min_match = df_pref ? df_sam_min_match : (is_greedy ? (eagle_active ? sam_global_min_match : 4) : 12);
             const int min_draft_len = df_pref ? df_sam_min_draft : (eagle_active ? sam_eagle_min_draft : 3);
             if (sd.slot_id < kMaxMtpB && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f && max_k >= min_draft_len && ss.sam.slot_sam().size() >= 6) {
+                const int32_t sam_ban_tok = (sd.ban_tool_calls && tok_.special().tool_calls >= 0)
+                                                ? tok_.special().tool_calls : -1;
+                // V12.1 Wave 1: Per-Request Multi-Branch SamTree (`propose_tree`, strictly `slot_sam_` only — `--no-global-sam` compliant!)
+                if (eng_.options().sam_tree_v12 && eng_.options().use_gdp_v8 && is_greedy) {
+                    chonk::SamTreeProposal tp;
+                    const int n_tree = ss.sam.propose_tree(std::min(15, max_k), min_match, tp);
+                    if (n_tree >= min_draft_len && tp.num_branches > 1 && tp.match_len >= min_match) {
+                        if (ss.dflash_pending_ingest > 0 &&
+                            eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
+                            if (ss.dflash_staged_taps + ss.dflash_pending_ingest >= 512) {
+                                eng_.dflash_flush_staged_taps(
+                                    sd.slot_id, ss.dflash_staged_taps,
+                                    sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps);
+                                ss.dflash_staged_taps = 0;
+                            }
+                            eng_.dflash_stage_last_taps(sd.slot_id, ss.dflash_pending_ingest, ss.dflash_staged_taps);
+                            ss.dflash_staged_taps += ss.dflash_pending_ingest;
+                            ss.dflash_pending_ingest = 0;
+                        }
+
+                        const int M_ver = n_tree + 1;
+                        int32_t verify_toks[16] = {};
+                        int32_t target_toks[16] = {};
+                        int8_t  par[16]         = {};
+                        uint16_t anc_masks[16]  = {};
+                        verify_toks[0] = sd.last_token;
+                        par[0]         = -1;
+                        anc_masks[0]   = 1u;
+                        for (int j = 0; j < n_tree; ++j) {
+                            verify_toks[j + 1] = tp.tokens[j];
+                            const int p = (tp.parent[j] < 0) ? 0 : (tp.parent[j] + 1);
+                            par[j + 1] = static_cast<int8_t>(p);
+                            anc_masks[j + 1] = static_cast<uint16_t>((1u << (j + 1)) | anc_masks[p]);
+                        }
+                        const uint64_t pp = tp.pack_for_treewy_with_root();
+                        eng_.step_trunk_verify_tree16_c1(
+                            sd.slot_id, verify_toks, M_ver, sd.kv_pos,
+                            pp, anc_masks, tp.num_branches, ss.allow_shortlist, target_toks, sam_ban_tok);
+
+                        int win_path[16] = {};
+                        int plen = 0;
+                        int cur = 0;
+                        win_path[plen++] = 0;
+                        int n_acc = 0;
+                        int32_t emitted[16] = {};
+                        for (;;) {
+                            const int32_t pred = target_toks[cur];
+                            int next_child = -1;
+                            for (int u = cur + 1; u < M_ver; ++u) {
+                                if (par[u] == cur && verify_toks[u] == pred) {
+                                    next_child = u;
+                                    break;
+                                }
+                            }
+                            if (next_child >= 0) {
+                                emitted[n_acc++] = pred;
+                                cur = next_child;
+                                win_path[plen++] = cur;
+                            } else {
+                                emitted[n_acc] = pred;
+                                break;
+                            }
+                        }
+
+                        int n_emit = std::min(n_acc + 1, max_rem);
+                        for (int j = 0; j < n_emit; ++j) {
+                            if (emitted[j] == eos_id) { n_emit = j + 1; break; }
+                        }
+                        n_emit = chonk::truncate_spec_emit_for_think_budget(
+                            emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                        ss.observe_content_hint(tok_, emitted, n_emit);
+                        const bool think_closed_st = handle_think_end_transition(ss);
+
+                        bool path_is_identity = true;
+                        uint64_t packed_path = 0ULL;
+                        for (int j = 0; j < n_emit; ++j) {
+                            if (win_path[j] != j) path_is_identity = false;
+                            packed_path |= (static_cast<uint64_t>(win_path[j]) & 0xFULL) << (j * 4);
+                        }
+                        if (path_is_identity) packed_path = 0ULL;
+                        eng_.commit_gdp_tree_slot(sd.slot_id, n_emit, packed_path, win_path[n_emit - 1], M_ver);
+                        if (!path_is_identity) {
+                            eng_.compact_tree_path_slot(
+                                sd.slot_id, sd.kv_pos, n_emit, packed_path,
+                                /*compact_dflash_taps=*/eng_.dflash_loaded() && sd.slot_id < 4);
+                        }
+                        if (eng_.dflash_loaded() && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_staged_taps)) {
+                            eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
+                            ss.dflash_staged_taps += n_emit;
+                            ss.dflash_pending_ingest = 0;
+                            ss.dflash_pending_batch = false;
+                            if (think_closed_st || ss.dflash_staged_taps >= 512) {
+                                eng_.dflash_flush_staged_taps(
+                                    sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + n_emit - ss.dflash_staged_taps);
+                                ss.dflash_staged_taps = 0;
+                            }
+                        }
+                        if (eng_.peagle3_loaded() && sd.slot_id < 4 && ss.peagle3_ctx_len > 0) {
+                            int32_t path_toks[16] = {};
+                            for (int j = 0; j < n_emit; ++j) path_toks[j] = verify_toks[win_path[j]];
+                            eng_.peagle3_sync_slot(sd.slot_id, n_emit, ss.peagle3_ctx_len,
+                                                   eng_.peagle3_is_ar() ? path_toks : nullptr, true);
+                            ss.peagle3_ctx_len += n_emit;
+                        }
+                        for (int j = 0; j < n_emit; ++j) {
+                            ss.processed_tokens.push_back(verify_toks[win_path[j]]);
+                            ss.sync_toks[j] = emitted[j];
+                            ss.sam.feed_one(emitted[j]);
+                        }
+                        ss.n_sync = n_emit;
+                        ss.last_hidden_row = n_emit - 1;
+
+                        chonk::BatchStepOutput bo;
+                        bo.slot_id = sd.slot_id;
+                        bo.token_id = emitted[0];
+                        bo.mtp_proposed = n_tree;
+                        bo.mtp_accepted = std::min(n_acc, n_emit - 1);
+                        bo.num_extra_tokens = n_emit - 1;
+                        for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
+                        results[0] = bo;
+                        return results;
+                    }
+                }
+
                 const chonk::SamDraft sdraft = ss.sam.propose_split(max_k, min_match, global_min_match);
                 const int chosen_min_match = sdraft.from_global ? global_min_match : min_match;
                 if (sdraft.match_len >= chosen_min_match && sdraft.len >= min_draft_len) {
@@ -2030,7 +2166,7 @@ public:
                     int n_acc = 0;
                     if (is_greedy) {
                         eng_.step_trunk_verify_c1(sd.slot_id, verify_toks, K + 1, sd.kv_pos,
-                                                  ss.allow_shortlist, target_toks);
+                                                  ss.allow_shortlist, target_toks, nullptr, nullptr, sam_ban_tok);
                         while (n_acc < K && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
                         for (int j = 0; j < n_acc; ++j) emitted[j] = verify_toks[j + 1];
                         emitted[n_acc] = target_toks[n_acc];
@@ -2039,7 +2175,7 @@ public:
                         std::vector<int32_t> t_ids(static_cast<size_t>(K + 1) * 512);
                         std::vector<float>   t_vals(static_cast<size_t>(K + 1) * 512);
                         eng_.step_trunk_verify_c1(sd.slot_id, verify_toks, K + 1, sd.kv_pos,
-                                                  ss.allow_shortlist, target_toks, t_ids.data(), t_vals.data());
+                                                  ss.allow_shortlist, target_toks, t_ids.data(), t_vals.data(), sam_ban_tok);
                         std::vector<std::pair<int32_t, float>> probs;
                         probs.reserve(512);
                         std::uniform_real_distribution<float> udist(0.0f, 1.0f);
@@ -2081,13 +2217,14 @@ public:
                     n_emit = chonk::truncate_spec_emit_for_think_budget(
                         emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                     ss.observe_content_hint(tok_, emitted, n_emit);
+                    const bool think_closed_sam = handle_think_end_transition(ss);
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, K + 1);
                     if (eng_.dflash_loaded() && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_staged_taps)) {
                         eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
                         ss.dflash_staged_taps += n_emit;
                         ss.dflash_pending_ingest = 0;
                         ss.dflash_pending_batch = false;
-                        if (ss.dflash_staged_taps >= 512) {
+                        if (think_closed_sam || ss.dflash_staged_taps >= 512) {
                             eng_.dflash_flush_staged_taps(
                                 sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + n_emit - ss.dflash_staged_taps);
                             ss.dflash_staged_taps = 0;
@@ -2260,6 +2397,8 @@ public:
                                         eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
                                         eng_.options().max_mtp_depth < 2);
             const bool v12_evict = ss.hybrid_ctrl.evict_prose_enabled;
+            // Only activate Multi-Stem Tree Verify when explicitly opted in via SPARK_V12_MULTISTEM_TREE=1:
+            // never silently hijack Linear EVICT + Measured-Rate Bandit just because dspark.* weights are present!
             const bool v12_multistem = df_multistem_v12;
             const bool lean_buckets = v12_evict && !v12_multistem;
             const int df_target_B = (!df_fixed_block && df_B_cfg >= (lean_buckets ? 4 : ((v11_df_router || v12_multistem) ? 8 : 12))) ? ss.dflash_cur_block : df_B_cfg;
@@ -2268,7 +2407,9 @@ public:
                 : std::min({df_target_B, df_B_cfg, max_rem, kv_avail + 1});
             const bool allow_df_now = (!hybrid_dflash || ss.prefer_dflash ||
                                        (v12_multistem && ss.dflash_cooldown == 0));
-            if (allow_df_now && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f &&
+            // Thinking-ON Bug #1 Fix: NEVER lock out DFlash2 when sd.think_end_logit_bias > 0.0f!
+            // Bias & ban_tok are folded unconditionally into the trunk LM head with 0 graph recapture.
+            if (allow_df_now && !sd.force_close_think &&
                 df_B >= 2 && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
                 if (ss.dflash_staged_taps > 0) {
                     eng_.dflash_flush_staged_taps(
@@ -2277,6 +2418,11 @@ public:
                     ss.dflash_staged_taps = 0;
                 }
                 const int K = df_B - 1;
+                const int32_t df_bias_tok = (sd.think_end_logit_bias > 0.0f) ? sd.think_end_token_id : -1;
+                const float   df_bias_val = sd.think_end_logit_bias;
+                const int32_t df_ban_tok  = (sd.ban_tool_calls && tok_.special().tool_calls >= 0)
+                                                ? tok_.special().tool_calls : -1;
+                static const bool v13_gpu_verify = env_bool("SPARK_V13_GPU_VERIFY", true);
                 int32_t verify_toks[kMaxV] = {};
                 int32_t target_toks[kMaxV] = {};
                 int32_t emitted[kMaxV] = {};
@@ -2284,6 +2430,7 @@ public:
                 int     win_path[16] = {};
                 for (int j = 0; j < 16; ++j) win_path[j] = j;
                 int n_acc = 0;
+                int pa_safe_max_acc = K;
                 const bool use_tree_now =
                     (v12_multistem && df_B >= 4) ||
                     (df_tree_v11 && df_B >= 4 &&
@@ -2308,7 +2455,8 @@ public:
                             used_eagle_alt_now, used_eagle_alt_now ? ss.sync_toks : nullptr,
                             used_eagle_alt_now ? ss.n_sync : 0, used_eagle_alt_now ? ss.mtp_pos : 0,
                             verify_toks, target_toks, node_parents, nullptr, nullptr,
-                            nullptr, nullptr, nullptr, nullptr, &df_conf);
+                            nullptr, nullptr, nullptr, nullptr, &df_conf,
+                            df_bias_tok, df_bias_val, df_ban_tok, nullptr, nullptr, &pa_safe_max_acc);
                         // Exact topological multi-stem greedy walk (handles arbitrary M<=16 parent trees, 0.0000 KL!)
                         int cur = 0;
                         int plen = 1;
@@ -2316,10 +2464,12 @@ public:
                         while (true) {
                             const int32_t tgt = target_toks[cur];
                             int matched_child = -1;
-                            for (int c = cur + 1; c < df_B; ++c) {
-                                if (static_cast<int>(node_parents[c]) == cur && verify_toks[c] == tgt) {
-                                    matched_child = c;
-                                    break;
+                            if (n_acc < pa_safe_max_acc) {
+                                for (int c = cur + 1; c < df_B; ++c) {
+                                    if (static_cast<int>(node_parents[c]) == cur && verify_toks[c] == tgt) {
+                                        matched_child = c;
+                                        break;
+                                    }
                                 }
                             }
                             if (matched_child >= 0 && plen < 16) {
@@ -2330,6 +2480,31 @@ public:
                                 emitted[n_acc] = tgt;
                                 break;
                             }
+                        }
+                    } else if (v13_gpu_verify) {
+                        // V13 GPU Exact Point-Mass Traversal Verification (0 D2H [B*512] copies, 0.0000 KL!)
+                        const uint64_t rseed = ss.rng();
+                        chonk::DFlashVerifySampleCfg vcfg{};
+                        vcfg.rng_seed    = ss.rng();
+                        vcfg.temperature = sd.sampling.temperature;
+                        vcfg.min_p       = sd.sampling.min_p;
+                        vcfg.top_p       = sd.sampling.top_p;
+                        vcfg.top_k       = sd.sampling.top_k;
+                        chonk::DFlashVerifyResultOut vres{};
+                        eng_.step_dflash_tree_fused_c1(
+                            sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B,
+                            sd.sampling.temperature, rseed, ss.allow_shortlist,
+                            df_tree_margin, df_tree_prob, eff_forks,
+                            used_eagle_alt_now, used_eagle_alt_now ? ss.sync_toks : nullptr,
+                            used_eagle_alt_now ? ss.n_sync : 0, used_eagle_alt_now ? ss.mtp_pos : 0,
+                            verify_toks, target_toks, node_parents, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr, &df_conf,
+                            df_bias_tok, df_bias_val, df_ban_tok, &vcfg, &vres, &pa_safe_max_acc);
+                        n_acc = std::max(0, std::min(K, vres.n_accepted));
+                        for (int j = 0; j <= n_acc; ++j) {
+                            win_path[j] = (vres.accepted_path[j] >= 0 && vres.accepted_path[j] < df_B)
+                                              ? vres.accepted_path[j] : 0;
+                            emitted[j]  = vres.emitted_tokens[j];
                         }
                     } else {
                         int b_main = df_B;
@@ -2345,11 +2520,10 @@ public:
                             used_eagle_alt_now, used_eagle_alt_now ? ss.sync_toks : nullptr,
                             used_eagle_alt_now ? ss.n_sync : 0, used_eagle_alt_now ? ss.mtp_pos : 0,
                             verify_toks, target_toks, node_parents, &b_main, nullptr,
-                            df_cand_ids, df_cand_probs, t_ids.data(), t_vals.data(), &df_conf);
+                            df_cand_ids, df_cand_probs, t_ids.data(), t_vals.data(), &df_conf,
+                            df_bias_tok, df_bias_val, df_ban_tok, nullptr, nullptr, &pa_safe_max_acc);
 
                         // Exact multi-child without-replacement stochastic tree verification (0.0000 KL!)
-                        // Handles arbitrary M<=16 multi-stem parent topologies (Stem 0 Leviathan + residual
-                        // without-replacement across ALL alt children, plus exact Traversal walk down Stem 1/2!).
                         std::vector<std::pair<int32_t, float>> probs;
                         probs.reserve(512);
                         int cur = 0;
@@ -2433,10 +2607,32 @@ public:
                     eng_.step_dflash_fused_c1(
                         sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B, 0.0f, 0ULL,
                         ss.allow_shortlist, verify_toks, target_toks,
-                        nullptr, nullptr, nullptr, nullptr, &df_conf);
-                    while (n_acc < K && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
+                        nullptr, nullptr, nullptr, nullptr, &df_conf,
+                        df_bias_tok, df_bias_val, df_ban_tok, nullptr, nullptr, &pa_safe_max_acc);
+                    const int max_acc_lim = std::min(K, pa_safe_max_acc);
+                    while (n_acc < max_acc_lim && target_toks[n_acc] == verify_toks[n_acc + 1]) ++n_acc;
                     for (int j = 0; j < n_acc; ++j) emitted[j] = verify_toks[j + 1];
                     emitted[n_acc] = target_toks[n_acc];
+                } else if (v13_gpu_verify) {
+                    // V13 GPU Exact Block Verification (arXiv:2403.10444, 0 D2H [B*512] copies, 0.0000 KL!)
+                    const uint64_t rseed = ss.rng();
+                    chonk::DFlashVerifySampleCfg vcfg{};
+                    vcfg.rng_seed    = ss.rng();
+                    vcfg.temperature = sd.sampling.temperature;
+                    vcfg.min_p       = sd.sampling.min_p;
+                    vcfg.top_p       = sd.sampling.top_p;
+                    vcfg.top_k       = sd.sampling.top_k;
+                    chonk::DFlashVerifyResultOut vres{};
+                    eng_.step_dflash_fused_c1(
+                        sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B,
+                        sd.sampling.temperature, rseed, ss.allow_shortlist,
+                        verify_toks, target_toks, nullptr, nullptr,
+                        nullptr, nullptr, &df_conf,
+                        df_bias_tok, df_bias_val, df_ban_tok, &vcfg, &vres, &pa_safe_max_acc);
+                    n_acc = std::max(0, std::min(K, vres.n_accepted));
+                    for (int j = 0; j <= n_acc; ++j) {
+                        emitted[j] = vres.emitted_tokens[j];
+                    }
                 } else {
                     int32_t df_cand_ids[kMaxV * 32];
                     float   df_cand_probs[kMaxV * 32];
@@ -2447,11 +2643,13 @@ public:
                         sd.slot_id, sd.last_token, sd.kv_pos, ss.dflash_pending_ingest, df_B,
                         sd.sampling.temperature, rseed, ss.allow_shortlist,
                         verify_toks, target_toks, df_cand_ids, df_cand_probs,
-                        t_ids.data(), t_vals.data(), &df_conf);
+                        t_ids.data(), t_vals.data(), &df_conf,
+                        df_bias_tok, df_bias_val, df_ban_tok, nullptr, nullptr, &pa_safe_max_acc);
 
+                    const int max_acc_lim = std::min(K, pa_safe_max_acc);
                     std::vector<std::pair<int32_t, float>> probs;
                     probs.reserve(512);
-                    for (int j = 0; j < K; ++j) {
+                    for (int j = 0; j < max_acc_lim; ++j) {
                         build_top512_probs(t_ids.data() + j * 512, t_vals.data() + j * 512, sd.sampling, probs);
                         int32_t chosen = 0;
                         if (spec_verify_stochastic_draft_k(
@@ -2464,9 +2662,9 @@ public:
                             break;
                         }
                     }
-                    if (n_acc == K) {
-                        build_top512_probs(t_ids.data() + K * 512, t_vals.data() + K * 512, sd.sampling, probs);
-                        emitted[K] = sample_from_probs(probs, ss.rng);
+                    if (n_acc == max_acc_lim) {
+                        build_top512_probs(t_ids.data() + max_acc_lim * 512, t_vals.data() + max_acc_lim * 512, sd.sampling, probs);
+                        emitted[max_acc_lim] = sample_from_probs(probs, ss.rng);
                     }
                 }
                 const float df_round_ms = std::chrono::duration<float, std::milli>(
@@ -2479,6 +2677,15 @@ public:
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 ss.observe_content_hint(tok_, emitted, n_emit);
+                const bool think_just_closed_df = ss.content_hint.consume_think_just_closed();
+                if (think_just_closed_df) {
+                    ss.sync_to_hybrid_ctrl();
+                    ss.hybrid_ctrl.df_B_cfg = df_B_cfg;
+                    ss.hybrid_ctrl.evict_cfg.max_b = df_B_cfg;
+                    ss.hybrid_ctrl.multistem_tree_enabled = v12_multistem;
+                    ss.hybrid_ctrl.on_think_end();
+                    ss.sync_from_hybrid_ctrl();
+                }
                 if (ss.content_hint.json_promote_pending) {
                     ss.content_hint.json_promote_pending = false;
                     ss.dflash_json_burst = true;
@@ -2509,30 +2716,32 @@ public:
                         ss.n_sync = n_emit;
                         for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
                     }
-                    ss.sync_to_hybrid_ctrl();
-                    ss.hybrid_ctrl.df_B_cfg = df_B_cfg;
-                    ss.hybrid_ctrl.evict_cfg.max_b = df_B_cfg;
-                    ss.hybrid_ctrl.multistem_tree_enabled = v12_multistem;
-                    ss.hybrid_ctrl.fixed_block = df_fixed_block;
-                    ss.hybrid_ctrl.hybrid_dflash = hybrid_dflash;
-                    ss.hybrid_ctrl.probe_sum_limit = probe_sum_limit;
-                    const bool demote_df = ss.hybrid_ctrl.on_dflash_round(
-                        n_acc, df_B,
-                        df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15,
-                        df_conf.top1_probs, df_conf.valid_len, df_round_ms);
-                    ss.sync_from_hybrid_ctrl();
-                    if (demote_df) {
-                        // Always zero-overhead tap staging (0.004 ms) & NEVER reset ss.mtp_pos (100% NoPE KV preserved!)
-                        eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
-                        ss.dflash_staged_taps += n_emit;
-                        ss.dflash_pending_ingest = 0;
-                        ss.dflash_pending_batch = false;
-                    } else if (!hybrid_dflash) {
-                        if (used_eagle_alt_now) {
-                            ss.n_sync = n_emit;
-                            for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
-                        } else if (!v12_multistem) {
-                            ss.use_mtp = false;
+                    if (!think_just_closed_df) {
+                        ss.sync_to_hybrid_ctrl();
+                        ss.hybrid_ctrl.df_B_cfg = df_B_cfg;
+                        ss.hybrid_ctrl.evict_cfg.max_b = df_B_cfg;
+                        ss.hybrid_ctrl.multistem_tree_enabled = v12_multistem;
+                        ss.hybrid_ctrl.fixed_block = df_fixed_block;
+                        ss.hybrid_ctrl.hybrid_dflash = hybrid_dflash;
+                        ss.hybrid_ctrl.probe_sum_limit = probe_sum_limit;
+                        const bool demote_df = ss.hybrid_ctrl.on_dflash_round(
+                            n_acc, df_B,
+                            df_conf.e_acc, df_conf.tail_surv, df_conf.e_acc_proj15,
+                            df_conf.top1_probs, df_conf.valid_len, df_round_ms);
+                        ss.sync_from_hybrid_ctrl();
+                        if (demote_df) {
+                            // Always zero-overhead tap staging (0.004 ms) & NEVER reset ss.mtp_pos (100% NoPE KV preserved!)
+                            eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps);
+                            ss.dflash_staged_taps += n_emit;
+                            ss.dflash_pending_ingest = 0;
+                            ss.dflash_pending_batch = false;
+                        } else if (!hybrid_dflash) {
+                            if (used_eagle_alt_now) {
+                                ss.n_sync = n_emit;
+                                for (int j = 0; j < n_emit; ++j) ss.sync_toks[j] = emitted[j];
+                            } else if (!v12_multistem) {
+                                ss.use_mtp = false;
+                            }
                         }
                     }
                 } else {
@@ -2865,11 +3074,16 @@ public:
             eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while && eng_.options().max_mtp_depth < 2) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
+            // Thinking-ON Bug #1 Fix: NEVER lock out DynMorph when sd.think_end_logit_bias > 0.0f!
             if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
-                sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
+                ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 7 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 5 < eng_.options().max_seq_len) {
                 const int max_rem = effective_max_emit_tokens(sd);
+                const int32_t dm_bias_tok = (sd.think_end_logit_bias > 0.0f) ? sd.think_end_token_id : -1;
+                const float   dm_bias_val = sd.think_end_logit_bias;
+                const int32_t dm_ban_tok  = (sd.ban_tool_calls && tok_.special().tool_calls >= 0)
+                                                ? tok_.special().tool_calls : -1;
                 if (ss.dflash_pending_ingest > 0 && !ss.dflash_pending_batch &&
                     eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
                     if (ss.dflash_staged_taps + ss.dflash_pending_ingest >= 512) {
@@ -2891,7 +3105,8 @@ public:
                 eng_.step_mtp_dyn_morph_c1(
                     sd.slot_id, ss.sync_toks, ss.n_sync, sd.last_token,
                     sd.kv_pos, ss.mtp_pos, ss.allow_shortlist,
-                    &dyn_mode, &m_ver, verify_toks, target_toks);
+                    &dyn_mode, &m_ver, verify_toks, target_toks,
+                    dm_bias_tok, dm_bias_val, dm_ban_tok);
                 const float eg_round_ms = std::chrono::duration<float, std::milli>(
                     std::chrono::steady_clock::now() - eg_t0).count();
 
@@ -2935,6 +3150,7 @@ public:
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
                 ss.observe_content_hint(tok_, emitted, n_emit);
+                const bool think_just_closed_dm = ss.content_hint.consume_think_just_closed();
                 if (dyn_mode == 1) {
                     int win_node = alt_won ? ((n_emit >= 2) ? 4 : 0) : (n_emit - 1);
                     const uint32_t tree_path = (alt_won && n_emit >= 2) ? (4u << 4) : 0u;
@@ -2959,7 +3175,14 @@ public:
                     const bool json_promote = ss.content_hint.json_promote_pending;
                     ss.content_hint.json_promote_pending = false;
                     bool promote_df = false;
-                    if (v11_df_router || ss.hybrid_ctrl.evict_prose_enabled) {
+                    if (think_just_closed_dm) {
+                        // Thinking-ON Bug #2 Fix: Reset stale thinking EMAs and immediately promote to DFlash2 at [/THINK]!
+                        ss.sync_to_hybrid_ctrl();
+                        ss.hybrid_ctrl.df_B_cfg = eng_.dflash_block_size();
+                        ss.hybrid_ctrl.evict_cfg.max_b = eng_.dflash_block_size();
+                        promote_df = ss.hybrid_ctrl.on_think_end();
+                        ss.sync_from_hybrid_ctrl();
+                    } else if (v11_df_router || ss.hybrid_ctrl.evict_prose_enabled) {
                         static const int eagle_promo_mode = env_int("SPARK_V11_EAGLE_PROMO_MODE", 0);
                         ss.sync_to_hybrid_ctrl();
                         ss.hybrid_ctrl.df_B_cfg = eng_.dflash_block_size();
@@ -3005,6 +3228,12 @@ public:
                             sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + n_emit - ss.dflash_staged_taps);
                         ss.dflash_staged_taps = 0;
                     }
+                } else if (think_just_closed_dm) {
+                    ss.sync_to_hybrid_ctrl();
+                    ss.hybrid_ctrl.df_B_cfg = eng_.dflash_block_size();
+                    ss.hybrid_ctrl.evict_cfg.max_b = eng_.dflash_block_size();
+                    ss.hybrid_ctrl.on_think_end();
+                    ss.sync_from_hybrid_ctrl();
                 }
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -3391,6 +3620,8 @@ public:
                     df_in[b].allow_shortlist = ss.allow_shortlist;
                     df_in[b].bias_token_id   = (sd.think_end_logit_bias > 0.0f) ? sd.think_end_token_id : -1;
                     df_in[b].bias_value      = sd.think_end_logit_bias;
+                    df_in[b].ban_token_id    = (sd.ban_tool_calls && tok_.special().tool_calls >= 0)
+                                                   ? tok_.special().tool_calls : -1;
                     if (sd.sampling.temperature > 0.0f) {
                         df_out[b].out_df_cand_ids   = df_cids.data() + static_cast<size_t>(b) * df_K * 32;
                         df_out[b].out_df_cand_probs = df_cprobs.data() + static_cast<size_t>(b) * df_K * 32;
@@ -3455,6 +3686,7 @@ public:
                         emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
 
                     ss.observe_content_hint(tok_, emitted, n_emit);
+                    const bool think_closed_dfb = handle_think_end_transition(ss);
                     cgb_acc[b]  = n_emit - 1;
                     cgb_mver[b] = df_blk;
                     // A batched DFlash round never runs EAGLE-3 MTP, so ss.mtp_pos stays where it
@@ -3471,7 +3703,7 @@ public:
                     ss.n_sync = n_emit;
                     ss.last_hidden_row = n_emit - 1;
                     static const int batch_probe_sum_limit = env_int("SPARK_HYBRID_PROBE_SUM", 2);
-                    if (v11_df_router || ss.hybrid_ctrl.evict_prose_enabled || df_multistem_v12) {
+                    if (!think_closed_dfb && (v11_df_router || ss.hybrid_ctrl.evict_prose_enabled || df_multistem_v12)) {
                         const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
                                                     mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
                                                     sd.sampling.temperature <= 0.0f &&
@@ -3532,18 +3764,23 @@ public:
         const int base_k_draft = eng_.batch_mtp_k_draft(B, max_batch_kv_pos);
         const int max_mtp_b = std::max(1, std::min(eng_.options().batch_mtp_max_b, kMaxMtpB));
         // Wave 5E / V10.4: Dynamic Tail MTP Re-Promotion (also promotes slots that started C1 under DFlash2 when B grows to >= 2!)
+        // Thinking-ON Bug #1 Fix: NEVER re-promote or wipe DFlash2 staged/pending taps at B==1 (single-slot force_close_think
+        // routes to step_m1_batch(B=1) which preserves DFlash2 taps via cap_dflash_m1!).
         if (B <= max_mtp_b && mtp_depth_ >= 3 && eng_.options().load_mtp) {
             for (int b = 0; b < B; ++b) {
                 const auto& sd = active_slots[b];
                 auto& ss = slots_[sd.slot_id];
+                if (B == 1 && sd.force_close_think) continue;
                 if (!ss.use_mtp && sd.slot_id < kMaxMtpB &&
                     (sd.sampling.max_tokens - sd.generated_tokens) >= 8 &&
                     sd.kv_pos + base_k_draft + 1 < eng_.options().max_seq_len) {
                     ss.use_mtp = true;
                     ss.mtp_accept_ema.reset();
-                    ss.dflash_pending_ingest = 0;
-                    ss.dflash_staged_taps = 0;
-                    ss.dflash_pending_batch = false;
+                    if (B > 1) {
+                        ss.dflash_pending_ingest = 0;
+                        ss.dflash_staged_taps = 0;
+                        ss.dflash_pending_batch = false;
+                    }
                     ss.mtp_pos = 0;
                     ss.n_sync = 1;
                     ss.sync_toks[0] = sd.last_token;
@@ -3551,9 +3788,13 @@ public:
             }
         }
         bool all_mtp = (B <= max_mtp_b && mtp_depth_ >= 3 && eng_.options().load_mtp);
+        if (B == 1 && active_slots[0].force_close_think) {
+            // Single-slot force_close_think -> step_m1_batch(B=1) preserves DFlash2 taps via cap_dflash_m1!
+            all_mtp = false;
+        }
         for (int b = 0; b < B; ++b) {
             const auto& sd = active_slots[b];
-            // V9 Wave A3: Keep force_close_think per-slot WITHOUT kicking the entire batch out of step_mtp_batch!
+            // V9 Wave A3: Keep force_close_think per-slot WITHOUT kicking B>1 batches out of step_mtp_batch!
             if (!slots_[sd.slot_id].use_mtp ||
                 sd.kv_pos + base_k_draft + 1 >= eng_.options().max_seq_len) {
                 all_mtp = false;
@@ -3562,9 +3803,9 @@ public:
 
         if (!all_mtp) {
             // Batched M=1 decode (handles B=1..16 with per-slot Think-Guard logit bias & fast/TC LM head!)
-            int32_t tok_ids[kMaxB] = {}, kv_pos[kMaxB] = {}, bias_tok[kMaxB], argmax_out[kMaxB] = {};
+            int32_t tok_ids[kMaxB] = {}, kv_pos[kMaxB] = {}, bias_tok[kMaxB], ban_tok[kMaxB], argmax_out[kMaxB] = {};
             float bias_val[kMaxB] = {};
-            for (int i = 0; i < kMaxB; ++i) bias_tok[i] = -1;
+            for (int i = 0; i < kMaxB; ++i) { bias_tok[i] = -1; ban_tok[i] = -1; }
             int32_t cand_ids[kMaxB * 512]; float cand_vals[kMaxB * 512];
             bool any_stoch = false;
             bool all_shortlist = true;
@@ -3576,6 +3817,7 @@ public:
                 kv_pos[b] = sd.kv_pos;
                 bias_tok[b] = (sd.think_end_logit_bias > 0.0f) ? sd.think_end_token_id : -1;
                 bias_val[b] = sd.think_end_logit_bias;
+                ban_tok[b]  = (sd.ban_tool_calls && tok_.special().tool_calls >= 0) ? tok_.special().tool_calls : -1;
                 if (sd.sampling.temperature > 0.0f) any_stoch = true;
                 if (!slots_[sd.slot_id].allow_shortlist) all_shortlist = false;
             }
@@ -3598,7 +3840,7 @@ public:
                 }
             }
             eng_.step_m1_batch(B, slot_arr, tok_ids, kv_pos, bias_tok, bias_val, argmax_out,
-                               any_stoch ? cand_ids : nullptr, any_stoch ? cand_vals : nullptr, all_shortlist);
+                               any_stoch ? cand_ids : nullptr, any_stoch ? cand_vals : nullptr, all_shortlist, ban_tok);
             for (int b = 0; b < B; ++b) {
                 const auto& sd = active_slots[b];
                 auto& ss = slots_[sd.slot_id];
@@ -3614,6 +3856,7 @@ public:
                 }
                 bo.token_id = chosen;
                 ss.observe_content_hint(tok_, &chosen, 1);
+                const bool think_closed_m1 = handle_think_end_transition(ss);
                 ss.processed_tokens.push_back(sd.last_token);
                 ss.last_hidden_row = 0;
                 if (eng_.options().enable_prompt_lookup) ss.sam.feed_one(chosen);
@@ -3623,7 +3866,7 @@ public:
                     if (ss.dflash_staged_taps > 0) {
                         eng_.dflash_stage_last_taps(sd.slot_id, 1, ss.dflash_staged_taps, -1);
                         ss.dflash_staged_taps += 1;
-                        if (ss.dflash_staged_taps >= 512) {
+                        if (think_closed_m1 || ss.dflash_staged_taps >= 512) {
                             eng_.dflash_flush_staged_taps(
                                 sd.slot_id, ss.dflash_staged_taps, sd.kv_pos + 1 - ss.dflash_staged_taps);
                             ss.dflash_staged_taps = 0;
@@ -3746,6 +3989,7 @@ public:
             bin[b].allow_shortlist = ss.allow_shortlist;
             bin[b].bias_token_id = (sd.think_end_logit_bias > 0.0f) ? sd.think_end_token_id : -1;
             bin[b].bias_value = sd.think_end_logit_bias;
+            bin[b].ban_token_id = (sd.ban_tool_calls && tok_.special().tool_calls >= 0) ? tok_.special().tool_calls : -1;
             bin[b].n_draft_override = 0;
             if (suffix_len[b] > 0) {
                 std::memset(bin[b].draft_override, 0, sizeof(bin[b].draft_override));
@@ -3821,6 +4065,7 @@ public:
                 emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
 
             ss.observe_content_hint(tok_, emitted, n_emit);
+            const bool think_closed_bmtp = handle_think_end_transition(ss);
 
             // Raw accepted/proposed is draft-quality signal: continuing rounds have
             // n_emit == n_acc + 1 (emitted and raw acceptance match); truncation only occurs on
@@ -3834,7 +4079,7 @@ public:
             ss.mtp_pos += ss.n_sync;
             // Batched-MTP rounds drive the hybrid router like the C1 EAGLE round does, so a slot
             // demoted out of batched DFlash counts its cooldown down and can be re-promoted here.
-            {
+            if (!think_closed_bmtp) {
                 static const bool b_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
                 static const int b_promote_min_acc = env_int("SPARK_HYBRID_PROMOTE_MIN_ACC", 8);
                 static const int b_promote_streak = env_int("SPARK_HYBRID_PROMOTE_STREAK", 2);
@@ -4161,6 +4406,17 @@ private:
         }
     };
 
+    bool handle_think_end_transition(SlotRunState& ss) const {
+        if (!ss.content_hint.consume_think_just_closed()) return false;
+        if (!eng_.dflash_loaded()) return false;
+        ss.sync_to_hybrid_ctrl();
+        ss.hybrid_ctrl.df_B_cfg = eng_.dflash_block_size();
+        ss.hybrid_ctrl.evict_cfg.max_b = eng_.dflash_block_size();
+        const bool switched = ss.hybrid_ctrl.on_think_end();
+        ss.sync_from_hybrid_ctrl();
+        return switched;
+    }
+
     void init_content_hint_after_prefill(SlotRunState& ss,
                                          const std::vector<int32_t>& prompt_toks,
                                          int32_t first_tok,
@@ -4238,6 +4494,10 @@ int main(int argc, char** argv) {
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
     std::string metrics_namespace = "spark_cu";
     bool metrics_model_label = false;
+    std::string api_key = []() {
+        const char* e = std::getenv("SPARK_API_KEY");
+        return (e != nullptr) ? std::string(e) : std::string();
+    }();
     chonk::EngineOptions opts;
     std::vector<std::string> reordered_args_storage;
     std::vector<char*> reordered_argv_storage;
@@ -4331,6 +4591,9 @@ int main(int argc, char** argv) {
     bool set_global_sam = false; bool val_global_sam = true;
     bool set_stoch_draft_t_scale = false; float val_stoch_draft_t_scale = 0.80f;
     bool set_v11_pf_wht16_shadows = false; bool val_v11_pf_wht16_shadows = false;
+    bool set_sam_tree_v12 = false; bool val_sam_tree_v12 = false;
+    bool set_gdp_pingpong_swap_v12 = false; bool val_gdp_pingpong_swap_v12 = false;
+    bool set_c1_l2_persist_mib = false; int val_c1_l2_persist_mib = 0;
     bool canonical_tools = false; bool set_canonical_tools = false;
 
     // Apply --preset before all other flags regardless of argument order. Validate every
@@ -4422,8 +4685,11 @@ int main(int argc, char** argv) {
                 setenv("SPARK_V12_DOSA_BALL", "0", 0);
                 setenv("SPARK_V11_DFLASH_FC_NV4", "1", 0);
                 setenv("SPARK_V11_DFLASH_FP8_KV", "1", 0);
-                // v12-crown enables PA-MoE-Spec + EVICT; v12-turbo disables PA-MoE-Spec on top of FITQ NonMoE (12/12 quality)
+                // v12.1-crown enables PA-MoE-Spec for T>=8 (SPARK_V12_PA_MIN_T=8 default):
+                // T<=7 (EAGLE-3, lean B=4/6 Prose/Thinking-ON) stays 100% exact k=10 + unbroken 28L fused dedup PDL,
+                // while B=8/12/16 unlocks 148+ tok/s Decode GM and 196/200 (98.0%) GSM8K-200!
                 setenv("SPARK_V12_PA_MOE_SPEC", (preset_name == "v12-crown") ? "1" : "0", 0);
+                setenv("SPARK_V12_PA_MIN_T", "8", 0);
                 setenv("SPARK_V12_EVICT_DFLASH", (preset_name == "v12-crown" || preset_name == "v12-turbo") ? "1" : "0", 0);
             }
             if (set_max_seq) opts.max_seq_len = saved_max_seq;
@@ -4515,6 +4781,9 @@ int main(int argc, char** argv) {
             if (set_global_sam) opts.enable_global_sam = val_global_sam;
             if (set_stoch_draft_t_scale) opts.stoch_draft_temp_scale = val_stoch_draft_t_scale;
             if (set_v11_pf_wht16_shadows) opts.v11_pf_wht16_shadows = val_v11_pf_wht16_shadows;
+            if (set_sam_tree_v12) opts.sam_tree_v12 = val_sam_tree_v12;
+            if (set_gdp_pingpong_swap_v12) opts.gdp_pingpong_swap_v12 = val_gdp_pingpong_swap_v12;
+            if (set_c1_l2_persist_mib) opts.c1_l2_persist_mib = val_c1_l2_persist_mib;
             if (set_v10_turbo_adaptive && val_v10_turbo_adaptive) {
                 if (!set_moe_k_min) opts.moe_k_min = 6;
                 if (!set_moe_k_sched) opts.moe_k_schedule = 6;
@@ -4545,6 +4814,11 @@ int main(int argc, char** argv) {
         else if (a == "--stoch-draft-temp-scale" && i + 1 < argc) { opts.stoch_draft_temp_scale = std::stof(argv[++i]); set_stoch_draft_t_scale = true; val_stoch_draft_t_scale = opts.stoch_draft_temp_scale; }
         else if (a == "--v11-pf-wht16-shadows") { opts.v11_pf_wht16_shadows = true; set_v11_pf_wht16_shadows = true; val_v11_pf_wht16_shadows = true; }
         else if (a == "--no-v11-pf-wht16-shadows") { opts.v11_pf_wht16_shadows = false; set_v11_pf_wht16_shadows = true; val_v11_pf_wht16_shadows = false; }
+        else if (a == "--sam-tree-v12") { opts.sam_tree_v12 = true; set_sam_tree_v12 = true; val_sam_tree_v12 = true; }
+        else if (a == "--no-sam-tree-v12") { opts.sam_tree_v12 = false; set_sam_tree_v12 = true; val_sam_tree_v12 = false; }
+        else if (a == "--gdp-pingpong-swap-v12") { opts.gdp_pingpong_swap_v12 = true; set_gdp_pingpong_swap_v12 = true; val_gdp_pingpong_swap_v12 = true; }
+        else if (a == "--no-gdp-pingpong-swap-v12") { opts.gdp_pingpong_swap_v12 = false; set_gdp_pingpong_swap_v12 = true; val_gdp_pingpong_swap_v12 = false; }
+        else if (a == "--c1-l2-persist-mib" && i + 1 < argc) { opts.c1_l2_persist_mib = std::max(0, std::min(4, std::stoi(argv[++i]))); set_c1_l2_persist_mib = true; val_c1_l2_persist_mib = opts.c1_l2_persist_mib; }
         else if (a == "--w1-bitplane-c" && i + 1 < argc) { opts.w1_bitplane_c = std::stof(argv[++i]); set_w1_bp_c = true; val_w1_bp_c = opts.w1_bitplane_c; }
         else if (a == "--w1-bitplane-csign" && i + 1 < argc) { opts.w1_bitplane_csign = std::stof(argv[++i]); set_w1_bp_csign = true; val_w1_bp_csign = opts.w1_bitplane_csign; }
         else if (a == "--w1-bitplane-inplace") { opts.w1_bitplane_inplace = true; set_w1_bp_inplace = true; val_w1_bp_inplace = true; }
@@ -4694,6 +4968,7 @@ int main(int argc, char** argv) {
         else if (a == "--enable-stream-telemetry") enable_stream_telemetry = true;
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
+        else if (a == "--api-key" && i + 1 < argc) api_key = argv[++i];
         else if (a == "--served-model-name" && i + 1 < argc) model_id = argv[++i];
         else if (a == "--canonical-tools") { canonical_tools = true; set_canonical_tools = true; }
         else if (a == "--no-canonical-tools") { canonical_tools = false; set_canonical_tools = true; }
@@ -4727,7 +5002,8 @@ int main(int argc, char** argv) {
                 "       [--quant-{gdp,dsa,shared,dense,latent,lm-head} bf16|fp8|mxfp4|int4|nvfp4|w3|q3nl|q2nl] [--sym-int4|--no-sym-int4]\n"
                 "       [--quant-moe mxfp4|q3nl|q2nl] [--moe-wht64-file <path>] [--free-mxfp4-prefill]\n"
                 "       [--dflash <dir>] [--dflash-block 4..16 (default 8; 16 on v11-*)] [--quant-dflash bf16|fp8|int4|q3nl]\n"
-                "       [--canonical-tools|--no-canonical-tools]\n"
+                "       [--canonical-tools|--no-canonical-tools] [--api-key <key> (or env SPARK_API_KEY)]\n"
+                "       [--sam-tree-v12|--no-sam-tree-v12] [--gdp-pingpong-swap-v12|--no-gdp-pingpong-swap-v12] [--c1-l2-persist-mib 0..4]\n"
                 "       [--verify-golden <dir>] [--verify-vision <png> <bin>] [--profile] [--profile-prefill]\n"
                 "       [--mtp 0|3|4|5|6] [--prompt \"Hello\"] [--max-tokens 64]\n", argv[0]);
             return is_help ? 0 : 1;
@@ -4830,6 +5106,10 @@ int main(int argc, char** argv) {
         chonk::PixtralVisionEncoder vision_enc;
         std::string vision_err;
         std::thread vision_thread;
+        struct VisionJoinGuard {
+            std::thread& t;
+            ~VisionJoinGuard() { if (t.joinable()) t.join(); }
+        } vision_join_guard{vision_thread};
         const bool vision_async = serve_mode && enable_vision &&
                                   !env_bool("SPARK_VISION_SYNC", false);
         if (vision_async) {
@@ -4928,6 +5208,7 @@ int main(int argc, char** argv) {
             scfg.host = host;
             scfg.port = port;
             scfg.model_id = model_id;
+            scfg.api_key = api_key;
             scfg.metrics_namespace = metrics_namespace;
             scfg.metrics_model_label = metrics_model_label;
             scfg.enable_stream_telemetry = enable_stream_telemetry;
@@ -4991,11 +5272,11 @@ int main(int argc, char** argv) {
             std::string serr;
             int bound = server.start(&serr);
             if (bound <= 0) { sched.stop(); throw std::runtime_error("HttpServer start failed: " + serr); }
-            std::printf("[spark.cu v12.0.1] Serving %s on http://%s:%d\n"
+            std::printf("[spark.cu v12.1.0] Serving %s on http://%s:%d\n"
                         "  Engine  : B=1..%d continuous batch | MTP=%d (eagle3_3tap=%d, dyn_morph=%d, morph=%d(tau=%.2f), while=%d, spec_tree=%d, dyn_max=%d, conf=%.2f, sam=K31:%d, bmtp_max=%d) | PEagle3=%d(B=%d,ar=%d) | DFlash2=%d(B=%d,%s) | DFlashV10=%d | max_seq=%d | kv_pool=%d tok | prefix_slots=%d\n"
                         "  Weights : gdp=%s(wo_fp8=%d,kl_arb=%d) dsa=%s sh=%s dn=%s lat=%s lm=%s(fast=%d) router=%s sym_int4=%d mtp=%s(moe=%s,k=%d,fp8kv=%d) moe=%s(k_min=%d,sched=%d,mass=%.3f,ratio=%.3f,dual=%d,mxfp4_s2=%d,keep_pf=%d) | draft=%d(vocab=%d)\n"
                         "  V9/V10  : fitq=%d(nm=%d,w1=%d,w2=%d,c=%.2f,maxM=%d) qtip_w1=%d(c=%.2f) w1_bp_c=%.2f(cs=%.2f,inp=%d) gdp_fp16=%d sh_w2_v10=%d w2_det=%d bushy5=%d dosa10=%d sp24=%d | w1_spec_c=%.2f(tau=%.2f,r1=%d) wo_topk=%d gdp_fp8s=%d(fuse_on=%d) w2_c4=%d w2_mlp768=%d | sparse_w2=%d(tau=%.3f) gdp_v8=%d pdl=%d prefill_v8=%d dsa_v8=%d vmm_kv=%d mtp_kv_ref=%d gpu_lev=%d | fp8_pf=%d nvfp4_pf=%d w4a4_pf=%d\n"
-                        "  Features: vision=%d(fp8=%d) | think_guard=%d | [TOOL_CALLS]=1 | include_usage=1\n"
+                        "  Features: vision=%d(fp8=%d) | think_guard=%d | auth=%d | sam_tree=%d | gdp_pp=%d | c1_l2=%dMiB | v13_moe_split=%d | [TOOL_CALLS]=1 | include_usage=1\n"
                         "  Endpoints: /v1/chat/completions, /v1/completions, /v1/messages, /tokenize, /v1/tokenize, /v1/models, /health, /metrics\n",
                         model_id.c_str(), host.c_str(), bound,
                         sched_cfg.max_batch, mtp_depth, int(eng.has_eagle3_3tap()), int(opts.v10_dyn_morph), int(opts.mtp_morph), opts.mtp_morph_tau, int(opts.mtp_while), opts.spec_tree_nodes, opts.max_mtp_depth, opts.mtp_conf_thresh, int(opts.enable_prompt_lookup), opts.batch_mtp_max_b,
@@ -5014,7 +5295,9 @@ int main(int argc, char** argv) {
                         opts.w1_spectral_c, opts.w1_spectral_tau, int(opts.w1_spectral_r1), opts.v9_kl_arb_wo_topk, int(opts.gdp_state_fp8), int(opts.fuse_onorm_gated), int(opts.w2_cluster4), int(opts.w2_mlp768),
                         int(opts.use_sparse_w2), opts.relu2_tau, int(opts.use_gdp_v8), int(opts.enable_pdl), int(opts.use_prefill_v8), int(opts.use_dsa_v8), int(opts.use_vmm_kv), int(opts.use_mtp_kv_refresh), int(opts.use_gpu_leviathan),
                         int(opts.use_fp8_prefill), int(opts.use_nvfp4_prefill), int(opts.use_w4a4_moe_prefill),
-                        int(vision_enc.is_loaded()), int(vision_enc.is_fp8()), int(enable_think_guard));
+                        int(vision_enc.is_loaded()), int(vision_enc.is_fp8()), int(enable_think_guard),
+                        int(!scfg.api_key.empty()), int(opts.sam_tree_v12), int(opts.gdp_pingpong_swap_v12),
+                        eng.effective_c1_l2_persist_mib(), int(opts.v13_mxfp4_split));
             std::fflush(stdout);
             while (!g_stop_requested.load(std::memory_order_relaxed) && server.is_running()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));

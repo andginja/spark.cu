@@ -298,6 +298,12 @@ struct EngineOptions {
     bool  use_int8_wideres_prefill = true;  // Group-32 INT8 wide residual for T >= 1024 (-41.5 ms at 8K, verified 0.657 NLL!)
     bool  cert_lm_head = false;             // V11 Wave 2A: Bijective 0-ULP Certified AffQ4 LM Head (default ON for v11-lossless)
     bool  v11_pf_wht16_shadows = false;     // V11 Prefill-Only 19-step MSE WHT16-NVFP4 shadows on 24/28 shared_w2 + 24/32 smooth GDP wo (T<=64 stays exact FP8!)
+    // V12.1 / V13 Strictly Zero-KL Silicon & Speculative Flags
+    bool  tree_safe_affq4_seeds_v12 = true; // Tree-safe AffQ4 Stage-0 seed packer (fixes tree leaf linear-chain bug)
+    bool  sam_tree_v12 = false;             // Per-request SamTree multi-branch verify in C1 greedy (--no-global-sam compliant!)
+    bool  gdp_pingpong_swap_v12 = false;    // Zero-copy GDP live<->shadow ping-pong swap on full linear accept
+    int   c1_l2_persist_mib = 0;            // C1-only <=4 MiB L2 persisting hot slab (4 MiB = 2.98x hot-set @ -0.27% trunk BW)
+    bool  v13_mxfp4_split = false;          // V13 split-regime MXFP4 MoE (W1_Light+W1_TC / W2_Light+W2_TC, SPARK_V13_MXFP4_SPLIT)
     bool verbose = true;
 
     // Convenience preset factory: "exact" | "fp8" | "turbo" | "e32" | "ultra" | "hyper"
@@ -597,12 +603,20 @@ struct EngineOptions {
             //     DSA_DROP_NORM=1, prefill_reallocs=0, WHT16 shadows OFF (lossy: null with wide margin)
             //   - Fast DFlash2 NVFP4 fc + FP8 KV + M<=32 fast sparse-list W2 + tau_eff nz_mask (PA_MOE_SPEC/EVICT off for exact lossless)
             o = from_preset("v11-lossless");
+            o.c1_l2_persist_mib = 0;
+            o.gdp_pingpong_swap_v12 = true;
+            o.v13_mxfp4_split = false;
         } else if (name == "v12-crown") {
-            // V12-Crown Zero-Extra-File Frontier Champion:
-            //   - All V12-Lossless deterministic prefill + M<=32 decode wins (11.3K+ 32K cold prefill, +0.0116 lossy:null fidelity)
-            //   - PA-MoE-Spec (64 edge / 44 interior, zero-overhead no-op elim on B=4/6) + PA-aware EVICT + Measured-Rate Bandit
-            //   - Verified 12/12 Quality (334s) + 24/24 Needles + 20/20 Fidelity (lossy: null) with ZERO env vars required!
+            // V12.1-Crown Zero-Extra-File Frontier Champion:
+            //   - All V12-Lossless deterministic prefill + M<=32 decode wins (11.2K+ 32K / 10.68K 131K cold prefill, 0-spill build)
+            //   - Proven 196/200 (98.0%) GSM8K-200 + 148.27 tok/s Decode GM + 14.34s C4 + 352+ C8!
+            //   - PA-MoE-Spec (T>=8, unbroken 28L SM121a PDL on T<=7) + calibrated EVICT + Thinking-ON fixes
             o = from_preset("v11-crown");
+            o.relu2_tau = 0.05f;
+            o.c1_l2_persist_mib = 0;
+            o.gdp_pingpong_swap_v12 = true;
+            o.sam_tree_v12 = false;
+            o.v13_mxfp4_split = false;
         } else if (name == "v12-turbo") {
             // V12-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion:
             //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (1.15 GiB VRAM; MoE stays native MXFP4)
@@ -628,6 +642,7 @@ struct BatchStepIn {
     bool allow_shortlist = true;
     int32_t bias_token_id = -1; // Optional Think-Guard logit bias token ID (e.g. [/THINK])
     float bias_value = 0.0f;    // Additive logit bias applied before argmax / Top-512
+    int32_t ban_token_id = -1;  // Optional banned token ID (e.g. [TOOL_CALLS] when tools absent -> -1e30f)
     int n_draft_override = 0;   // 0 = use MTP drafts; >0 = caller-provided draft tokens (e.g. per-slot suffix)
     int32_t draft_override[4] = {}; // indexed by verify slot k (k=1..3), token for that position
 };
@@ -921,8 +936,29 @@ struct DFlashConfOut {
 static_assert(sizeof(DFlashConfOut) == 80, "DFlashConfOut must be 80 bytes");
 #endif
 
+struct DFlashVerifySampleCfg {
+    uint64_t rng_seed    = 0ULL;
+    float    temperature = 0.0f;
+    float    min_p       = 0.0f;
+    float    top_p       = 1.0f;
+    int32_t  top_k       = 0;
+};
+
+struct DFlashVerifyResultOut {
+    int32_t  accepted_path[17]  = {};
+    int32_t  emitted_tokens[17] = {};
+    int32_t  n_accepted         = 0;
+    int32_t  n_emitted          = 0;
+    int32_t  final_leaf_node    = 0;
+    int32_t  next_tok           = 0;
+    uint64_t packed_win_path    = ~0ULL;
+    int32_t  used_tree_mode     = 0;
+};
+
 struct DFlashWeights {
     bool loaded = false;
+    bool has_dspark = false;
+    bool has_survival = false;
     int num_layers = 5;
     int dim = 3072;
     int inter_dim = 12288;
@@ -1125,7 +1161,11 @@ public:
         bool skip_tail_l43_hint,
         int32_t* out_argmax,
         int32_t* out_cand_ids_opt = nullptr,
-        float* out_cand_vals_opt = nullptr);
+        float* out_cand_vals_opt = nullptr,
+        const int32_t* ban_toks_opt = nullptr);
+
+    // Mask a single token ID in row 0 of d_logits_ to -1e30f (zero-overhead ban_tool_calls before prefill sampling)
+    void mask_last_logits_token(int32_t ban_tok);
 
     // Per-slot O(1) GDP rollback / V8 Deferred-Commit Catchup Replay / V9 1-Launch Batched Commit!
     void rollback_gdp_slot(int slot_id, int accepted_idx);
@@ -1208,7 +1248,8 @@ public:
         int32_t* out_argmax,
         int32_t* out_cand_ids_opt = nullptr,
         float* out_cand_vals_opt = nullptr,
-        bool allow_shortlist = false);
+        bool allow_shortlist = false,
+        const int32_t* ban_tok_opt = nullptr);
 
     // V3/V5 C1 Single-Stream Captured Trunk Verify for M_ver in 2..16 (used by DFlash2, Dynamic MTP & Prompt-Lookup!)
     // Writes verify hidden states into slot's verify pool [slot, 0..M_ver-1] and saves GDP checkpoints 0..M_ver-1!
@@ -1221,17 +1262,38 @@ public:
         bool allow_shortlist,
         int32_t* out_target,
         int32_t* out_cand_ids_opt = nullptr,
-        float* out_cand_vals_opt = nullptr);
+        float* out_cand_vals_opt = nullptr,
+        int32_t ban_tok = -1);
+
+    // V12.1 C1 Single-Stream Captured Multi-Branch Tree Verify (M_ver = 2..16, e.g. per-request SamTree!)
+    // Uses `run_trunk_tree16_devmask_on_stream` (read-only TreeWY-GDP + 16-bit anc_masks) + greedy argmax LM head.
+    void step_trunk_verify_tree16_c1(
+        int slot,
+        const int32_t* verify_toks,
+        int M_ver,
+        int kv_pos,
+        uint64_t packed_parents_u64,
+        const uint16_t* anc_masks_16,
+        int max_branches,
+        bool allow_shortlist,
+        int32_t* out_target,
+        int32_t ban_tok = -1);
 
     // V5/V10.4 Native CUDA 13 DFlash2 Parallel Block-Diffusion Speculative Drafter API (0.0000 KL lossless!)
     bool dflash_loaded() const { return dflash_w_.loaded; }
+    bool dflash_dspark_loaded() const { return dflash_dspark_refiner_ != nullptr && dflash_w_.has_dspark; }
+    bool dflash_survival_loaded() const { return dflash_dspark_refiner_ != nullptr && dflash_w_.has_survival; }
     int dflash_block_size() const { return std::max(2, std::min(16, std::min(kMaxVerifySlots, opts_.dflash_block_size))); }
     bool dflash_slot_ready(int slot, int expected_ctx_len) const {
         return dflash_w_.loaded && slot >= 0 && slot < 4 &&
                dflash_cache_slot_ == slot && dflash_cache_ctx_len_ == expected_ctx_len &&
                expected_ctx_len < dflash_max_ctx_;
     }
-    void dflash_reset_cache(int slot = -1) { dflash_cache_slot_ = slot; dflash_cache_ctx_len_ = 0; }
+    void dflash_reset_cache(int slot = -1) {
+        dflash_cache_slot_ = slot;
+        dflash_cache_ctx_start_ = 0;
+        dflash_cache_ctx_len_ = 0;
+    }
     void dflash_ingest_from_last_taps(int slot, int n_tokens, int pos_start);
     void dflash_ingest_from_last_taps_to_batch(int slot, int n_tokens, int pos_start);
     void dflash_ingest_tree_alt_taps(int slot, int pos_start, int alt_row);
@@ -1267,7 +1329,13 @@ public:
         float* out_df_cand_probs_opt = nullptr,
         int32_t* out_t_cand_ids_opt = nullptr,
         float* out_t_cand_vals_opt = nullptr,
-        DFlashConfOut* out_conf_opt = nullptr);
+        DFlashConfOut* out_conf_opt = nullptr,
+        int32_t bias_tok = -1,
+        float bias_val = 0.0f,
+        int32_t ban_tok = -1,
+        const DFlashVerifySampleCfg* gpu_verify_cfg_opt = nullptr,
+        DFlashVerifyResultOut* gpu_verify_out_opt = nullptr,
+        int* out_pa_safe_max_acc_opt = nullptr);
     // V11 Zero-Sync 1-Graph 2-Branch / Multi-Fork Tree-DFlash2 + Optional EAGLE-3 d0 Alt-Arm (0.0000 KL!)
     void step_dflash_tree_fused_c1(
         int slot,
@@ -1294,7 +1362,13 @@ public:
         float* out_df_cand_probs_opt = nullptr,
         int32_t* out_t_cand_ids_opt = nullptr,
         float* out_t_cand_vals_opt = nullptr,
-        DFlashConfOut* out_conf_opt = nullptr);
+        DFlashConfOut* out_conf_opt = nullptr,
+        int32_t bias_tok = -1,
+        float bias_val = 0.0f,
+        int32_t ban_tok = -1,
+        const DFlashVerifySampleCfg* gpu_verify_cfg_opt = nullptr,
+        DFlashVerifyResultOut* gpu_verify_out_opt = nullptr,
+        int* out_pa_safe_max_acc_opt = nullptr);
 
     // V3 C1 Zero-Sync 1-Graph Fused MTP-3/4/5/6 Speculative Round for any active slot (0..7)!
     //   - Reads verify hiddens from slot pool [slot, 0..T_sync-1], runs T_sync MTP sync + (K-1) chained drafts
@@ -1436,13 +1510,20 @@ public:
         int* out_mode,
         int* out_m_ver,
         int32_t out_verify_toks[12],
-        int32_t out_target[12]);
+        int32_t out_target[12],
+        int32_t bias_tok = -1,
+        float bias_val = 0.0f,
+        int32_t ban_tok = -1);
 
     // Wave 5E: Pre-warm captured batch decode graphs at startup (eliminates 2.4-3.5s lazy capture storms at C16/C32!)
     void prewarm_batch_graphs(int max_b);
 
     // Wave 5E: Toggle 18 MiB Hardware L2 Persisting Cache pin for contiguous `mtp_hot_slab` (ON for decode, OFF for prefill!)
     void set_mtp_l2_pin(bool enable);
+
+    // V12.1 E7-Certified C1-Only <=4 MiB L2 Persistence Window (2.98x hot-set @ -0.27% trunk BW; 0 B when 0!)
+    int  effective_c1_l2_persist_mib() const;
+    void set_c1_l2_persist_window(bool enable);
 
     // Wave 5E: Sync a batched-prefill slot's MTP DSA KV cache using packed `d_final_hidden_` + `d_eagle3_taps_`!
     void sync_mtp_slot_from_packed_prefill(int slot, const int32_t* tokens, int len, int packed_tok_offset);
@@ -1594,6 +1675,7 @@ public:
         bool     allow_shortlist = true;
         int32_t  bias_token_id   = -1;
         float    bias_value      = 0.0f;
+        int32_t  ban_token_id    = -1;
     };
 
     struct DFlashBatchSlotOut {
@@ -1714,6 +1796,10 @@ private:
     cudaEvent_t  ev_gdp_done_ = nullptr;
     cudaEvent_t  ev_moe_fork_ = nullptr;
     cudaEvent_t  ev_moe_join_ = nullptr;
+    cudaEvent_t  ev_gdp_commit_start_ = nullptr;
+    cudaEvent_t  ev_gdp_commit_done_ = nullptr;
+    bool         gdp_commit_inflight_ = false;
+    void         ensure_gdp_commit_synced();
     void* cublas_handle_ = nullptr; // opaque cublasHandle_t (avoids cublas_v2.h in host C++ headers)
     int seq_len_ = 0;
     size_t allocated_bytes_ = 0;
@@ -1843,11 +1929,24 @@ private:
         int snap_at_tok = 0; // local 1-based token count within current chunk (0 = inactive)
     };
     InflightGdpSnapCtx inflight_gdp_snap_;
+    // V12.1 Zero-Copy GDP Live<->Shadow Ping-Pong Swap state (0.0000 KL!)
+    uint8_t gdp_pingpong_parity_[kMaxMtpBatchSlots] = {};
+    bool    verify_used_pingpong_chain_[kMaxMtpBatchSlots] = {};
+    bool    slot_has_gdp_shadow(int slot_id) const;
+    void    swap_gdp_pingpong_ptrs_only(int slot_id);
+    void    normalize_gdp_pingpong_slot(int slot_id);
+    void    normalize_gdp_pingpong_slots(int B, const int* slots);
     // Wave 5E 18 MiB Contiguous Hardware L2-Pinned MTP Hot Slab (`mtp_linear` + `mtp.moe.{gate,down,up}`)
     void*  d_mtp_hot_slab_ = nullptr;
     size_t mtp_hot_slab_bytes_ = 0;
     bool   mtp_l2_pinned_ = false;
     void   pack_mtp_hot_slab_and_pin();
+    // V12.1 C1-Only <=4 MiB Contiguous L2 Persisting Hot Slab (allocated ONLY when effective_c1_l2_persist_mib() > 0!)
+    void*  d_c1_l2_hot_slab_ = nullptr;
+    size_t c1_l2_hot_slab_bytes_ = 0;
+    bool   c1_l2_persist_active_ = false;
+    void   pack_c1_l2_hot_slab();
+    void   free_c1_l2_hot_slab();
     std::vector<DsaLayerState> dsa_state_;     // 8 (global paged pools!)
     DsaLayerState mtp_dsa_state_;              // 1 (global paged pool!)
 
@@ -2148,6 +2247,12 @@ private:
     int32_t* d_moe_u_toks_ = nullptr;          // [512 * 64]
     int32_t* d_moe_u_slots_ = nullptr;         // [512 * 64]
     float*   d_moe_u_rws_ = nullptr;           // [512 * 64]
+    // V13 Split-Regime MXFP4 MoE pre-sorted buckets + PA-MoE-Spec max single-layer drift guard
+    int32_t* d_moe_num_light_ = nullptr;       // [1]
+    int32_t* d_moe_num_heavy_ = nullptr;       // [1]
+    int32_t* d_moe_u_light_ = nullptr;         // [512]
+    int32_t* d_moe_u_heavy_ = nullptr;         // [512]
+    float*   d_pa_moe_max_layer_drift_ = nullptr; // [16]
     // Continuous-Batched (B = 1..16, MTP B = 1..8) device control buffers & graphs
     int32_t* d_batch_slots_ = nullptr;         // [kMaxBatchSlots]
     int32_t* d_batch_kv_pos_ = nullptr;        // [kMaxBatchSlots]
@@ -2160,6 +2265,7 @@ private:
     int32_t* d_batch_ext_draft_n_ = nullptr;    // [kMaxMtpBatchSlots] per-slot override count
     int32_t* d_batch_bias_tok_ = nullptr;      // [kMaxBatchSlots]
     float*   d_batch_bias_val_ = nullptr;      // [kMaxBatchSlots]
+    void*    gdp_batched_slot_base_[kMaxBatchSlots] = {}; // single-slab GDP slot bases
     uint8_t* h_moe_pinned_stage_ = nullptr;    // pinned WC host staging for parallel MoE expert pread
     size_t h_moe_pinned_bytes_ = 0;
     static constexpr int kMoePfMaxLanes = 4;
@@ -2174,6 +2280,11 @@ private:
     std::vector<int> h_moe_pf_order_;
     std::atomic<bool> h_moe_pf_stop_{false};
     std::atomic<bool> h_moe_pf_disabled_{false};
+    int32_t* d_batch_ban_tok_ = nullptr;       // [kMaxBatchSlots] (-1 = none, masks logit to -1e30f)
+    // V12.1 Per-Request Multi-Branch SamTree verify masks & parity-aware graph cache
+    uint64_t* d_sam_tree_packed_parents_ = nullptr; // [1] (lazy 8B)
+    uint16_t* d_sam_tree_anc_masks_16_ = nullptr;   // [16] (lazy 32B)
+    GraphVariantCache<16> g_sam_tree_[17];          // [M_ver=2..16] keyed by slot/parity/dosa/shortlist/fast/taps
     int32_t* d_img_positions_ = nullptr;       // grow-on-demand device buffer for vision [IMG] positions
     size_t d_img_positions_cap_ = 0;           // capacity of d_img_positions_ (entries)
     __nv_bfloat16* d_batch_sync_h_in_ = nullptr; // [16 * 3072]
@@ -2183,8 +2294,8 @@ private:
     int g_batch_m1_key_[kMaxBatchSlots + 1][kBatchM1GraphVariants] = {};
     int g_batch_m1_next_[kMaxBatchSlots + 1] = {};
     // V3/V5 C1 Dynamic MTP / Prompt-Lookup / DFlash2 Captured Graphs + Pinned Confidence Readback!
-    cudaGraphExec_t g_trunk_verify_c1_[kMaxBatchSlots][kMaxVerifySlots + 1][kTrunkVerifyGraphVariants] = {}; // [slot][M][variant]
-    cudaGraphExec_t g_trunk_verify_c1_sample_[kMaxBatchSlots][kMaxVerifySlots + 1][kTrunkVerifyGraphVariants] = {};
+    cudaGraphExec_t g_trunk_verify_c1_[kMaxBatchSlots][kMaxVerifySlots + 1][kTrunkVerifyGraphVariants * 2] = {}; // [slot][M][variant+parity]
+    cudaGraphExec_t g_trunk_verify_c1_sample_[kMaxBatchSlots][kMaxVerifySlots + 1][kTrunkVerifyGraphVariants * 2] = {};
     cudaGraphExec_t g_mtp_c1_sync_[kMaxBatchSlots][2][kMaxVerifySlots + 1] = {}; // [slot][allow_shortlist][n_sync]
     int g_mtp_c1_sync_key_[kMaxBatchSlots][2][kMaxVerifySlots + 1] = {};
     cudaGraphExec_t g_mtp_c1_step1_[kMaxBatchSlots][2] = {};
@@ -2198,6 +2309,7 @@ private:
     // V5 Native DFlash2 Weights, KV Cache, Scratch & Captured Draft Graphs!
     DFlashWeights dflash_w_;
     int dflash_cache_slot_ = -1;
+    int32_t dflash_cache_ctx_start_ = 0;
     int dflash_cache_ctx_len_ = 0;
     int dflash_max_ctx_ = 0;
     int dflash_tap_cap_ = 0;
@@ -2240,12 +2352,17 @@ private:
     int32_t* d_dflash_pos_ = nullptr;               // [1]
     int32_t* d_dflash_anchor_tok_ = nullptr;        // [1]
     int32_t* d_dflash_ctx_len_dev_ = nullptr;       // [1] device ctx_len for 1-graph fused [Ingest -> Draft -> Verify]
+    int32_t* d_dflash_ctx_start_dev_ = nullptr;     // [1] device ctx_start for prefix-cache-safe DFlash2 attention!
     __half*  d_dflash_x_h_ = nullptr;               // [16 * 15360] dedicated FP16 scratch for fc NVFP4 ingest
     void*    d_dflash_sample_params_ = nullptr;     // opaque DFlashSampleParamsGpu* [1] for CUDA-graphed T>0
+    // V13 GPU Stochastic Block/Traversal Verification (160 B zero-copy mapped result, 0 [B*512] D2H!)
+    void*    h_dflash_verify_res_ = nullptr;        // host-mapped DFlashVerifyV13Result* [1]
+    void*    d_dflash_verify_res_ = nullptr;        // device alias of h_dflash_verify_res_
+    void*    d_dflash_verify_params_ = nullptr;     // device DFlashVerifyV13SampleParams* [1]
     cudaGraphExec_t g_dflash_draft_[kMaxVerifySlots + 1][4][kDflashDraftGraphVariants] = {}; // [B][slot][variant]
     cudaGraphExec_t g_dflash_ingest_[17] = {};       // [T_sync=1..16] captured DFlash2 tap ingest graph (device pos!)
     int g_dflash_ingest_key_[17] = {};
-    cudaGraphExec_t g_dflash_fused_[17][4][kDflashFusedGraphVariants] = {}; // [B][slot][variant]
+    GraphVariantCache<16> g_dflash_fused_[17][4];   // [B][slot] keyed by variant/parity/gpu_verify
     // V11 Tree-DFlash2 device metadata & captured 1-graph [Draft -> BuildTree16 -> TrunkTree16Verify]
     void*     d_dflash_tree_slot_meta_ = nullptr;        // [4] DFlashTreeSlotMeta
     void*     d_dflash_tree_build_meta_ = nullptr;       // [1] DFlashTreeBuildMeta
@@ -2260,7 +2377,13 @@ private:
     int8_t*   d_dflash_multistem_parents_ = nullptr;     // [24]
     void*     d_dflash_multistem_meta_ = nullptr;        // [1] DFlash3MultiStemMeta
     float*    d_dflash_eagle_p0_ = nullptr;              // [1]
-    cudaGraphExec_t g_dflash_tree_fused_[17][4][2][kDflashTreeGraphVariants] = {}; // [B][slot][eagle_alt][variant]
+    // V12.1 Optional DSpark L2 Beam-3 Refiner + EVICTSurvivalHead (0 B VRAM when absent!)
+    void*          dflash_dspark_refiner_ = nullptr;     // opaque chonk::dflash_v10::DSparkL2RefinerV10*
+    int32_t*       d_dflash_beam_cond_ids_ = nullptr;    // [3 * 16] lazy
+    __nv_bfloat16* d_dflash_beam_cond_emb_ = nullptr;    // [3 * 16 * 3072] lazy
+    __nv_bfloat16* d_dflash_beam_h_out_ = nullptr;       // [3 * 16 * 3072] lazy
+    float*         d_dflash_beam_root_prior_ = nullptr;  // [3] lazy
+    GraphVariantCache<16> g_dflash_tree_fused_[17][4][2]; // [B][slot][eagle_alt] keyed by variant/parity/dspark/gpu_verify
     // V12 Front 1 Phase 3: Lazily-allocated Multi-Slot FP8 DFlash2 KV Cache, Scratch & Captured Graphs (B=2..8, M<=32)
     bool     dflash_batch_alloc_ = false;
     DFlashConfOut* d_dflash_batch_conf_ = nullptr; // [kMaxDflashBatchSlots] per-slot confidence summaries
@@ -2467,12 +2590,14 @@ private:
                                            const int32_t* d_verify_toks = nullptr,
                                            const int32_t* d_seed_cands = nullptr,
                                            bool early_reject_chain = false,
-                                           const uint32_t* d_chain_mode_flag = nullptr);
+                                           const uint32_t* d_chain_mode_flag = nullptr,
+                                           const int32_t* d_ban_tok = nullptr);
     void emit_fast_trunk_lm_head_top512_on_stream(
         const __nv_bfloat16* d_h_rows, int M, bool allow_shortlist,
         const int32_t* d_bias_tok, const float* d_bias_val, int B, int V_per,
         int k_rescore = 512,
-        float gamma_cut = 0.0f);
+        float gamma_cut = 0.0f,
+        const int32_t* d_ban_tok = nullptr);
     void load_wide_conn(const SafetensorsLoader& st, const std::string& prefix, WideResConnWeights& c);
     void load_gdp_weights(const SafetensorsLoader& st, int ckpt_idx, GdpLayerWeights& w);
     void load_dsa_weights(const SafetensorsLoader& st, const std::string& prefix, bool has_wide_res, DsaLayerWeights& w, const SafetensorsLoader* overlay = nullptr);

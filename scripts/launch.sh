@@ -30,6 +30,7 @@
 #
 # Optional env vars / .env keys (all runtime flags — no rebuild required to raise context >64K):
 #   SPARK_HOST=0.0.0.0 SPARK_METRICS_NAMESPACE=spark_cu SPARK_MAX_SEQ=1048576 SPARK_KV_TOKENS=2097152 SPARK_MAX_BATCH=8 SPARK_BATCH_MTP=8
+#   SPARK_API_KEY=<secret>  # Optional Bearer/x-api-key auth (inherited via env/.env — never passed on cmdline!)
 #   DFLASH_DIR=./models/NemoChonk-Nano-95B-A7B-DFlash2 SPARK_DFLASH_BLOCK=16 SPARK_NO_GLOBAL_SAM=0 SPARK_NO_VISION=0 SPARK_NO_THINK_GUARD=0 SPARK_BITPLANE_INPLACE=0
 set -euo pipefail
 
@@ -154,7 +155,7 @@ if [ -n "$DFLASH_DIR" ]; then
     DF_FLAGS=(--dflash "$DFLASH_DIR" --dflash-block "$DFLASH_BLOCK")
   else
     echo "[spark.cu] Note: DFLASH_DIR not found ($DFLASH_DIR); continuing without DFlash2." >&2
-    echo "           For peak Stock NemoChonk-Nano speed, download andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12 (or tlwu/NemoChonk-Nano-95B-A7B-DFlash2)." >&2
+    echo "           For peak Stock NemoChonk-Nano speed, download andginja/NemoChonk-Nano-95B-A7B-DFlash2-v13 (or DFlash2-v12 / tlwu/NemoChonk-Nano-95B-A7B-DFlash2)." >&2
   fi
 fi
 

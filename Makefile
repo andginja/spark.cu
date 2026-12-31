@@ -65,13 +65,15 @@ KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DI
                $(SRC_DIR)/kernels_moe_v10_fast.cuh $(SRC_DIR)/kernels_gdp_proj_v10.cuh \
                $(SRC_DIR)/kernels_tree_dosa_v10.cuh $(SRC_DIR)/kernels_dflash_dspark_v10.cuh \
                $(SRC_DIR)/v10_qtip_eora_format.hpp $(SRC_DIR)/kernels_qtip_eora_w1_v10.cuh \
-               $(SRC_DIR)/v11_fitq_eora_format.hpp $(SRC_DIR)/kernels_fitq_eora_v11.cuh
+               $(SRC_DIR)/v11_fitq_eora_format.hpp $(SRC_DIR)/kernels_fitq_eora_v11.cuh \
+               $(SRC_DIR)/kernels_tree_seeds_v12.cuh \
+               $(SRC_DIR)/kernels_moe_v13_mxfp4.cuh $(SRC_DIR)/kernels_dflash_verify_v13.cuh
 
 .PHONY: all host cuda bench engine spark-cu test_host test_loader test_tekken test_http_server test_scheduler \
         test_spec_tree test_suffix_automaton test_scratch_policy test_scratch_vram_budget test_json_min test_think_guard test_stop_sequences test_sparse_w2 test_nvfp4_wht16 test_gdp_v8 test_prefill_v8 \
         test_topk_equiv test_v107_wr_race test_router_bias_fix test_v11_env_chunk test_affq4_lm_head test_v11_prefill_wave2c test_v11_prefill_12k test_v11_prefill_125k test_v11_tree_dflash_dosa test_v11_entropy_k16 test_v11_decode_b16 test_v11_fitq_hmma_m16 test_v11_fitq_races test_draft_context test_batched_suffix test_mtp_adaptive bench_indexer test_gemv_bf16_m32 test_c32_lm_moe \
         test_v12_evict test_v12_prefix_plan test_v12_sam_tree test_hybrid_radix_cache \
-        test_dflash_batch_state test_dflash2_head_dim test_batch_mtp_ext test_vision_host test_vision_positions clean
+        test_dflash_batch_state test_dflash2_head_dim test_batch_mtp_ext test_vision_host test_vision_positions test_v13_mxfp4_moe clean
 
 all: engine
 
@@ -132,6 +134,8 @@ test_batch_mtp_ext: $(BUILD_DIR)/test_batch_mtp_ext
 	./$(BUILD_DIR)/test_batch_mtp_ext
 test_gemv_bf16_m32: $(BUILD_DIR)/test_gemv_bf16_m32
 test_c32_lm_moe: $(BUILD_DIR)/test_c32_lm_moe
+test_v13_mxfp4_moe: $(BUILD_DIR)/test_v13_mxfp4_moe
+	./$(BUILD_DIR)/test_v13_mxfp4_moe
 test_scratch_policy: $(BUILD_DIR)/test_scratch_policy
 test_vision_positions: $(BUILD_DIR)/test_vision_positions
 	./$(BUILD_DIR)/test_vision_positions
@@ -264,12 +268,12 @@ ENGINE_COMMON_HDRS := $(SRC_DIR)/model.hpp $(SRC_DIR)/tekken.hpp $(SRC_DIR)/http
 # Parallelize nvcc backend optimization phases for the large CUDA engine TUs
 # (model.cu dominates wall time on a single target architecture).
 # NVCC_SPLIT_JOBS is the per-process thread cap passed to --split-compile:
-#   0 = one thread per CPU (default), N = cap at N, empty = flag omitted.
-#   1 or empty both run the optimization phases serially.
-# Each parallel nvcc process uses this many threads, so `make -j K engine`
-# can run up to 3 * (threads) workers and about 3x the single-TU peak RSS
-# (~14.6 GB for model.cu). Lower NVCC_SPLIT_JOBS on memory- or core-limited hosts.
-NVCC_SPLIT_JOBS ?= 0
+#   empty (default) = flag omitted (zero ptxas local-memory spills, maximum performance),
+#   0 = one thread per CPU (fast dev builds, ~4x faster compile), N = cap at N.
+# WARNING: CUDA 13.0 `--split-compile=0` can cause severe ptxas register spills
+# (up to 872 B/thread in k_gdp_wy_cluster2_fp8_t32_v12, costing -1,268 tok/s prefill!).
+# Keep empty for release/benchmark builds; opt in with `make NVCC_SPLIT_JOBS=0 spark-cu`.
+NVCC_SPLIT_JOBS ?=
 NVCC_ENGINE := $(NVCCFLAGS) $(if $(NVCC_SPLIT_JOBS),--split-compile=$(NVCC_SPLIT_JOBS))
 
 $(BUILD_DIR)/spark-cu: $(ENGINE_HOST_OBJS) $(ENGINE_CUDA_OBJS)
@@ -362,6 +366,9 @@ $(BUILD_DIR)/test_router_bias_fix: $(TEST_DIR)/test_router_bias_fix.cu $(KERNEL_
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 $(BUILD_DIR)/test_c32_lm_moe: $(TEST_DIR)/test_c32_lm_moe.cu $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD_DIR)/test_v13_mxfp4_moe: $(TEST_DIR)/test_v13_mxfp4_moe.cu $(KERNEL_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 clean:

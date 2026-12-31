@@ -37,6 +37,8 @@ struct SamplingParams {
     int32_t thinking_budget = -1;
     // Raw client reasoning effort ("minimal", "low", "medium", "high", "xhigh", "max", "none", "").
     std::string reasoning_effort;
+    // Ban [TOOL_CALLS] control token when no tools are provided or tool_choice == "none".
+    bool ban_tool_calls = false;
 };
 
 struct GenerationRequest {
@@ -209,6 +211,16 @@ struct HttpServerConfig {
     bool canonical_tools = false;
     // Per-recv socket read timeout for request headers/body (0 = no timeout).
     int read_timeout_ms = 30000;
+    // Optional API key for Authorization: Bearer / x-api-key authentication (empty = disabled).
+    std::string api_key;
+};
+
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::string query;
+    std::unordered_map<std::string, std::string> headers; // lowercased keys
+    std::string body;
 };
 
 // V12 runtime controls for `--canonical-tools` and `X-Spark-Prefix-Match-Tokens` probing.
@@ -317,6 +329,8 @@ public:
 
     int bound_port() const { return bound_port_; }
     bool is_running() const { return running_.load(); }
+
+    bool is_authorized(const HttpRequest& req) const;
 
     MetricsSnapshot metrics_snapshot() const;
 

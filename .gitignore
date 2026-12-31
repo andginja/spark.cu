@@ -8,6 +8,7 @@ __pycache__/
 *.pyc
 .DS_Store
 results/
+runs/
 *.log
 .env
 .env.local

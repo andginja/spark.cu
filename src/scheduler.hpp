@@ -42,6 +42,8 @@ struct SlotDescriptor {
     // tokens after it BEFORE committing GPU GDP/KV state. -1 = disabled / already in thinking.
     int32_t think_start_token_id = -1;
     int32_t think_budget_on_start = -1;
+    // Ban [TOOL_CALLS] control token when no tools are provided or tool_choice == "none".
+    bool ban_tool_calls = false;
 };
 
 struct PrefillResult {
@@ -326,6 +328,7 @@ private:
         int32_t cached_prefix_tokens = 0;
         double accum_prefill_ms = 0.0;
         int64_t started_us = 0;
+        int64_t last_progress_us = 0;
         bool done = false;
     };
 

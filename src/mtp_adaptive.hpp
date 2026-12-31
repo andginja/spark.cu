@@ -646,7 +646,10 @@ struct HybridDrafterController {
         evict_prose_enabled = env_evict_prose_enabled();
         multistem_tree_enabled = env_multistem_tree_enabled();
         evict_cfg.evict_prose_enabled = evict_prose_enabled;
-        if (env_pa_moe_spec_enabled()) {
+        // GB10 measured MoE verify saturation knee at B=8 holds for BOTH PA_MOE_SPEC=0 and PA_MOE_SPEC=1
+        // (B=6: 26.5ms, B=8: 28.8ms, B=12: 30.4ms, B=16: 32.1ms -> marginal cost drops from ~1.05 to ~0.45ms above B=8!).
+        // Always apply the calibrated piecewise model when EVICT is enabled so PA=0 never starves DFlash2 at B=4/6.
+        if (evict_prose_enabled || env_pa_moe_spec_enabled()) {
             evict_cfg.t_draft_ms      = 1.65f;
             evict_cfg.t_base_ms       = 16.50f;
             evict_cfg.t_per_tok_ms    = 1.05f;
@@ -699,6 +702,53 @@ struct HybridDrafterController {
             state.reset(start_dflash, cfg_df_B);
         }
         df_e_acc_ema = state.dflash_ema_acc;
+    }
+
+    // Called when [/THINK] closes: reset stale thinking-prose bandit EMAs & slot calibration
+    // and promote immediately to DFlash2 so post-[/THINK] code/structured output never stays
+    // trapped in EAGLE-3 due to low prose EMAs. Returns true iff drafter switched EAGLE-3 -> DFlash2.
+    bool on_think_end() {
+        if (df_B_cfg < 2) return false;
+        const bool was_dflash = state.prefer_dflash;
+
+        for (int i = 0; i < 15; ++i) slot_q_ema[i] = 0.0f;
+        slot_q_init = false;
+        dflash_rate_ema = 0.0f;
+        dflash_rate_init = false;
+        eagle_rate_ema = 0.0f;
+        eagle_rate_init = false;
+        eagle_probe_done = false;
+        eagle_probe_rem = 0;
+        dflash_recheck_rem = 0;
+        dflash_under_streak = 0;
+        eagle_under_streak = 0;
+        eagle_steady_rounds = 0;
+        dflash_bandit_rounds = 0;
+        evict_zero_streak = 0;
+
+        state.prefer_dflash = true;
+        // In EVICT mode start lean at B=8 right after [/THINK]: catches >=8-token [THINK]->visible
+        // SAM copies immediately (vs 16-token gate at B=16), while JSON `{`/`[` still jumps to B=16
+        // on token 1 via json_promote_pending and Code scales 8->12->16 via EVICT!
+        state.dflash_cur_block = (evict_prose_enabled && !multistem_tree_enabled && !fixed_block)
+            ? std::min(8, std::max(4, df_B_cfg))
+            : df_B_cfg;
+        state.dflash_ema_acc = 6.5f;
+        df_e_acc_ema = state.dflash_ema_acc;
+        state.dflash_cooldown = 0;
+        state.eagle_high_streak = 0;
+        state.dflash_low_streak = 0;
+        state.dflash_marginal_streak = 0;
+        state.dflash_rounds_in_burst = 0;
+        state.dflash_json_burst = false;
+        if (!evict_prose_enabled && !multistem_tree_enabled) {
+            state.dflash_probe_rounds = 3;
+            state.dflash_probe_acc = 0;
+        } else {
+            state.dflash_probe_rounds = 0;
+            state.dflash_probe_acc = 0;
+        }
+        return !was_dflash;
     }
 
     int select_block(const float* top1_probs, int max_rem, int kv_avail) const {
@@ -1146,14 +1196,19 @@ struct HybridDrafterController {
                 return true;
             }
 
-            // Every 32 steady EAGLE rounds, if eagle_rate_ema < 125.0f -> 2-round DFlash2 re-check (catches Code->Prose shifts)
+            // Every 32 steady EAGLE rounds when EAGLE < 125 tok/s -> 2-round DFlash2 re-check
+            // (never interrupts EAGLE-3 cruising at >= 125 tok/s; [/THINK]->Code is handled immediately by on_think_end()).
             if (eagle_steady_rounds >= 32) {
                 eagle_steady_rounds = 0;
                 if (eagle_rate_ema < 125.0f) {
                     state.prefer_dflash = true;
-                    state.dflash_cur_block = (evict_cfg.pa_sat_b > 0)
-                        ? std::min(8, std::max(4, df_B_cfg))
-                        : std::max(4, std::min(state.dflash_cur_block, df_B_cfg));
+                    if (state.eagle_ema_acc >= 3.5f && df_B_cfg >= 12) {
+                        state.dflash_cur_block = std::min(12, df_B_cfg);
+                    } else {
+                        state.dflash_cur_block = (evict_cfg.pa_sat_b > 0)
+                            ? std::min(8, std::max(4, df_B_cfg))
+                            : std::max(4, std::min(state.dflash_cur_block, df_B_cfg));
+                    }
                     state.dflash_probe_rounds = 0;
                     state.dflash_probe_acc = 0;
                     state.dflash_json_burst = false;

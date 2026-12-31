@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <cmath>
+#include <utility>
 
 namespace chonk::kernels {
 
@@ -38,6 +39,95 @@ __device__ __forceinline__ float moe_ld_coh_f32(const float* ptr) {
     return *ptr;
 #endif
 }
+
+__device__ __forceinline__ int32_t moe_ld_coh_i32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    int32_t v;
+    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ int8_t moe_ld_coh_i8(const int8_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t v;
+    asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return static_cast<int8_t>(static_cast<uint8_t>(v));
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint64_t moe_ld_coh_u64(const uint64_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint64_t v;
+    asm volatile("ld.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+namespace detail_adaptive_pdl {
+
+__device__ __forceinline__ void pdl_wait(uint32_t enable_pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const uint32_t do_pdl = enable_pdl & 1u;
+    #pragma unroll 1
+    for (uint32_t i = 0u; i < do_pdl; ++i) {
+        asm volatile("griddepcontrol.wait;\n" ::: "memory");
+    }
+#else
+    (void)enable_pdl;
+#endif
+}
+
+__device__ __forceinline__ void pdl_launch_dep(uint32_t enable_pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    if ((enable_pdl & 1u) != 0u) {
+        asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+    }
+#else
+    (void)enable_pdl;
+#endif
+}
+
+__device__ __forceinline__ void atomic_max_nonneg_f32(float* addr, float val) {
+    if (!(val > 0.0f)) return; // skip 0.0f / -0.0f / NaN; zero-initialized target is already >= 0.0f
+    atomicMax(reinterpret_cast<unsigned int*>(addr), __float_as_uint(val));
+}
+
+template <typename... Params, typename... Args>
+inline cudaError_t launch_pdl(
+    bool enable_pdl,
+    dim3 grid,
+    dim3 block,
+    size_t smem,
+    cudaStream_t stream,
+    void (*fn)(Params...),
+    Args&&... args) {
+    if (enable_pdl) {
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim          = grid;
+        cfg.blockDim         = block;
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream           = stream;
+
+        cudaLaunchAttribute attr[1]{};
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs    = attr;
+        cfg.numAttrs = 1;
+
+        return cudaLaunchKernelEx(&cfg, fn, static_cast<Params>(std::forward<Args>(args))...);
+    }
+    fn<<<grid, block, smem, stream>>>(static_cast<Params>(std::forward<Args>(args))...);
+    return cudaGetLastError();
+}
+
+} // namespace detail_adaptive_pdl
 
 // Shared device helper: exact NemoChonk score-space top-10 selection (256 threads/CTA, 1 CTA/token)
 // Matches `moe_router_topk10_score_space_kernel` bit-for-bit!
@@ -1036,6 +1126,139 @@ inline cudaError_t launch_compute_dflash_survival(
     return cudaGetLastError();
 }
 
+// ============================================================================
+// 7b. V12.1 PA-MoE-Spec v2: Tree-Topological Survival Kernel (Arch C Fix)
+//     Computes exact tree-topological survival:
+//       S_root = 1.0f,   S_u = prod_{v in strict_anc(u)} p_v
+//     where `d_probs[v]` is the per-node draft acceptance probability / confidence.
+//     Supports:
+//       - Linear chains (`d_parents == nullptr && packed_parents == 0ULL`):
+//         falls back to exact linear prefix product `S_t = prod_{j=0..t-1} p_j`.
+//       - Arbitrary bushy trees (`M <= 16`) via 4-bit/node `packed_parents_u64`
+//         (`0xF` = root `-1`, matching `SamTreeProposal::pack_for_treewy_with_root()`)
+//         or device-resident `d_packed_parents_u64` (CUDA-Graph safe).
+//       - Arbitrary bushy trees (`M <= 24`, up to 64) via `const int8_t* d_parents`
+//         (`-1` = root; takes precedence over `packed_parents_u64` when non-null).
+//     Ensures secondary tree stems get their true root-attached survival `p_root`
+//     rather than being multiplied by stem-1 leaf probabilities!
+// Launch: <<<1, 32>>>
+// ============================================================================
+__global__ void compute_dflash_tree_survival_kernel(
+    const float*    __restrict__ d_probs,                        // [M] per-node draft acceptance prob / confidence
+    int M,                                                       // verify batch size (1..64)
+    uint64_t packed_parents_u64,                                 // 4 bits/node (0xF = root -1); 0ULL => linear chain
+    const int8_t*   __restrict__ d_parents,                      // optional [M] (-1 = root); overrides packed_parents when non-null
+    float*          __restrict__ d_survival_out,                 // [M]
+    const uint64_t* __restrict__ d_packed_parents_u64 = nullptr, // optional device-resident packed_parents_u64 (CUDA-Graph safe)
+    uint32_t enable_pdl = 0u) {
+
+    const int lane = threadIdx.x;
+    if (M <= 0 || d_survival_out == nullptr) {
+        detail_adaptive_pdl::pdl_wait(enable_pdl);
+        __syncwarp();
+        detail_adaptive_pdl::pdl_launch_dep(enable_pdl);
+        return;
+    }
+    const int T = (M > 64) ? 64 : M;
+
+    __shared__ float  s_prob[64];
+    __shared__ int8_t s_par[64];
+    __shared__ float  s_surv[64];
+
+    // SM121 PDL: synchronize predecessor before coherently reading probs / parents
+    detail_adaptive_pdl::pdl_wait(enable_pdl);
+
+    uint64_t pp = packed_parents_u64;
+    if (d_parents == nullptr && d_packed_parents_u64 != nullptr) {
+        pp = moe_ld_coh_u64(d_packed_parents_u64);
+    }
+
+    bool local_topo = true;
+    for (int u = lane; u < T; u += 32) {
+        float p = 0.0f;
+        if (d_probs != nullptr) {
+            p = moe_ld_coh_f32(d_probs + u);
+            if (!isfinite(p) || p < 0.0f) p = 0.0f;
+            if (p > 1.0f) p = 1.0f;
+        }
+        s_prob[u] = p;
+
+        int par = -1;
+        if (d_parents != nullptr) {
+            par = static_cast<int>(moe_ld_coh_i8(d_parents + u));
+        } else if (pp == 0ULL) {
+            // Linear chain fallback: node 0 is root (-1), node u has parent u - 1
+            par = (u == 0) ? -1 : (u - 1);
+        } else if (u < 16) {
+            const uint32_t nib = static_cast<uint32_t>((pp >> (u * 4)) & 0xFULL);
+            par = (nib == 0xFu) ? -1 : static_cast<int>(nib);
+        } else {
+            // Safety fallback for M > 16 when caller didn't pass d_parents
+            par = u - 1;
+        }
+
+        // Guard against out-of-range or self-parent loops
+        if (par < 0 || par >= T || par == u) {
+            par = -1;
+        }
+        s_par[u] = static_cast<int8_t>(par);
+        if (par >= u) {
+            local_topo = false;
+        }
+    }
+    __syncwarp();
+
+    const bool is_topo = (__all_sync(0xFFFFFFFFu, local_topo) != 0);
+    if (is_topo) {
+        // Exact root-to-node product order (0-ULP identical to linear prefix product when chain)
+        if (lane == 0) {
+            for (int u = 0; u < T; ++u) {
+                const int par = static_cast<int>(s_par[u]);
+                s_surv[u] = (par < 0) ? 1.0f : (s_surv[par] * s_prob[par]);
+            }
+        }
+        __syncwarp();
+    } else {
+        // General non-topological parent order fallback (parallel ancestor walk with cycle guard)
+        for (int u = lane; u < T; u += 32) {
+            float surv = 1.0f;
+            int cur = static_cast<int>(s_par[u]);
+            int steps = 0;
+            while (cur >= 0 && cur < T && steps < T) {
+                surv *= s_prob[cur];
+                cur = static_cast<int>(s_par[cur]);
+                ++steps;
+            }
+            s_surv[u] = surv;
+        }
+        __syncwarp();
+    }
+
+    for (int u = lane; u < T; u += 32) {
+        d_survival_out[u] = s_surv[u];
+    }
+    __syncwarp();
+    detail_adaptive_pdl::pdl_launch_dep(enable_pdl);
+}
+
+inline cudaError_t launch_compute_dflash_tree_survival(
+    const float* d_probs,
+    int M,
+    uint64_t packed_parents_u64,
+    const int8_t* d_parents,
+    float* d_survival_out,
+    cudaStream_t stream = 0,
+    const uint64_t* d_packed_parents_u64 = nullptr,
+    bool enable_pdl = false) {
+    if (M <= 0) return cudaSuccess;
+    if (d_survival_out == nullptr) return cudaErrorInvalidValue;
+    return detail_adaptive_pdl::launch_pdl(
+        enable_pdl, dim3(1), dim3(32), 0, stream,
+        compute_dflash_tree_survival_kernel,
+        d_probs, M, packed_parents_u64, d_parents, d_survival_out,
+        d_packed_parents_u64, static_cast<uint32_t>(enable_pdl ? 1u : 0u));
+}
+
 // Launch: <<<1, 32>>>
 __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
     const int32_t* __restrict__ topk_ids,              // [M * 10] (M <= 64, sorted descending by weight per token)
@@ -1054,18 +1277,24 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
     int max_cnt_stride = 16,
     float ratio_thresh = 0.0f,
     bool renorm = true,
-    const float* __restrict__ d_token_survival = nullptr, // [M], S_0 = 1.0, S_t = prod_{j=1..t} q_j
+    const float* __restrict__ d_token_survival = nullptr, // [M], S_0 = 1.0, S_t = prod_{v in anc(t)} p_v
     int e_budget = 0,                                     // e.g. 64 edge / 44 interior; <= 0 disables cap
     float surv_gamma = 0.75f,                             // survival exponent gamma
     float* __restrict__ d_token_drift_accum = nullptr,    // optional [16], accumulates (1 - retained/total)/num_moe_layers
-    int num_moe_layers = 28) {
+    int num_moe_layers = 28,
+    uint32_t enable_pdl = 0u,                             // v2: SM121 PDL wait + launch_dependents
+    bool enable_freerider = false,                        // v2: Tier-3 Free-Rider inclusion & tie-break
+    float* __restrict__ d_pa_moe_max_layer_drift = nullptr) { // v2: optional [16], max single-layer dropped mass
 
-    __shared__ uint32_t kept_mask[16];  // 512-bit final kept expert mask
-    __shared__ uint32_t cand_mask[16];  // 512-bit union of all Top10(0..M-1) candidates
-    __shared__ float    s_phi[512];     // survival-weighted submodular score Phi(e)
-    __shared__ int16_t  exp_to_u[512];  // O(1) expert -> unique index
+    __shared__ uint32_t kept_mask[16];     // 512-bit final kept expert mask
+    __shared__ uint32_t cand_mask[16];     // 512-bit union of all Top10(0..M-1) candidates
+    __shared__ float    s_phi[512];        // survival-weighted submodular score Phi(e)
+    __shared__ float    s_raw_phi[512];    // v2: unweighted normalized weight sum for Free-Rider tie-breaking
+    __shared__ int16_t  exp_to_u[512];     // O(1) expert -> unique index
     __shared__ int32_t  s_cnt[512];
     __shared__ int16_t  s_cand_list[512];
+    __shared__ int32_t  s_topk_ids[640];   // coherent SMEM snapshot of topk_ids[T * 10]
+    __shared__ float    s_topk_w[640];     // coherent SMEM snapshot of topk_w[T * 10]
     __shared__ float    s_sum_orig[64];
     __shared__ float    s_surv_pow[64];
     __shared__ float    s_renorm[64];
@@ -1077,12 +1306,16 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
 
     const int lane = threadIdx.x; // launched <<<1, 32>>>
     if (M <= 0) {
+        detail_adaptive_pdl::pdl_wait(enable_pdl);
         if (lane == 0) *d_num_unique = 0;
+        __syncwarp();
+        detail_adaptive_pdl::pdl_launch_dep(enable_pdl);
         return;
     }
     const int T = (M > 64) ? 64 : M;
     const int E_clamped = (E < 1) ? 1 : ((E > 512) ? 512 : E);
 
+    // Zero-init SMEM BEFORE pdl_wait so it overlaps with predecessor router kernel tail!
     if (lane < 16) {
         kept_mask[lane] = 0u;
         cand_mask[lane] = 0u;
@@ -1090,6 +1323,18 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
     for (int e = lane; e < 512; e += 32) {
         exp_to_u[e] = -1;
         s_phi[e] = 0.0f;
+        s_raw_phi[e] = 0.0f;
+    }
+    __syncwarp();
+
+    // SM121 PDL: wait for predecessor router kernel before reading topk_ids / topk_w
+    detail_adaptive_pdl::pdl_wait(enable_pdl);
+
+    // Coherent snapshot of topk_ids / topk_w into SMEM (zero .nc stale-cache hazard under PDL!)
+    const int total_slots = T * 10;
+    for (int idx = lane; idx < total_slots; idx += 32) {
+        s_topk_ids[idx] = moe_ld_coh_i32(topk_ids + idx);
+        s_topk_w[idx]   = moe_ld_coh_f32(topk_w + idx);
     }
     __syncwarp();
 
@@ -1103,8 +1348,8 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
         const bool prune_active = (km < 10) && (tail_thresh > 0.0f || use_mass || use_ratio);
 
         for (int t = lane; t < T; t += 32) {
-            const int32_t* ids = topk_ids + t * 10;
-            const float*   ws  = topk_w   + t * 10;
+            const int32_t* ids = s_topk_ids + t * 10;
+            const float*   ws  = s_topk_w   + t * 10;
             float sum_orig = 0.0f;
 #pragma unroll
             for (int r = 0; r < 10; ++r) {
@@ -1163,8 +1408,8 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
         __syncwarp();
 
         for (int t = lane; t < T; t += 32) {
-            const int32_t* ids = topk_ids + t * 10;
-            const float*   ws  = topk_w   + t * 10;
+            const int32_t* ids = s_topk_ids + t * 10;
+            const float*   ws  = s_topk_w   + t * 10;
             uint16_t orig_bits = 0u;
             uint16_t keep_bits = 0u;
             float sum_kept = 0.0f;
@@ -1184,27 +1429,33 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
                 ? 1.0f
                 : ((sum_kept > 0.0f) ? (s_sum_orig[t] / sum_kept) : 1.0f);
 
-            if (d_token_drift_accum != nullptr && t < 16 && num_moe_layers > 0) {
-                float drift = 0.0f;
+            if (t < 16 && (d_token_drift_accum != nullptr || d_pa_moe_max_layer_drift != nullptr)) {
+                float layer_drift = 0.0f;
                 const float sum_orig = s_sum_orig[t];
                 if (sum_orig > 0.0f && keep_bits != orig_bits) {
-                    drift = 1.0f - (sum_kept / sum_orig);
-                    if (drift < 0.0f) drift = 0.0f;
-                    if (drift > 1.0f) drift = 1.0f;
+                    layer_drift = 1.0f - (sum_kept / sum_orig);
+                    if (!isfinite(layer_drift) || layer_drift < 0.0f) layer_drift = 0.0f;
+                    if (layer_drift > 1.0f) layer_drift = 1.0f;
                 }
-                d_token_drift_accum[t] += drift / static_cast<float>(num_moe_layers);
+                if (d_token_drift_accum != nullptr && num_moe_layers > 0) {
+                    const float prev = moe_ld_coh_f32(d_token_drift_accum + t);
+                    d_token_drift_accum[t] = prev + layer_drift / static_cast<float>(num_moe_layers);
+                }
+                if (d_pa_moe_max_layer_drift != nullptr) {
+                    detail_adaptive_pdl::atomic_max_nonneg_f32(d_pa_moe_max_layer_drift + t, layer_drift);
+                }
             }
         }
         __syncwarp();
     } else {
         // ====================================================================
-        // PA-MoE-Spec Path (`d_token_survival != nullptr`)
+        // PA-MoE-Spec v2 Path (`d_token_survival != nullptr`)
         // ====================================================================
 
         // Precompute per-token original weight sums, survival powers S_t^gamma, and candidate mask
         for (int t = lane; t < T; t += 32) {
-            const int32_t* ids = topk_ids + t * 10;
-            const float*   ws  = topk_w   + t * 10;
+            const int32_t* ids = s_topk_ids + t * 10;
+            const float*   ws  = s_topk_w   + t * 10;
             float sum_orig = 0.0f;
 #pragma unroll
             for (int r = 0; r < 10; ++r) {
@@ -1218,7 +1469,7 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
 
             float sw = 1.0f;
             if (t > 0) {
-                float s_raw = d_token_survival[t];
+                float s_raw = moe_ld_coh_f32(d_token_survival + t);
                 if (!isfinite(s_raw) || s_raw < 0.0f) s_raw = 0.0f;
                 if (s_raw > 1.0f) s_raw = 1.0f;
                 if (s_raw <= 0.0f) {
@@ -1237,18 +1488,25 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
 
         // Deterministic bank-partitioned Phi(e) = sum_{t=0}^{T-1} S_t^gamma * (w_{t,e} / sum_orig[t])
         // Lane `lane` exclusively owns experts e with (e & 31) == lane -> 0 atomics, 0 bank conflicts!
+        // When `enable_freerider` is enabled, also accumulates unweighted `s_raw_phi[e]` as a
+        // tie-breaker among equal-Phi candidates (e.g. Tier-3 S_t == 0 tokens) to maximize free-rider coverage.
         for (int t = 0; t < T; ++t) {
             const float sw = s_surv_pow[t];
             const float sum_orig = s_sum_orig[t];
-            if (sw > 0.0f && sum_orig > 0.0f) {
-                const int32_t* ids = topk_ids + t * 10;
-                const float*   ws  = topk_w   + t * 10;
+            if (sum_orig > 0.0f && (sw > 0.0f || enable_freerider)) {
+                const int32_t* ids = s_topk_ids + t * 10;
+                const float*   ws  = s_topk_w   + t * 10;
 #pragma unroll
                 for (int r = 0; r < 10; ++r) {
                     const int e = ids[r];
                     if (e >= 0 && e < E_clamped && ((e & 31) == lane)) {
                         const float tilde_w = ws[r] / sum_orig;
-                        s_phi[e] += sw * tilde_w;
+                        if (sw > 0.0f) {
+                            s_phi[e] += sw * tilde_w;
+                        }
+                        if (enable_freerider) {
+                            s_raw_phi[e] += tilde_w;
+                        }
                     }
                 }
             }
@@ -1263,7 +1521,7 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
             int core_cnt = 0;
             // t = 0: 100% exact k=10
             for (int r = 0; r < 10; ++r) {
-                const int e = topk_ids[r];
+                const int e = s_topk_ids[r];
                 if (e >= 0 && e < E_clamped) {
                     const uint32_t bit = 1u << (e & 31);
                     if ((kept_mask[e >> 5] & bit) == 0u) {
@@ -1279,7 +1537,7 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
             // t = 1..2: core k_min experts in causal prefix order
             const int prefix_end = (T < 3) ? T : 3;
             for (int t = 1; t < prefix_end; ++t) {
-                const int32_t* ids = topk_ids + t * 10;
+                const int32_t* ids = s_topk_ids + t * 10;
                 for (int r = 0; r < km; ++r) {
                     const int e = ids[r];
                     if (e >= 0 && e < E_clamped) {
@@ -1314,7 +1572,9 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
         __syncwarp();
 
         // Pass 2 (Survival-Weighted Submodular Budget):
-        //   Select top experts by Phi(e) until total unique experts <= eff_budget
+        //   Select top experts by Phi(e) until total unique experts <= eff_budget.
+        //   When `enable_freerider` is true, equal-Phi ties break by higher unweighted
+        //   batch weight `s_raw_phi[e]` before smaller expert ID.
         const int num_cands  = s_cand_cnt;
         const int slots_left = s_eff_budget - s_core_cnt;
         if (!cap_enabled || num_cands <= slots_left) {
@@ -1326,14 +1586,20 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
         } else if (slots_left > 0) {
             for (int iter = 0; iter < slots_left; ++iter) {
                 float best_phi = -1.0f;
+                float best_raw = -1.0f;
                 int best_exp = 0x7FFFFFFF;
                 int best_idx = -1;
                 for (int i = lane; i < num_cands; i += 32) {
                     const int e = static_cast<int>(s_cand_list[i]);
                     if (e >= 0) {
                         const float phi = s_phi[e];
-                        if (best_idx < 0 || phi > best_phi || (phi == best_phi && e < best_exp)) {
+                        const float raw = enable_freerider ? s_raw_phi[e] : 0.0f;
+                        const bool better = (best_idx < 0) ||
+                            (phi > best_phi) ||
+                            (phi == best_phi && ((raw > best_raw) || (raw == best_raw && e < best_exp)));
+                        if (better) {
                             best_phi = phi;
+                            best_raw = raw;
                             best_exp = e;
                             best_idx = i;
                         }
@@ -1342,10 +1608,16 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) {
                     const float o_phi = __shfl_down_sync(0xFFFFFFFFu, best_phi, off);
+                    const float o_raw = __shfl_down_sync(0xFFFFFFFFu, best_raw, off);
                     const int   o_exp = __shfl_down_sync(0xFFFFFFFFu, best_exp, off);
                     const int   o_idx = __shfl_down_sync(0xFFFFFFFFu, best_idx, off);
-                    if (o_idx >= 0 && (best_idx < 0 || o_phi > best_phi || (o_phi == best_phi && o_exp < best_exp))) {
+                    const bool better = (o_idx >= 0) && (
+                        (best_idx < 0) ||
+                        (o_phi > best_phi) ||
+                        (o_phi == best_phi && ((o_raw > best_raw) || (o_raw == best_raw && o_exp < best_exp))));
+                    if (better) {
                         best_phi = o_phi;
+                        best_raw = o_raw;
                         best_exp = o_exp;
                         best_idx = o_idx;
                     }
@@ -1358,10 +1630,13 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
             }
         }
 
-        // Pass 3 (Free Union Reuse + Exact Energy Renorm + Drift Certificate):
+        // Pass 3 (Tier-3 Free-Rider Union Reuse + Exact Energy Renorm + Dual Drift Certificate):
+        //   EVERY token t=0..T-1 (including zero/low-survival Tier-3 tokens) retains ALL experts
+        //   in `kept_mask ∩ Top10(t)` at 0 extra weight-bandwidth cost, and those Free-Rider
+        //   experts are included in `sum_kept` (never counted toward drift!).
         for (int t = lane; t < T; t += 32) {
-            const int32_t* ids = topk_ids + t * 10;
-            const float*   ws  = topk_w   + t * 10;
+            const int32_t* ids = s_topk_ids + t * 10;
+            const float*   ws  = s_topk_w   + t * 10;
             uint16_t orig_bits = 0u;
             uint16_t keep_bits = 0u;
             float sum_kept = 0.0f;
@@ -1383,14 +1658,20 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
                 ? 1.0f
                 : ((sum_kept > 0.0f) ? (sum_orig / sum_kept) : 1.0f);
 
-            if (d_token_drift_accum != nullptr && t < 16 && num_moe_layers > 0) {
-                float drift = 0.0f;
+            if (t < 16 && (d_token_drift_accum != nullptr || d_pa_moe_max_layer_drift != nullptr)) {
+                float layer_drift = 0.0f;
                 if (sum_orig > 0.0f && keep_bits != orig_bits) {
-                    drift = 1.0f - (sum_kept / sum_orig);
-                    if (drift < 0.0f) drift = 0.0f;
-                    if (drift > 1.0f) drift = 1.0f;
+                    layer_drift = 1.0f - (sum_kept / sum_orig);
+                    if (!isfinite(layer_drift) || layer_drift < 0.0f) layer_drift = 0.0f;
+                    if (layer_drift > 1.0f) layer_drift = 1.0f;
                 }
-                d_token_drift_accum[t] += drift / static_cast<float>(num_moe_layers);
+                if (d_token_drift_accum != nullptr && num_moe_layers > 0) {
+                    const float prev = moe_ld_coh_f32(d_token_drift_accum + t);
+                    d_token_drift_accum[t] = prev + layer_drift / static_cast<float>(num_moe_layers);
+                }
+                if (d_pa_moe_max_layer_drift != nullptr) {
+                    detail_adaptive_pdl::atomic_max_nonneg_f32(d_pa_moe_max_layer_drift + t, layer_drift);
+                }
             }
         }
         __syncwarp();
@@ -1406,7 +1687,7 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
                 const int r = __ffs(static_cast<int>(bits)) - 1;
                 bits &= (bits - 1u);
                 const int s = t * 10 + r;
-                const int e = topk_ids[s];
+                const int e = s_topk_ids[s];
                 int u = static_cast<int>(exp_to_u[e]);
                 if (u < 0) {
                     u = U++;
@@ -1418,7 +1699,7 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
                 if (c < max_cnt_stride) {
                     d_u_toks[u * max_cnt_stride + c]  = t;
                     d_u_slots[u * max_cnt_stride + c] = s;
-                    d_u_rws[u * max_cnt_stride + c]   = topk_w[s] * renorm_scale;
+                    d_u_rws[u * max_cnt_stride + c]   = s_topk_w[s] * renorm_scale;
                     s_cnt[u] = c + 1;
                 }
             }
@@ -1432,6 +1713,10 @@ __global__ void build_moe_dedup_union_m16_pa_spec_kernel(
     for (int u = lane; u < U; u += 32) {
         d_u_cnt[u] = s_cnt[u];
     }
+    __syncwarp();
+
+    // SM121 PDL: trigger downstream W1 kernel launch once all dedup outputs are emitted
+    detail_adaptive_pdl::pdl_launch_dep(enable_pdl);
 }
 
 inline cudaError_t launch_moe_dedup_union_m16_pa_spec(
@@ -1456,16 +1741,57 @@ inline cudaError_t launch_moe_dedup_union_m16_pa_spec(
     float surv_gamma = 0.75f,
     float* d_token_drift_accum = nullptr,
     int num_moe_layers = 28,
-    cudaStream_t stream = 0) {
+    cudaStream_t stream = 0,
+    bool enable_pdl = false,
+    bool enable_freerider = false,
+    float* d_pa_moe_max_layer_drift = nullptr) {
     if (E <= 0 || E > 512 || max_cnt_stride <= 0) {
         return cudaErrorInvalidValue;
     }
-    build_moe_dedup_union_m16_pa_spec_kernel<<<1, 32, 0, stream>>>(
+    return detail_adaptive_pdl::launch_pdl(
+        enable_pdl, dim3(1), dim3(32), 0, stream,
+        build_moe_dedup_union_m16_pa_spec_kernel,
         topk_ids, topk_w,
         d_num_unique, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
         M, E, k_min, tail_thresh, mass_thresh, max_cnt_stride, ratio_thresh, renorm,
-        d_token_survival, e_budget, surv_gamma, d_token_drift_accum, num_moe_layers);
-    return cudaGetLastError();
+        d_token_survival, e_budget, surv_gamma, d_token_drift_accum, num_moe_layers,
+        static_cast<uint32_t>(enable_pdl ? 1u : 0u), enable_freerider,
+        d_pa_moe_max_layer_drift);
+}
+
+// V12.1-turbo PA-MoE-Spec v2 launcher (defaults: enable_pdl = true, enable_freerider = true)
+inline cudaError_t launch_moe_dedup_union_m16_pa_spec_v2(
+    const int32_t* topk_ids,
+    const float*   topk_w,
+    int32_t* d_num_unique,
+    int32_t* d_u_exp,
+    int32_t* d_u_cnt,
+    int32_t* d_u_toks,
+    int32_t* d_u_slots,
+    float*   d_u_rws,
+    int M,
+    int E = 512,
+    int k_min = 6,
+    float tail_thresh = 0.075f,
+    float mass_thresh = 0.0f,
+    int max_cnt_stride = 16,
+    float ratio_thresh = 0.0f,
+    bool renorm = true,
+    const float* d_token_survival = nullptr,
+    int e_budget = 0,
+    float surv_gamma = 0.75f,
+    float* d_token_drift_accum = nullptr,
+    float* d_pa_moe_max_layer_drift = nullptr,
+    int num_moe_layers = 28,
+    bool enable_pdl = true,
+    bool enable_freerider = true,
+    cudaStream_t stream = 0) {
+    return launch_moe_dedup_union_m16_pa_spec(
+        topk_ids, topk_w,
+        d_num_unique, d_u_exp, d_u_cnt, d_u_toks, d_u_slots, d_u_rws,
+        M, E, k_min, tail_thresh, mass_thresh, max_cnt_stride, ratio_thresh, renorm,
+        d_token_survival, e_budget, surv_gamma, d_token_drift_accum, num_moe_layers,
+        stream, enable_pdl, enable_freerider, d_pa_moe_max_layer_drift);
 }
 
 } // namespace chonk::kernels

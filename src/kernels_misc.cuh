@@ -5481,7 +5481,8 @@ __global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel_v9
     int num_cands,
     int V_per = 1,
     float* __restrict__ out_scores_all = nullptr,   // optional [M, num_cands]
-    int row_off = 0) {
+    int row_off = 0,
+    const int32_t* __restrict__ d_batch_ban_tok = nullptr) { // optional [B] (-1 to skip, masks logit to -1e30f)
 
     const int m = blockIdx.y;
     if (m >= M || num_cands <= 0) return;
@@ -5547,6 +5548,13 @@ __global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel_v9
                 acc += __ldg(d_batch_bias_val + b);
             }
         }
+        if (d_batch_ban_tok != nullptr) {
+            const int b = (V_per > 1) ? ((row_off + m) / V_per) : (row_off + m);
+            const int32_t ban = __ldg(d_batch_ban_tok + b);
+            if (ban >= 0 && row == ban) {
+                acc = -1e30f;
+            }
+        }
         if (packed_best != nullptr) atomic_max_logit_row(packed_best, acc, row, V);
         if (out_scores != nullptr) out_scores[c_idx] = acc;
     }
@@ -5566,13 +5574,14 @@ inline void launch_rescore_candidates_fp8_batch_v9(
     int V_per = 1,
     float* out_scores_all = nullptr,
     cudaStream_t stream = nullptr,
-    int row_off = 0) {
+    int row_off = 0,
+    const int32_t* d_batch_ban_tok = nullptr) {
     if (M <= 0 || num_cands <= 0) return;
     dim3 grid((num_cands + 3) / 4, M);
     rescore_candidates_fp8_batch_kernel_v9<<<grid, 128, 0, stream>>>(
         W, S, h_rows, cand_ids_all, packed_best_all,
         d_batch_bias_tok, d_batch_bias_val,
-        M, V, num_cands, V_per, out_scores_all, row_off);
+        M, V, num_cands, V_per, out_scores_all, row_off, d_batch_ban_tok);
 }
 
 __global__ void rescore_candidates_mxfp4_kernel(
@@ -6028,7 +6037,8 @@ __global__ void affq4_stage0_seed_early_reject_kernel(
     bool                              early_reject_chain,
     int                               bias_B,
     int                               bias_V_per,
-    int                               bias_base_row)
+    int                               bias_base_row,
+    const int32_t*       __restrict__ d_ban_tok = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -6043,11 +6053,17 @@ __global__ void affq4_stage0_seed_early_reject_kernel(
 
     int32_t bt = -1;
     float bv = 0.0f;
-    if (d_bias_tok != nullptr && d_bias_val != nullptr && bias_B > 0) {
+    int32_t ban = -1;
+    if (bias_B > 0) {
         const int b = (bias_V_per > 1) ? ((bias_base_row + m) / bias_V_per) : (bias_base_row + m);
         if (b < bias_B) {
-            bt = __ldg(d_bias_tok + b);
-            bv = __ldg(d_bias_val + b);
+            if (d_bias_tok != nullptr && d_bias_val != nullptr) {
+                bt = __ldg(d_bias_tok + b);
+                bv = __ldg(d_bias_val + b);
+            }
+            if (d_ban_tok != nullptr) {
+                ban = __ldg(d_ban_tok + b);
+            }
         }
     }
 
@@ -6081,6 +6097,7 @@ __global__ void affq4_stage0_seed_early_reject_kernel(
         float acc = affq4_exact_dot_warp<IS_FP8>(W_bf16, W_fp8, S_ue8m0, h_m, vid, K, lane);
         if (lane == 0) {
             if (bt >= 0 && vid == bt) acc += bv;
+            if (ban >= 0 && vid == ban) acc = -1e30f;
             const uint32_t u = affq4_float_to_ordered_u32(acc);
             const uint64_t key = (static_cast<uint64_t>(u) << 32) | static_cast<uint64_t>(V - 1 - vid);
             s_vid[s]   = vid;
@@ -6152,7 +6169,8 @@ __global__ void affq4_seed_from_hi_top1_kernel(
     int                               K,
     int                               bias_B,
     int                               bias_V_per,
-    int                               bias_base_row)
+    int                               bias_base_row,
+    const int32_t*       __restrict__ d_ban_tok = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M_act || state->overflow_flag != 0u || m > state->j_max) return;
@@ -6168,10 +6186,15 @@ __global__ void affq4_seed_from_hi_top1_kernel(
     const __nv_bfloat16* h_m = h_rows + static_cast<size_t>(m) * K;
     float acc = affq4_exact_dot_warp<IS_FP8>(W_bf16, W_fp8, S_ue8m0, h_m, vid, K, lane);
     if (lane == 0) {
-        if (d_bias_tok != nullptr && d_bias_val != nullptr && bias_B > 0) {
+        if (bias_B > 0) {
             const int b = (bias_V_per > 1) ? ((bias_base_row + m) / bias_V_per) : (bias_base_row + m);
-            if (b < bias_B && __ldg(d_bias_tok + b) == vid) {
-                acc += __ldg(d_bias_val + b);
+            if (b < bias_B) {
+                if (d_bias_tok != nullptr && d_bias_val != nullptr && __ldg(d_bias_tok + b) == vid) {
+                    acc += __ldg(d_bias_val + b);
+                }
+                if (d_ban_tok != nullptr && __ldg(d_ban_tok + b) == vid) {
+                    acc = -1e30f;
+                }
             }
         }
         if (packed_best != nullptr) atomic_max_logit_row(packed_best + m, acc, vid, V);
@@ -6201,7 +6224,8 @@ __global__ void __launch_bounds__(128, 4) affq4_stage3_exact_overflow_kernel(
     uint32_t                          stage2_cap,
     int                               bias_B,
     int                               bias_V_per,
-    int                               bias_base_row)
+    int                               bias_base_row,
+    const int32_t*       __restrict__ d_ban_tok = nullptr)
 {
     const int m = blockIdx.y;
     if (m >= M_act) return;
@@ -6225,11 +6249,17 @@ __global__ void __launch_bounds__(128, 4) affq4_stage3_exact_overflow_kernel(
 
     int32_t bt = -1;
     float bv = 0.0f;
-    if (d_bias_tok != nullptr && d_bias_val != nullptr && bias_B > 0) {
+    int32_t ban = -1;
+    if (bias_B > 0) {
         const int b = (bias_V_per > 1) ? ((bias_base_row + m) / bias_V_per) : (bias_base_row + m);
         if (b < bias_B) {
-            bt = __ldg(d_bias_tok + b);
-            bv = __ldg(d_bias_val + b);
+            if (d_bias_tok != nullptr && d_bias_val != nullptr) {
+                bt = __ldg(d_bias_tok + b);
+                bv = __ldg(d_bias_val + b);
+            }
+            if (d_ban_tok != nullptr) {
+                ban = __ldg(d_ban_tok + b);
+            }
         }
     }
 
@@ -6249,6 +6279,7 @@ __global__ void __launch_bounds__(128, 4) affq4_stage3_exact_overflow_kernel(
         float acc = affq4_exact_dot_warp<IS_FP8>(W_bf16, W_fp8, S_ue8m0, h_m, vid, K, lane);
         if (lane == 0) {
             if (bt >= 0 && vid == bt) acc += bv;
+            if (ban >= 0 && vid == ban) acc = -1e30f;
             if (packed_best != nullptr) atomic_max_logit_row(packed_best + m, acc, vid, V);
             if (scores_m != nullptr) scores_m[c] = acc;
         }
@@ -6366,7 +6397,8 @@ __global__ void __launch_bounds__(128, 4) affq4_fallback_exact_scan_kernel(
     int                               K,
     int                               bias_B,
     int                               bias_V_per,
-    int                               bias_base_row)
+    int                               bias_base_row,
+    const int32_t*       __restrict__ d_ban_tok = nullptr)
 {
     if (state->overflow_flag == 0u) return;
     const int m = blockIdx.y;
@@ -6374,11 +6406,17 @@ __global__ void __launch_bounds__(128, 4) affq4_fallback_exact_scan_kernel(
 
     int32_t bt = -1;
     float bv = 0.0f;
-    if (d_bias_tok != nullptr && d_bias_val != nullptr && bias_B > 0) {
+    int32_t ban = -1;
+    if (bias_B > 0) {
         const int b = (bias_V_per > 1) ? ((bias_base_row + m) / bias_V_per) : (bias_base_row + m);
         if (b < bias_B) {
-            bt = __ldg(d_bias_tok + b);
-            bv = __ldg(d_bias_val + b);
+            if (d_bias_tok != nullptr && d_bias_val != nullptr) {
+                bt = __ldg(d_bias_tok + b);
+                bv = __ldg(d_bias_val + b);
+            }
+            if (d_ban_tok != nullptr) {
+                ban = __ldg(d_ban_tok + b);
+            }
         }
     }
 
@@ -6392,6 +6430,7 @@ __global__ void __launch_bounds__(128, 4) affq4_fallback_exact_scan_kernel(
         float acc = affq4_exact_dot_warp<IS_FP8>(W_bf16, W_fp8, S_ue8m0, h_m, row, K, lane);
         if (lane == 0) {
             if (bt >= 0 && row == bt) acc += bv;
+            if (ban >= 0 && row == ban) acc = -1e30f;
             if (packed_best != nullptr) atomic_max_logit_row(packed_best + m, acc, row, V);
             if (log_m != nullptr) log_m[row] = acc;
         }
@@ -6627,7 +6666,8 @@ inline cudaError_t launch_affq4_cert_lm_head_v11(
     int32_t*             d_tmp_i1          = nullptr,
     float*               d_tmp_v2          = nullptr,
     int32_t*             d_tmp_i2          = nullptr,
-    cudaStream_t         stream            = nullptr)
+    cudaStream_t         stream            = nullptr,
+    const int32_t*       d_ban_tok         = nullptr)
 {
     if (M_act <= 0 || M_act > AffQ4CertState::kMaxM || V <= 0 || K <= 0 || (K & 63) != 0 ||
         !W_hi2 || !SM_g64 || !rho_hi || !W_lo2 || !rho_4b || !h_rows ||
@@ -6649,12 +6689,12 @@ inline cudaError_t launch_affq4_cert_lm_head_v11(
         affq4_stage0_seed_early_reject_kernel<true><<<M_act, 192, 0, stream>>>(
             nullptr, W_fp8, S_ue8m0, h_rows, row_to_vocab, d_verify_toks, d_seed_cands,
             d_bias_tok, d_bias_val, d_chain_mode_flag, d_state, d_packed_best,
-            M_act, V, K, er_en, bias_B, bias_V_per, bias_base_row);
+            M_act, V, K, er_en, bias_B, bias_V_per, bias_base_row, d_ban_tok);
     } else {
         affq4_stage0_seed_early_reject_kernel<false><<<M_act, 192, 0, stream>>>(
             W_bf16, nullptr, nullptr, h_rows, row_to_vocab, d_verify_toks, d_seed_cands,
             d_bias_tok, d_bias_val, d_chain_mode_flag, d_state, d_packed_best,
-            M_act, V, K, er_en, bias_B, bias_V_per, bias_base_row);
+            M_act, V, K, er_en, bias_B, bias_V_per, bias_base_row, d_ban_tok);
     }
 
     // Stage 1: Plane Hi HMMA Scan
@@ -6668,11 +6708,11 @@ inline cudaError_t launch_affq4_cert_lm_head_v11(
     if (is_fp8) {
         affq4_seed_from_hi_top1_kernel<true><<<M_act, 32, 0, stream>>>(
             nullptr, W_fp8, S_ue8m0, h_rows, row_to_vocab, d_bias_tok, d_bias_val,
-            d_state, d_packed_best, M_act, V, K, bias_B, bias_V_per, bias_base_row);
+            d_state, d_packed_best, M_act, V, K, bias_B, bias_V_per, bias_base_row, d_ban_tok);
     } else {
         affq4_seed_from_hi_top1_kernel<false><<<M_act, 32, 0, stream>>>(
             W_bf16, nullptr, nullptr, h_rows, row_to_vocab, d_bias_tok, d_bias_val,
-            d_state, d_packed_best, M_act, V, K, bias_B, bias_V_per, bias_base_row);
+            d_state, d_packed_best, M_act, V, K, bias_B, bias_V_per, bias_base_row, d_ban_tok);
     }
 
     // Stage 2: Plane Lo Refinement
@@ -6688,12 +6728,12 @@ inline cudaError_t launch_affq4_cert_lm_head_v11(
         affq4_stage3_exact_overflow_kernel<true><<<s3_grid, 128, 0, stream>>>(
             nullptr, W_fp8, S_ue8m0, h_rows, d_ovf_ids, d_bias_tok, d_bias_val,
             d_state, d_packed_best, want_topk ? d_ovf_scores : nullptr,
-            M_act, V, K, stage2_cap, bias_B, bias_V_per, bias_base_row);
+            M_act, V, K, stage2_cap, bias_B, bias_V_per, bias_base_row, d_ban_tok);
     } else {
         affq4_stage3_exact_overflow_kernel<false><<<s3_grid, 128, 0, stream>>>(
             W_bf16, nullptr, nullptr, h_rows, d_ovf_ids, d_bias_tok, d_bias_val,
             d_state, d_packed_best, want_topk ? d_ovf_scores : nullptr,
-            M_act, V, K, stage2_cap, bias_B, bias_V_per, bias_base_row);
+            M_act, V, K, stage2_cap, bias_B, bias_V_per, bias_base_row, d_ban_tok);
     }
 
     if (want_topk && d_ovf_scores != nullptr) {
@@ -6708,12 +6748,12 @@ inline cudaError_t launch_affq4_cert_lm_head_v11(
         affq4_fallback_exact_scan_kernel<true><<<fb_grid, 128, 0, stream>>>(
             nullptr, W_fp8, S_ue8m0, h_rows, d_bias_tok, d_bias_val,
             d_state, d_packed_best, want_topk ? d_logits_fallback : nullptr,
-            M_act, V, K, bias_B, bias_V_per, bias_base_row);
+            M_act, V, K, bias_B, bias_V_per, bias_base_row, d_ban_tok);
     } else {
         affq4_fallback_exact_scan_kernel<false><<<fb_grid, 128, 0, stream>>>(
             W_bf16, nullptr, nullptr, h_rows, d_bias_tok, d_bias_val,
             d_state, d_packed_best, want_topk ? d_logits_fallback : nullptr,
-            M_act, V, K, bias_B, bias_V_per, bias_base_row);
+            M_act, V, K, bias_B, bias_V_per, bias_base_row, d_ban_tok);
     }
 
     if (want_topk && d_logits_fallback != nullptr) {
@@ -7350,20 +7390,29 @@ __global__ void inject_vision_embeds_to_wide_streams_kernel(
     }
 }
 
-// Per-slot Think-Guard logit bias (e.g. +bias on [/THINK] token before argmax / Top-512 extraction!)
-// Grid = 1, Block = 32 threads (handles up to B*T_seq <= 32 rows in 1 warp!)
+// Per-slot Think-Guard logit bias + optional banned-token logit mask (-1e30f) before argmax / Top-512!
 __global__ void apply_logit_bias_batch_kernel(
     float* __restrict__ logits,              // [B * T_seq, V]
-    const int32_t* __restrict__ d_bias_tok,  // [B] (-1 to skip)
-    const float* __restrict__ d_bias_val,    // [B]
-    int B, int T_seq, int V) {
+    const int32_t* __restrict__ d_bias_tok,  // [B] (-1 to skip, nullable)
+    const float* __restrict__ d_bias_val,    // [B] (nullable)
+    int B, int T_seq, int V,
+    const int32_t* __restrict__ d_ban_tok = nullptr) { // optional [B] (-1 to skip)
 
-    const int idx = threadIdx.x;
-    if (idx >= B * T_seq) return;
-    const int b = idx / T_seq;
-    const int tok = d_bias_tok[b];
-    if (tok >= 0 && tok < V) {
-        logits[static_cast<size_t>(idx) * V + tok] += d_bias_val[b];
+    const int total = B * T_seq;
+    for (int idx = static_cast<int>(threadIdx.x); idx < total; idx += static_cast<int>(blockDim.x)) {
+        const int b = idx / T_seq;
+        if (d_bias_tok != nullptr && d_bias_val != nullptr) {
+            const int tok = d_bias_tok[b];
+            if (tok >= 0 && tok < V) {
+                logits[static_cast<size_t>(idx) * V + tok] += d_bias_val[b];
+            }
+        }
+        if (d_ban_tok != nullptr) {
+            const int ban = d_ban_tok[b];
+            if (ban >= 0 && ban < V) {
+                logits[static_cast<size_t>(idx) * V + ban] = -1e30f;
+            }
+        }
     }
 }
 
