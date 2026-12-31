@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "safetensors_cuda.cuh"
 #include "env_utils.hpp"
 #include "vision_positions_policy.hpp"
 #include "prefix_plan.hpp"
@@ -2311,7 +2312,7 @@ __nv_bfloat16* NemoChonkEngine::load_bf16(
         throw std::runtime_error("Expected BF16 for " + name + ", got " + dtype_name(tv.dtype));
     }
     auto* d_ptr = static_cast<__nv_bfloat16*>(gpu_alloc(tv.nbytes));
-    CHONK_CUDA_CHECK(cudaMemcpy(d_ptr, tv.data, tv.nbytes, cudaMemcpyHostToDevice));
+    CHONK_CUDA_CHECK(copy_safetensor_to_device(d_ptr, tv));
     return d_ptr;
 }
 
@@ -2323,7 +2324,7 @@ float* NemoChonkEngine::load_f32(
         throw std::runtime_error("Expected F32 for " + name + ", got " + dtype_name(tv.dtype));
     }
     auto* d_ptr = static_cast<float*>(gpu_alloc(tv.nbytes));
-    CHONK_CUDA_CHECK(cudaMemcpy(d_ptr, tv.data, tv.nbytes, cudaMemcpyHostToDevice));
+    CHONK_CUDA_CHECK(copy_safetensor_to_device(d_ptr, tv));
     return d_ptr;
 }
 
@@ -2377,7 +2378,7 @@ LinearWeight NemoChonkEngine::load_linear(
                             256ULL;
         __nv_bfloat16* tmp_w = nullptr;
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, wtv.nbytes));
-        CHONK_CUDA_CHECK(cudaMemcpy(tmp_w, wtv.data, wtv.nbytes, cudaMemcpyHostToDevice));
+        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_w, wtv));
         if (fold_onorm_w != nullptr) {
             CHONK_CUDA_CHECK(launch_fold_onorm_into_bf16_wo(
                 tmp_w, fold_onorm_w, lw.out_dim, lw.in_dim, 1.0f, 1e-6f, stream_));
@@ -2396,7 +2397,7 @@ LinearWeight NemoChonkEngine::load_linear(
 
         __nv_bfloat16* tmp_w = nullptr;
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, wtv.nbytes));
-        CHONK_CUDA_CHECK(cudaMemcpy(tmp_w, wtv.data, wtv.nbytes, cudaMemcpyHostToDevice));
+        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_w, wtv));
         size_t total_blocks = static_cast<size_t>(lw.out_dim) * (lw.in_dim / 32);
 
         if (allow_sym_int4 && opts_.sym_int4) {
@@ -2434,7 +2435,7 @@ LinearWeight NemoChonkEngine::load_linear(
         lw.qnl_scale = static_cast<__half*>(gpu_alloc(static_cast<size_t>(lw.out_dim) * (lw.in_dim / 64) * sizeof(__half)));
         __nv_bfloat16* tmp_w = nullptr;
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, wtv.nbytes));
-        CHONK_CUDA_CHECK(cudaMemcpy(tmp_w, wtv.data, wtv.nbytes, cudaMemcpyHostToDevice));
+        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_w, wtv));
         launch_quantize_bf16_to_wht64_q3nl(tmp_w, lw.qnl_mag, lw.qnl_sgn, lw.qnl_scale, lw.out_dim, lw.in_dim, stream_);
         CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
         cudaFree(tmp_w);
@@ -2445,7 +2446,7 @@ LinearWeight NemoChonkEngine::load_linear(
         lw.qnl_scale = static_cast<__half*>(gpu_alloc(static_cast<size_t>(lw.out_dim) * (lw.in_dim / 64) * sizeof(__half)));
         __nv_bfloat16* tmp_w = nullptr;
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, wtv.nbytes));
-        CHONK_CUDA_CHECK(cudaMemcpy(tmp_w, wtv.data, wtv.nbytes, cudaMemcpyHostToDevice));
+        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_w, wtv));
         launch_quantize_bf16_to_wht64_q2nl(tmp_w, lw.qnl_mag, lw.qnl_scale, lw.out_dim, lw.in_dim, stream_);
         CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
         cudaFree(tmp_w);
@@ -2456,7 +2457,7 @@ LinearWeight NemoChonkEngine::load_linear(
 
         __nv_bfloat16* tmp_w = nullptr;
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, wtv.nbytes));
-        CHONK_CUDA_CHECK(cudaMemcpy(tmp_w, wtv.data, wtv.nbytes, cudaMemcpyHostToDevice));
+        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_w, wtv));
         size_t total_blocks = static_cast<size_t>(lw.out_dim) * (lw.in_dim / 32);
         quantize_bf16_to_w3_g32_mse_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
             tmp_w, lw.w_w3, lw.out_dim, lw.in_dim);
@@ -2470,7 +2471,7 @@ LinearWeight NemoChonkEngine::load_linear(
 
         __nv_bfloat16* tmp_w = nullptr;
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, wtv.nbytes));
-        CHONK_CUDA_CHECK(cudaMemcpy(tmp_w, wtv.data, wtv.nbytes, cudaMemcpyHostToDevice));
+        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_w, wtv));
 
         size_t total_blocks = static_cast<size_t>(lw.out_dim) * (lw.in_dim / 32);
         quantize_bf16_to_mxfp4_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
@@ -2489,8 +2490,8 @@ LinearWeight NemoChonkEngine::load_linear(
         float* tmp_s = nullptr;
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, wtv.nbytes));
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_s, qtv->nbytes));
-        CHONK_CUDA_CHECK(cudaMemcpy(tmp_w, wtv.data, wtv.nbytes, cudaMemcpyHostToDevice));
-        CHONK_CUDA_CHECK(cudaMemcpy(tmp_s, qtv->data, qtv->nbytes, cudaMemcpyHostToDevice));
+        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_w, wtv));
+        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_s, *qtv));
 
         size_t total_blocks = static_cast<size_t>(lw.out_dim) * (lw.in_dim / 32);
         int grid = static_cast<int>((total_blocks + 7) / 8);
@@ -2508,7 +2509,7 @@ LinearWeight NemoChonkEngine::load_linear(
 
         __nv_bfloat16* tmp_w = nullptr;
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, wtv.nbytes));
-        CHONK_CUDA_CHECK(cudaMemcpy(tmp_w, wtv.data, wtv.nbytes, cudaMemcpyHostToDevice));
+        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_w, wtv));
 
         size_t total_blocks = static_cast<size_t>(lw.out_dim) * (lw.in_dim / 32);
         quantize_bf16_online_to_mxfp8_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
@@ -2533,7 +2534,7 @@ LinearWeight NemoChonkEngine::load_linear(
         } else {
             __nv_bfloat16* tmp_w = nullptr;
             CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, wtv.nbytes));
-            CHONK_CUDA_CHECK(cudaMemcpy(tmp_w, wtv.data, wtv.nbytes, cudaMemcpyHostToDevice));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_w, wtv));
             if ((lw.out_dim & 63) == 0) {
                 CHONK_CUDA_CHECK(pack_dense_w2_col_fp8_tilemajor(tmp_w, lw.out_dim, lw.in_dim, lw.dense_w2_col_fp8, stream_));
                 lw.dense_w2_col_fp8_tilemajor = true;
@@ -2552,7 +2553,7 @@ LinearWeight NemoChonkEngine::load_linear(
         lw.s_sp24_ue8m0 = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(lw.out_dim) * (lw.in_dim / 32)));
         __nv_bfloat16* tmp_w = nullptr;
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, wtv.nbytes));
-        CHONK_CUDA_CHECK(cudaMemcpy(tmp_w, wtv.data, wtv.nbytes, cudaMemcpyHostToDevice));
+        CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_w, wtv));
         const size_t total_blocks = static_cast<size_t>(lw.out_dim) * (lw.in_dim / 32);
         quantize_bf16_to_mxfp4_kernel<<<static_cast<int>((total_blocks + 7) / 8), 256, 0, stream_>>>(
             tmp_w, lw.w_sp24_mxfp4, lw.s_sp24_ue8m0, lw.out_dim, lw.in_dim);
@@ -2618,7 +2619,7 @@ LinearWeight NemoChonkEngine::load_fused_linear(
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, total_bf16_bytes));
         size_t w_off = 0;
         for (size_t i = 0; i < wtvs.size(); ++i) {
-            CHONK_CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(tmp_w) + w_off, wtvs[i]->data, wtvs[i]->nbytes, cudaMemcpyHostToDevice));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(reinterpret_cast<uint8_t*>(tmp_w) + w_off, *wtvs[i]));
             w_off += wtvs[i]->nbytes;
         }
         CHONK_CUDA_CHECK(quantize_bf16_to_wht16_nvfp4(tmp_w, lw.out_dim, lw.in_dim, lw.wht16, stream_));
@@ -2632,7 +2633,7 @@ LinearWeight NemoChonkEngine::load_fused_linear(
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, total_bf16_bytes));
         size_t w_off = 0;
         for (size_t i = 0; i < wtvs.size(); ++i) {
-            CHONK_CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(tmp_w) + w_off, wtvs[i]->data, wtvs[i]->nbytes, cudaMemcpyHostToDevice));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(reinterpret_cast<uint8_t*>(tmp_w) + w_off, *wtvs[i]));
             w_off += wtvs[i]->nbytes;
         }
         size_t total_blocks = static_cast<size_t>(total_out) * (in_dim / 32);
@@ -2669,7 +2670,7 @@ LinearWeight NemoChonkEngine::load_fused_linear(
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, total_bf16_bytes));
         size_t w_off = 0;
         for (size_t i = 0; i < wtvs.size(); ++i) {
-            CHONK_CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(tmp_w) + w_off, wtvs[i]->data, wtvs[i]->nbytes, cudaMemcpyHostToDevice));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(reinterpret_cast<uint8_t*>(tmp_w) + w_off, *wtvs[i]));
             w_off += wtvs[i]->nbytes;
         }
         launch_quantize_bf16_to_wht64_q3nl(tmp_w, lw.qnl_mag, lw.qnl_sgn, lw.qnl_scale, total_out, in_dim, stream_);
@@ -2683,7 +2684,7 @@ LinearWeight NemoChonkEngine::load_fused_linear(
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, total_bf16_bytes));
         size_t w_off = 0;
         for (size_t i = 0; i < wtvs.size(); ++i) {
-            CHONK_CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(tmp_w) + w_off, wtvs[i]->data, wtvs[i]->nbytes, cudaMemcpyHostToDevice));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(reinterpret_cast<uint8_t*>(tmp_w) + w_off, *wtvs[i]));
             w_off += wtvs[i]->nbytes;
         }
         launch_quantize_bf16_to_wht64_q2nl(tmp_w, lw.qnl_mag, lw.qnl_scale, total_out, in_dim, stream_);
@@ -2696,7 +2697,7 @@ LinearWeight NemoChonkEngine::load_fused_linear(
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, total_bf16_bytes));
         size_t w_off = 0;
         for (size_t i = 0; i < wtvs.size(); ++i) {
-            CHONK_CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(tmp_w) + w_off, wtvs[i]->data, wtvs[i]->nbytes, cudaMemcpyHostToDevice));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(reinterpret_cast<uint8_t*>(tmp_w) + w_off, *wtvs[i]));
             w_off += wtvs[i]->nbytes;
         }
         size_t total_blocks = static_cast<size_t>(total_out) * (in_dim / 32);
@@ -2713,7 +2714,7 @@ LinearWeight NemoChonkEngine::load_fused_linear(
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, total_bf16_bytes));
         size_t w_off = 0;
         for (size_t i = 0; i < wtvs.size(); ++i) {
-            CHONK_CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(tmp_w) + w_off, wtvs[i]->data, wtvs[i]->nbytes, cudaMemcpyHostToDevice));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(reinterpret_cast<uint8_t*>(tmp_w) + w_off, *wtvs[i]));
             w_off += wtvs[i]->nbytes;
         }
         size_t total_blocks = static_cast<size_t>(total_out) * (in_dim / 32);
@@ -2732,8 +2733,8 @@ LinearWeight NemoChonkEngine::load_fused_linear(
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_s, static_cast<size_t>(total_out) * (in_dim / 32) * sizeof(float)));
         size_t w_off = 0, s_off = 0;
         for (size_t i = 0; i < wtvs.size(); ++i) {
-            CHONK_CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(tmp_w) + w_off, wtvs[i]->data, wtvs[i]->nbytes, cudaMemcpyHostToDevice));
-            CHONK_CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(tmp_s) + s_off, qtvs[i]->data, qtvs[i]->nbytes, cudaMemcpyHostToDevice));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(reinterpret_cast<uint8_t*>(tmp_w) + w_off, *wtvs[i]));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(reinterpret_cast<uint8_t*>(tmp_s) + s_off, *qtvs[i]));
             w_off += wtvs[i]->nbytes;
             s_off += qtvs[i]->nbytes;
         }
@@ -2752,7 +2753,7 @@ LinearWeight NemoChonkEngine::load_fused_linear(
         CHONK_CUDA_CHECK(cudaMalloc(&tmp_w, total_bf16_bytes));
         size_t w_off = 0;
         for (size_t i = 0; i < wtvs.size(); ++i) {
-            CHONK_CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(tmp_w) + w_off, wtvs[i]->data, wtvs[i]->nbytes, cudaMemcpyHostToDevice));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(reinterpret_cast<uint8_t*>(tmp_w) + w_off, *wtvs[i]));
             w_off += wtvs[i]->nbytes;
         }
         size_t total_blocks = static_cast<size_t>(total_out) * (in_dim / 32);
@@ -2765,7 +2766,7 @@ LinearWeight NemoChonkEngine::load_fused_linear(
         lw.w_bf16 = static_cast<__nv_bfloat16*>(gpu_alloc(total_bf16_bytes));
         size_t w_off = 0;
         for (size_t i = 0; i < wtvs.size(); ++i) {
-            CHONK_CUDA_CHECK(cudaMemcpy(reinterpret_cast<uint8_t*>(lw.w_bf16) + w_off, wtvs[i]->data, wtvs[i]->nbytes, cudaMemcpyHostToDevice));
+            CHONK_CUDA_CHECK(copy_safetensor_to_device(reinterpret_cast<uint8_t*>(lw.w_bf16) + w_off, *wtvs[i]));
             w_off += wtvs[i]->nbytes;
         }
     }
@@ -4233,7 +4234,7 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                                 draft_shortlist_latin_size_, draft_shortlist_band0_size_);
                 }
             } else {
-                CHONK_CUDA_CHECK(cudaMemcpy(tmp_out, otv.data, otv.nbytes, cudaMemcpyHostToDevice));
+                CHONK_CUDA_CHECK(copy_safetensor_to_device(tmp_out, otv));
             }
 
             if (opts_.draft_head == DraftHeadMode::Mxfp4) {
