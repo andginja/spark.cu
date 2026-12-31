@@ -1361,7 +1361,9 @@ bool PixtralVisionEncoder::load(const SafetensorsLoader& loader,
         ~LoadStreamGuard() { if (st) cudaStreamDestroy(st); }
     } ls_guard{load_stream};
 
-    if (use_fp8 && max_quant_src_bytes > 0) {
+    {
+        // Always use a private non-blocking stream: the vision loader may run on
+        // a background thread and must not sync against the engine's blocking stream.
         CHONK_CUDA_RET(cudaStreamCreateWithFlags(&load_stream, cudaStreamNonBlocking),
                        "vision load stream create", err);
     }
@@ -1392,7 +1394,8 @@ bool PixtralVisionEncoder::load(const SafetensorsLoader& loader,
             s.lin_dst->scale = d_scale;
             s.lin_dst->bf16  = nullptr;
         } else {
-            cudaError_t ce = copy_safetensor_to_device(dst, *s.tv);
+            cudaError_t ce = copy_safetensor_to_device(dst, *s.tv, load_stream);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(load_stream);
             if (ce != cudaSuccess) {
                 if (err) *err = cuda_err_str(("cudaMemcpy " + s.name).c_str(), ce);
                 impl_->release();

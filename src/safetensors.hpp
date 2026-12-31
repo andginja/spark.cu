@@ -40,6 +40,7 @@ struct TensorView {
     const uint8_t* data = nullptr; // Zero-copy pointer into mmap'd shard
     int shard_idx = -1;
     uint64_t file_offset = 0;      // Absolute byte offset inside shard file
+    int shard_fd = -1;             // Open fd of owning shard for parallel pread
 
     int ndim() const { return static_cast<int>(shape.size()); }
     int64_t dim(int i) const { return shape.at(static_cast<size_t>(i)); }

@@ -21,6 +21,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace spark_v10 {
@@ -2159,6 +2160,20 @@ private:
     int32_t* d_batch_ext_draft_n_ = nullptr;    // [kMaxMtpBatchSlots] per-slot override count
     int32_t* d_batch_bias_tok_ = nullptr;      // [kMaxBatchSlots]
     float*   d_batch_bias_val_ = nullptr;      // [kMaxBatchSlots]
+    uint8_t* h_moe_pinned_stage_ = nullptr;    // pinned WC host staging for parallel MoE expert pread
+    size_t h_moe_pinned_bytes_ = 0;
+    static constexpr int kMoePfMaxLanes = 4;
+    static constexpr int kMoePfSlots = kMoePfMaxLanes * 2;   // 2 ping-pong buffers per lane
+    uint8_t* h_moe_pf_buf_[kMoePfSlots] = {};
+    size_t h_moe_pf_bytes_[kMoePfSlots] = {};
+    std::atomic<int> h_moe_pf_ckpt_[kMoePfSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    std::atomic<int> h_moe_pf_state_[kMoePfSlots] = {0, 0, 0, 0, 0, 0, 0, 0};   // 0=free, 1=filling, 2=ready, 3=failed
+    std::atomic<bool> h_moe_pf_failed_[kMoePfSlots] = {false, false, false, false, false, false, false, false};
+    std::thread h_moe_pf_thread_[kMoePfMaxLanes];
+    int h_moe_pf_lanes_ = 2;
+    std::vector<int> h_moe_pf_order_;
+    std::atomic<bool> h_moe_pf_stop_{false};
+    std::atomic<bool> h_moe_pf_disabled_{false};
     int32_t* d_img_positions_ = nullptr;       // grow-on-demand device buffer for vision [IMG] positions
     size_t d_img_positions_cap_ = 0;           // capacity of d_img_positions_ (entries)
     __nv_bfloat16* d_batch_sync_h_in_ = nullptr; // [16 * 3072]
@@ -2466,6 +2481,9 @@ private:
                           const SafetensorsLoader* overlay = nullptr, int ckpt_idx = -1,
                           bool skip_w1_bitplane = false, bool skip_dead_neuron_permute = false,
                           bool skip_shared_w2_col = false);
+    void moe_prefetch_join();
+    void moe_prefetch_release();
+    void moe_pf_lane_loop(const SafetensorsLoader* pst, int lane);
     void convert_moe_to_wht64_on_gpu(ShortcutMoeWeights& w, bool is_q3);
     void load_moe_wht64_file(const std::string& path);
     void load_qtip_eora_w1_file(const std::string& path);

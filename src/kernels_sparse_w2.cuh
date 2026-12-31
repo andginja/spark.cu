@@ -625,6 +625,118 @@ __global__ void __launch_bounds__(256) pack_s2_col_s2_pass1_kernel(
     }
 }
 
+// Fast pass 1 specialized for KG == 128 (K_lat=768, N_mid=4096): warp-per-row with
+// coalesced global loads/stores via shared-memory transpose. The generic kernel read
+// rows with a 128B stride between lanes, causing ~32x sector replay per load.
+__global__ void __launch_bounds__(256) pack_s2_col_s2_pass1_fast128_kernel(
+    const uint8_t* __restrict__ s2_row,       // [E, D_lat, 128]
+    uint8_t* __restrict__ s2_base,            // [E, D_lat]
+    uint8_t* __restrict__ s2_deltas,          // [E, 32, D_lat]
+    int32_t* __restrict__ s2_outlier_idx,     // optional [E, D_lat]
+    uint32_t* __restrict__ d_outlier_counter, // [1]
+    uint8_t* __restrict__ outlier_raw,        // temp [E*D_lat, 128]
+    int E,
+    int D_lat) {
+
+    constexpr int KG = 128;
+    constexpr int KG4 = 32;
+    const int e = static_cast<int>(blockIdx.y);
+    const int d0 = static_cast<int>(blockIdx.x) * 32;
+    const int rows = min(32, D_lat - d0);
+    if (e >= E || rows <= 0) return;
+
+    __shared__ __align__(16) uint8_t sin_tile[32 * KG];
+    __shared__ uint8_t sout_tile[KG4 * 32]; // [kg4][d_local]
+    __shared__ uint8_t s_base[32];
+    __shared__ uint8_t s_rank[32];
+    __shared__ uint32_t s_block_base;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const uint8_t* src = s2_row + (static_cast<size_t>(e) * D_lat + d0) * KG;
+    uint32_t* sin32 = reinterpret_cast<uint32_t*>(sin_tile);
+    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+    const int nwords = rows * (KG / 4);
+    for (int wi = tid; wi < nwords; wi += 256) sin32[wi] = src32[wi];
+    __syncthreads();
+
+    const size_t ed_base = static_cast<size_t>(e) * D_lat + d0;
+    uint8_t* deltas_e = s2_deltas + static_cast<size_t>(e) * KG4 * D_lat;
+    uint8_t* raw_e = outlier_raw;
+
+    // Pass A: per-row min/max; mark base = 0xFF for outliers.
+    for (int r = warp; r < rows; r += 8) {
+        const uint32_t* row32 = reinterpret_cast<const uint32_t*>(sin_tile + r * KG);
+        const uint32_t w = row32[lane];
+        const uint32_t b0 = w & 0xFFu;
+        const uint32_t b1 = (w >> 8) & 0xFFu;
+        const uint32_t b2 = (w >> 16) & 0xFFu;
+        const uint32_t b3 = (w >> 24) & 0xFFu;
+        uint32_t mn = min(min(b0, b1), min(b2, b3));
+        uint32_t mx = max(max(b0, b1), max(b2, b3));
+        for (int off = 16; off > 0; off >>= 1) {
+            mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, off));
+            mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+        }
+        const bool normal = (mx - mn <= 3u) && (mn != 0xFFu);
+        if (lane == 0) {
+            s_base[r] = normal ? static_cast<uint8_t>(mn) : 0xFFu;
+            if (normal && s2_outlier_idx) s2_outlier_idx[ed_base + r] = -1;
+        }
+    }
+    __syncthreads();
+
+    // One global atomicAdd per block instead of one per outlier row: when most rows
+    // are outliers the per-row single-address atomics serialize the whole kernel.
+    if (tid == 0) {
+        uint32_t count = 0;
+        for (int r = 0; r < rows; ++r) {
+            if (s_base[r] == 0xFFu) {
+                s_rank[r] = static_cast<uint8_t>(count++);
+            } else {
+                s_rank[r] = 0;
+            }
+        }
+        s_block_base = (count > 0u) ? atomicAdd(d_outlier_counter, count) : 0u;
+    }
+    __syncthreads();
+
+    // Pass B: pack normal rows, assign outlier indices and copy raw outlier rows.
+    for (int r = warp; r < rows; r += 8) {
+        const uint32_t* row32 = reinterpret_cast<const uint32_t*>(sin_tile + r * KG);
+        const uint32_t w = row32[lane];
+        if (s_base[r] != 0xFFu) {
+            const uint32_t mn = s_base[r];
+            const uint32_t b0 = w & 0xFFu;
+            const uint32_t b1 = (w >> 8) & 0xFFu;
+            const uint32_t b2 = (w >> 16) & 0xFFu;
+            const uint32_t b3 = (w >> 24) & 0xFFu;
+            const uint32_t packed =
+                ((b0 - mn) | ((b1 - mn) << 2) | ((b2 - mn) << 4) | ((b3 - mn) << 6)) & 0xFFu;
+            sout_tile[lane * 32 + r] = static_cast<uint8_t>(packed);
+        } else {
+            const uint32_t oidx = s_block_base + static_cast<uint32_t>(s_rank[r]);
+            if (lane == 0 && s2_outlier_idx) s2_outlier_idx[ed_base + r] = static_cast<int32_t>(oidx);
+            sout_tile[lane * 32 + r] =
+                (lane < 4) ? static_cast<uint8_t>((oidx >> (8 * lane)) & 0xFFu) : 0u;
+            uint32_t* dst32 = reinterpret_cast<uint32_t*>(raw_e + static_cast<size_t>(oidx) * KG);
+            dst32[lane] = w;
+        }
+    }
+    __syncthreads();
+
+    if (tid < rows) s2_base[ed_base + tid] = s_base[tid];
+    for (int idx = tid; idx < KG4 * 32; idx += 256) {
+        const int kg4 = idx >> 5;
+        const int r = idx & 31;
+        if (r < rows) {
+            deltas_e[static_cast<size_t>(kg4) * D_lat + (d0 + r)] = sout_tile[idx];
+        }
+    }
+}
+
 // Pass 2 of `pack_s2_col_s2_experts`: copies exact KG-byte fallback rows into compact outlier table.
 __global__ void __launch_bounds__(256) pack_s2_col_s2_pass2_outliers_kernel(
     const uint8_t* __restrict__ s2_row,       // [E, D_lat, KG]
@@ -714,16 +826,33 @@ inline cudaError_t pack_s2_col_s2_experts(
         return err;
     }
 
-    const dim3 grid(static_cast<uint32_t>((D_lat + 255) / 256), static_cast<uint32_t>(E));
-    pack_s2_col_s2_pass1_kernel<<<grid, 256u, 0, stream>>>(
-        exp_s2_slab, out.base, out.deltas, out.outlier_idx, d_counter,
-        E, D_lat, KG, kg4_stride);
+    const bool fast128 = (KG == 128);
+    uint8_t* d_outlier_raw = nullptr;
+    if (err == cudaSuccess && fast128) {
+        err = cudaMalloc(&d_outlier_raw, static_cast<size_t>(E) * D_lat * KG);
+    }
+    if (err == cudaSuccess) {
+        const dim3 grid(static_cast<uint32_t>((D_lat + 255) / 256), static_cast<uint32_t>(E));
+        if (fast128) {
+            const dim3 grid_f(static_cast<uint32_t>((D_lat + 31) / 32), static_cast<uint32_t>(E));
+            pack_s2_col_s2_pass1_fast128_kernel<<<grid_f, 256u, 0, stream>>>(
+                exp_s2_slab, out.base, out.deltas, out.outlier_idx, d_counter, d_outlier_raw,
+                E, D_lat);
+        } else {
+            pack_s2_col_s2_pass1_kernel<<<grid, 256u, 0, stream>>>(
+                exp_s2_slab, out.base, out.deltas, out.outlier_idx, d_counter,
+                E, D_lat, KG, kg4_stride);
+        }
+    }
 
     uint32_t h_outliers = 0u;
-    err = cudaMemcpyAsync(&h_outliers, d_counter, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(&h_outliers, d_counter, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+    }
     if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
-    cudaFree(d_counter);
+    if (d_counter) cudaFree(d_counter);
     if (err != cudaSuccess) {
+        if (d_outlier_raw) cudaFree(d_outlier_raw);
         free_s2_col_s2_table(out);
         return err;
     }
@@ -732,16 +861,26 @@ inline cudaError_t pack_s2_col_s2_experts(
     const size_t outlier_bytes = static_cast<size_t>(std::max<uint32_t>(1u, h_outliers)) * KG;
     err = cudaMalloc(&out.outliers, outlier_bytes);
     if (err != cudaSuccess) {
+        if (d_outlier_raw) cudaFree(d_outlier_raw);
         free_s2_col_s2_table(out);
         return err;
     }
 
     if (h_outliers > 0u) {
-        pack_s2_col_s2_pass2_outliers_kernel<<<grid, 256u, 0, stream>>>(
-            exp_s2_slab, out.base, out.deltas, out.outlier_idx, out.outliers,
-            E, D_lat, KG, kg4_stride);
-        err = cudaGetLastError();
+        if (fast128) {
+            err = cudaMemcpyAsync(out.outliers, d_outlier_raw,
+                                  static_cast<size_t>(h_outliers) * KG,
+                                  cudaMemcpyDeviceToDevice, stream);
+            if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+        } else {
+            const dim3 grid(static_cast<uint32_t>((D_lat + 255) / 256), static_cast<uint32_t>(E));
+            pack_s2_col_s2_pass2_outliers_kernel<<<grid, 256u, 0, stream>>>(
+                exp_s2_slab, out.base, out.deltas, out.outlier_idx, out.outliers,
+                E, D_lat, KG, kg4_stride);
+            err = cudaGetLastError();
+        }
     }
+    if (d_outlier_raw) cudaFree(d_outlier_raw);
     return err;
 }
 
