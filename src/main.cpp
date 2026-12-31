@@ -4237,6 +4237,7 @@ int main(int argc, char** argv) {
     int port = 8091;
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
     std::string metrics_namespace = "spark_cu";
+    bool metrics_model_label = false;
     chonk::EngineOptions opts;
     std::vector<std::string> reordered_args_storage;
     std::vector<char*> reordered_argv_storage;
@@ -4696,6 +4697,7 @@ int main(int argc, char** argv) {
         else if (a == "--served-model-name" && i + 1 < argc) model_id = argv[++i];
         else if (a == "--canonical-tools") { canonical_tools = true; set_canonical_tools = true; }
         else if (a == "--no-canonical-tools") { canonical_tools = false; set_canonical_tools = true; }
+        else if (a == "--metrics-model-label") metrics_model_label = true;
         else if (a == "--metrics-namespace" && i + 1 < argc) metrics_namespace = argv[++i];
         else {
             const bool is_help = (a == "--help" || a == "-h");
@@ -4711,6 +4713,7 @@ int main(int argc, char** argv) {
                 "       [--max-batch 1..64] [--max-seq N (runtime up to 1048576, no rebuild; default 131072 --serve / 8192 CLI)] [--kv-tokens N (runtime FP8 KV pool, e.g. 2097152)]\n"
                 "       [--draft-vocab N] [--no-vision] [--vision-fp8|--no-vision-fp8] [--no-think-guard (default budgets: low=1536, med=3072, high=8192, xhigh=16384, max=32768)]\n"
                 "       [--metrics-namespace <name> (default spark_cu)]\n"
+                "       [--metrics-model-label (add model_name to the bare vllm:* metrics)]\n"
                 "       [--enable-stream-telemetry (loopback-only GET /v1/streams; default off)]\n"
                 "       [--sparse-w2|--no-sparse-w2] [--relu2-tau <f>] [--gdp-v8|--no-gdp-v8] [--pdl|--no-pdl]\n"
                 "       [--prefill-v8|--no-prefill-v8] [--dsa-v8|--no-dsa-v8] [--vmm-kv|--no-vmm-kv]\n"
@@ -4906,6 +4909,7 @@ int main(int argc, char** argv) {
             scfg.port = port;
             scfg.model_id = model_id;
             scfg.metrics_namespace = metrics_namespace;
+            scfg.metrics_model_label = metrics_model_label;
             scfg.enable_stream_telemetry = enable_stream_telemetry;
             scfg.max_model_len = opts.max_seq_len;
             scfg.serialize_generation = (max_batch <= 1);
