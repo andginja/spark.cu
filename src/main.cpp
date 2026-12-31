@@ -1730,22 +1730,28 @@ public:
                 return true;
             };
             // Prefill up to `end`, keep the MTP drafter KV in step, and leave a snapshot there.
+            // The drafter needs every hidden row, so go in bounded pieces: the hidden buffer is sized to
+            // what one call prefills and is never freed, so a long segment in one call pins GiBs of memory.
             const auto prefill_and_snapshot = [&](int end) {
-                if (use_mtp && kv_start > 0 && mtp_cache_valid) {
-                    eng_.forward_mtp_slot(
-                        slot_id, eff_ids.data() + kv_start, eng_.slot_last_hidden(slot_id),
-                        1, kv_start - 1, false, eng_.slot_last_taps(slot_id));
-                }
-                if (!prefill_to(end, /*compute_logits=*/false, /*skip_tail=*/false)) return false;
-                mtp_cache_valid = use_mtp && (kv_start == 0 || mtp_cache_valid);
-                if (mtp_cache_valid && end - kv_start > 1) {
-                    eng_.forward_mtp_slot(slot_id, eff_ids.data() + kv_start + 1, eng_.d_final_hidden(),
-                                          end - kv_start - 1, kv_start, false);
+                constexpr int kSnapshotPieceTokens = 32768;
+                while (kv_start < end) {
+                    const int piece_end = std::min(end, kv_start + kSnapshotPieceTokens);
+                    if (use_mtp && kv_start > 0 && mtp_cache_valid) {
+                        eng_.forward_mtp_slot(
+                            slot_id, eff_ids.data() + kv_start, eng_.slot_last_hidden(slot_id),
+                            1, kv_start - 1, false, eng_.slot_last_taps(slot_id));
+                    }
+                    if (!prefill_to(piece_end, /*compute_logits=*/false, /*skip_tail=*/false)) return false;
+                    mtp_cache_valid = use_mtp && (kv_start == 0 || mtp_cache_valid);
+                    if (mtp_cache_valid && piece_end - kv_start > 1) {
+                        eng_.forward_mtp_slot(slot_id, eff_ids.data() + kv_start + 1, eng_.d_final_hidden(),
+                                              piece_end - kv_start - 1, kv_start, false);
+                    }
+                    kv_start = piece_end;
                 }
                 eng_.save_prefix_snapshot_from_slot(
                     slot_id, cache_key(end), eng_.slot_last_hidden(slot_id),
                     mtp_cache_valid, eng_.slot_last_taps(slot_id));
-                kv_start = end;
                 return true;
             };
 
