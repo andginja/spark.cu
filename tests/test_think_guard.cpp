@@ -377,6 +377,194 @@ int main() {
         std::printf("[PASS] Speculative pre-entry [THINK] truncation & remaining_think_budget_on_start\n");
     }
 
+    // 10. Issue #71: a Markdown table whose rows differ only by row number/result must complete.
+    //     The shared cell label recurs every row; that alone is no longer a loop.
+    {
+        auto run_table = [&](bool after_think_rep, int32_t label_tokens) {
+            auto cfg = ThinkGuardState::make_config(-1, after_think_rep ? "high" : "none", 8192);
+            ThinkGuardState tg(cfg);
+            if (after_think_rep) {
+                tg.on_token(34);
+                for (int rep = 0; rep < 4 && !tg.think_rep_triggered(); ++rep) {
+                    for (int t = 0; t < 10; ++t) tg.on_token(5000 + t);
+                }
+                tg.on_token(35);
+                CHECK(tg.think_rep_triggered());
+            }
+            int rows = 0;
+            for (int row = 1; row <= 40; ++row) {
+                std::vector<int32_t> toks = {200001, 200002, 200003, 100000 + row, 200004};
+                if (row % 2) toks.insert(toks.end(), {200005, 200006, 200007});
+                else         toks.insert(toks.end(), {200008, 200009});
+                toks.push_back(200004);
+                for (int i = 0; i < label_tokens; ++i) toks.push_back(300000 + i);
+                toks.push_back(200010);
+                for (int32_t t : toks) {
+                    CHECK(!tg.on_token(t).force_stop);
+                }
+                ++rows;
+            }
+            CHECK(rows == 40);
+            CHECK(!tg.visible_rep_triggered());
+            return 0;
+        };
+        CHECK(run_table(false, 8) == 0);
+        CHECK(run_table(false, 4) == 0);
+        CHECK(run_table(true, 8) == 0);
+        std::printf("[PASS] Markdown table with a repeated cell completes (K=7 and tight K=4)\n");
+    }
+
+    // 10b. Issue #71: JSON records with a repeated field value and unique keys complete.
+    {
+        auto cfg = ThinkGuardState::make_config(-1, "none", 8192);
+        ThinkGuardState tg(cfg);
+        for (int rec = 0; rec < 40; ++rec) {
+            std::vector<int32_t> toks = {700, 701, 100000 + rec, 702};
+            toks.insert(toks.end(), {300000, 300001, 300002, 300003, 300004, 300005, 300006, 300007});
+            toks.push_back(703);
+            for (int32_t t : toks) CHECK(!tg.on_token(t).force_stop);
+        }
+        CHECK(!tg.visible_rep_triggered());
+        std::printf("[PASS] JSON records with a repeated field value complete\n");
+    }
+
+    // 11. A real loop longer than the tail-cycle range (period 40 > short_vis_max_period) is
+    //     still stopped by the n-gram detector, at the same token as before the novelty gate.
+    {
+        auto run_loop = [&](bool after_think_rep, int32_t expected_stop) {
+            auto cfg = ThinkGuardState::make_config(-1, after_think_rep ? "high" : "none", 8192);
+            ThinkGuardState tg(cfg);
+            if (after_think_rep) {
+                tg.on_token(34);
+                for (int rep = 0; rep < 4 && !tg.think_rep_triggered(); ++rep) {
+                    for (int t = 0; t < 10; ++t) tg.on_token(5000 + t);
+                }
+                tg.on_token(35);
+                CHECK(tg.think_rep_triggered());
+            }
+            int emitted = 0;
+            bool stopped = false;
+            for (int rep = 0; rep < 12 && !stopped; ++rep) {
+                for (int t = 0; t < 40; ++t) {
+                    ++emitted;
+                    auto act = tg.on_token(40000 + t);
+                    if (act.force_stop) {
+                        CHECK(act.trigger == GuardTrigger::VisibleRepetition);
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            CHECK(stopped);
+            CHECK(emitted == expected_stop); // 7th (tight: 4th) occurrence of an 8-gram
+            return 0;
+        };
+        CHECK(run_loop(false, 248) == 0); // 6 * 40 + 8
+        CHECK(run_loop(true, 128) == 0);  // 3 * 40 + 8
+        std::printf("[PASS] Period-40 loop still stopped by n-gram detector (248 / tight 128 tokens)\n");
+    }
+
+    // 12. Repeated boilerplate with new content between (64-gram header per section) is not a
+    //     loop: the long n-gram detector only fires on recycled content.
+    {
+        auto run_sections = [&](bool after_think_rep) {
+            auto cfg = ThinkGuardState::make_config(-1, after_think_rep ? "high" : "none", 8192);
+            ThinkGuardState tg(cfg);
+            if (after_think_rep) {
+                tg.on_token(34);
+                for (int rep = 0; rep < 4 && !tg.think_rep_triggered(); ++rep) {
+                    for (int t = 0; t < 10; ++t) tg.on_token(5000 + t);
+                }
+                tg.on_token(35);
+                CHECK(tg.think_rep_triggered());
+            }
+            for (int sec = 0; sec < 16; ++sec) {
+                for (int t = 0; t < 70; ++t) CHECK(!tg.on_token(60000 + t).force_stop);
+                for (int t = 0; t < 30; ++t) CHECK(!tg.on_token(100000 + sec * 30 + t).force_stop);
+            }
+            CHECK(!tg.visible_rep_triggered());
+            return 0;
+        };
+        CHECK(run_sections(false) == 0);
+        CHECK(run_sections(true) == 0);
+        std::printf("[PASS] Repeated 64-gram boilerplate sections with new content complete\n");
+    }
+
+    // 12b. After boilerplate with new content, the long n-gram detector stops once the block
+    //      recurs with nothing new since the previous occurrence (verbatim repetition).
+    {
+        auto cfg = ThinkGuardState::make_config(-1, "none", 8192);
+        ThinkGuardState tg(cfg);
+        int emitted = 0;
+        for (int sec = 0; sec < 10; ++sec) {
+            for (int t = 0; t < 70; ++t) { ++emitted; CHECK(!tg.on_token(60000 + t).force_stop); }
+            for (int t = 0; t < 30; ++t) { ++emitted; CHECK(!tg.on_token(100000 + sec * 30 + t).force_stop); }
+        }
+        CHECK(emitted == 1000);
+        bool stopped = false;
+        for (int rep = 0; rep < 6 && !stopped; ++rep) {
+            for (int t = 0; t < 70; ++t) {
+                ++emitted;
+                if (tg.on_token(60000 + t).force_stop) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        CHECK(stopped);
+        CHECK(emitted == 1000 + 2 * 70 + 64); // third identical header in a row
+        std::printf("[PASS] Long n-gram detector stops on verbatim-repeated blocks\n");
+    }
+
+    // 12c. Without the window n-gram detector (short_vis_ngram = 0) the long detector is
+    //      the only non-contiguous protection: a period-80 loop is still stopped.
+    {
+        ThinkGuardConfig cfg;
+        cfg.thinking_budget = -1;
+        cfg.enforce_zero_budget = false;
+        cfg.short_vis_ngram = 0;
+        ThinkGuardState tg(cfg);
+        int emitted = 0;
+        bool stopped = false;
+        for (int rep = 0; rep < 12 && !stopped; ++rep) {
+            for (int t = 0; t < 80; ++t) {
+                ++emitted;
+                if (tg.on_token(65000 + t).force_stop) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        CHECK(stopped);
+        CHECK(emitted == 7 * 80 + 64); // 8th occurrence of the 64-gram
+        std::printf("[PASS] Period-80 loop stopped by long n-gram detector alone\n");
+    }
+
+    // 13. The novelty tracker restarts once full; a loop that starts afterwards is still
+    //     stopped at the same offset as one that starts at the beginning of the output.
+    {
+        auto cfg = ThinkGuardState::make_config(-1, "none", 200000);
+        ThinkGuardState tg(cfg);
+        int emitted = 0;
+        for (int i = 0; i < 70000; ++i) {
+            ++emitted;
+            CHECK(!tg.on_token(500000 + i).force_stop);
+        }
+        bool stopped = false;
+        for (int rep = 0; rep < 12 && !stopped; ++rep) {
+            for (int t = 0; t < 40; ++t) {
+                ++emitted;
+                if (tg.on_token(600000 + t).force_stop) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        CHECK(stopped);
+        CHECK(emitted - 70000 == 248);
+        std::printf("[PASS] Loop after a novelty-tracker reset still stopped at the same offset\n");
+    }
+
     std::printf("ALL THINK-GUARD TESTS PASSED!\n");
     return 0;
 }

@@ -810,11 +810,64 @@ int main(int argc, char** argv) {
 
         CHECK(stB.rep_guard_stopped);
         CHECK(outB.size() == 35); // stopped at exact K=7 * 5 = 35 tokens!
-        CHECK(stB.finish_reason == "stop");
+
+        // Request C (issue #71): table-like rows sharing an 8-token cell label but with unique
+        // row tokens must run to EOS; the shared label alone is not a repetition loop.
+        {
+            std::vector<int32_t> plan;
+            for (int row = 0; row < 16; ++row) {
+                for (int u = 0; u < 4; ++u) plan.push_back(70000 + row * 4 + u);
+                for (int l = 0; l < 8; ++l) plan.push_back(80000 + l);
+            }
+            plan.push_back(2); // EOS
+            backend.set_plan_for_seed(403, plan);
+        }
+
+        ScheduledRequest reqC;
+        reqC.request_id = "tg-structured-table";
+        reqC.prompt_ids = {1, 3, 1302, 4};
+        reqC.sampling.seed = 403;
+        reqC.sampling.max_tokens = 1024;
+
+        std::vector<int32_t> outC;
+        GenerationStats stC;
+        sched.submit_and_stream(std::move(reqC), [&](int32_t tok) {
+            outC.push_back(tok);
+            return true;
+        }, stC);
+
+        CHECK(outC.size() == 16 * 12); // every row token emitted, EOS ends the request
+        CHECK(stC.finish_reason == "stop");
+        CHECK(!stC.rep_guard_stopped);
 
         auto sst = sched.stats();
         CHECK(sst.total_think_guard_closes >= 1);
         CHECK(sst.total_rep_guard_stops >= 1);
+
+        // Both counters reach /metrics through the scheduler telemetry (A closed by budget, B stopped).
+        {
+            TekkenTokenizer tok;
+            std::string err;
+            CHECK(tok.load(tekken_path, &err));
+            HttpServerConfig hcfg;
+            hcfg.host = "127.0.0.1";
+            hcfg.port = 0;
+            HttpServer srv(hcfg, tok, sched);
+            const int mport = srv.start(&err);
+            CHECK(mport > 0);
+            auto mget = [&](const std::string& path) {
+                const std::string r = raw_http_call(mport, "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                const size_t p = r.find("\r\n\r\n");
+                return p == std::string::npos ? std::string{} : r.substr(p + 4);
+            };
+            const std::string prom = mget("/metrics");
+            CHECK(prom.find("spark_cu_rep_guard_stops_total 1\n") != std::string::npos);
+            CHECK(prom.find("spark_cu_think_guard_closes_total 1\n") != std::string::npos);
+            const json::Value js = json::parse(mget("/metrics?format=json"));
+            CHECK(js.at("scheduler_total_rep_guard_stops").as_int() == 1);
+            CHECK(js.at("scheduler_total_think_guard_closes").as_int() == 1);
+            srv.stop();
+        }
         sched.stop();
         std::printf("[PASS] Scheduler Think-Guard integration (soft bias +2/+6/+14, forced [/THINK], visible_rep stop)\n");
     }

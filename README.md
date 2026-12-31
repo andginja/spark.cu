@@ -168,6 +168,14 @@ Think-Guard applies a soft-landing `[/THINK]` logit-bias schedule (`50% -> +2.0`
 - **Per-Request Override:** Pass Anthropic `thinking: {"type": "enabled", "budget_tokens": N}` or OpenAI `thinking_budget: N` (top-level, `sampling_params`, or `extra_body`) to override the budget per request.
 - **Global Disable:** Pass `--no-think-guard` (or `SPARK_NO_THINK_GUARD=1` in `.env`) to disable Think-Guard completely.
 
+### Repetition Guard & Structured Output
+
+The visible-output repetition guard stops a response when generation loops: a contiguous cycle repeated `7` times (`4` after a thinking-repetition trigger), a single token repeated `32` times, a short phrase repeated `7` times (`4` tight) within 256 tokens, or a 64-token block repeated `8` times (`4` tight).
+
+The last two detectors also apply to non-contiguous repeats, so they only end generation when no new content has been produced since the previous occurrence of the repeated n-gram. A shared cell label in Markdown table rows or a repeated field value in JSON records therefore does not end the response, and neither does a boilerplate header that introduces new content each time. The trade-off: a loop that emits new tokens on every iteration (an endlessly growing numbered list, the same sentence with a new detail each time) is only bounded by `max_tokens`.
+
+A guard stop keeps `finish_reason: "stop"` for OpenAI compatibility and is reported on `/v1/chat/completions` as the vLLM-style choice field `"stop_reason": "repetition_guard"`, on the final non-streaming choice and the final streaming chunk. `/v1/messages` keeps its Anthropic `stop_reason` values unchanged. The per-request log line marks the stop with `rep_guard=stop`, `/metrics` counts guard stops in `<ns>_rep_guard_stops_total` and thinking-phase closes in `<ns>_think_guard_closes_total`.
+
 ### Idle-GPU Client Disconnect Cancellation
 
 All generation endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/completions` — both `stream: true` and `stream: false`, as well as `/v1/completions` prompt logprobs) continuously monitor client TCP socket liveness (`POLLRDHUP` / `POLLHUP` / `POLLERR` + non-blocking `MSG_PEEK` EOF detection) while queued, during chunked prefill, while buffering tool calls/UTF-8, and during decode:
@@ -227,6 +235,8 @@ The values below come from the `MetricsSnapshot` returned by `metrics_snapshot()
 | `<ns>_scheduler_total_admitted` | `m.scheduler.total_admitted` |
 | `<ns>_scheduler_total_batch_steps` | `m.scheduler.total_batch_steps` |
 | `<ns>_scheduler_max_concurrent_batch` | `m.scheduler.max_concurrent_batch_observed` |
+| `<ns>_think_guard_closes_total` | `m.scheduler.total_think_guard_closes` |
+| `<ns>_rep_guard_stops_total` | `m.scheduler.total_rep_guard_stops` |
 | `vllm:kv_cache_usage_perc` | `m.kv_pool_used_tokens / m.kv_pool_total_tokens`; 0 if the denominator is 0 |
 | `<ns>_prefix_cache_hit_rate` | `m.total_cached_prefix_tokens / m.total_prompt_tokens`; 0 if the denominator is 0 |
 | `<ns>_requests_by_finish_reason` | `m.finish_reason_counts` |

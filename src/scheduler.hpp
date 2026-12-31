@@ -295,6 +295,8 @@ public:
         t.total_failed = total_failed_.load(std::memory_order_relaxed);
         t.total_batch_steps = total_batch_steps_.load(std::memory_order_relaxed);
         t.max_concurrent_batch_observed = max_concurrent_batch_.load(std::memory_order_relaxed);
+        t.total_think_guard_closes = total_think_guard_closes_.load(std::memory_order_relaxed);
+        t.total_rep_guard_stops = total_rep_guard_stops_.load(std::memory_order_relaxed);
         return t;
     }
     bool compute_prompt_logprobs(const std::vector<int32_t>& prompt_ids,

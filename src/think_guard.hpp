@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace chonk {
@@ -116,6 +117,14 @@ struct ThinkGuardConfig {
     int32_t short_vis_ngram = 8;       // non-contiguous 8-gram repeats in 256-tok window
     int32_t single_tok_stutter_k = 32; // consecutive identical single-token threshold (avoids '----' false positives)
 
+    // Novelty gate for the non-contiguous detectors (8-gram window and 64-gram long).
+    // A repeated n-gram only ends generation when no novel `short_vis_ngram`-gram has been
+    // produced since its previous occurrence, so structured output whose rows differ only
+    // in a few tokens (Markdown tables, JSON records) is not mistaken for a loop. Contiguous
+    // cycles and single-token stutters are unaffected. The tracker holds this many n-grams
+    // and then restarts empty.
+    static constexpr size_t vis_novelty_capacity = 65536;
+
     // Optional paragraph-boundary predicate (e.g. token contains "\n\n" or "\n").
     // If empty, soft bias applies steadily across all tokens in each stage.
     // If set, stage 1 (50%) applies at paragraph boundaries, stage 2 (75%) boosts at boundaries
@@ -141,9 +150,11 @@ public:
         think_rep_triggered_ = false;
         think_closed_by_guard_ = false;
         visible_rep_triggered_ = false;
+        last_novel_pos_ = -1;
         think_history_.clear();
         visible_history_.clear();
         long_vis_counts_.clear();
+        seen_ngrams_.clear();
         think_history_.reserve(static_cast<size_t>(std::max(64, cfg_.think_rep_window)));
         visible_history_.reserve(512);
     }
@@ -275,6 +286,18 @@ public:
                                    visible_history_.end() - static_cast<std::ptrdiff_t>(keep));
         }
 
+        if (seen_ngrams_.size() >= cfg_.vis_novelty_capacity) {
+            seen_ngrams_.clear();
+        }
+        if (cfg_.short_vis_ngram > 0 &&
+            static_cast<int32_t>(visible_history_.size()) >= cfg_.short_vis_ngram) {
+            const size_t n = static_cast<size_t>(cfg_.short_vis_ngram);
+            auto [h1, h2] = hash_ngram_128(visible_history_.data() + (visible_history_.size() - n), n);
+            if (seen_ngrams_.insert(h1 ^ (h2 * 0x9E3779B97F4A7C15ULL)).second) {
+                last_novel_pos_ = visible_tokens_ - 1;
+            }
+        }
+
         if (detect_visible_repetition()) {
             visible_rep_triggered_ = true;
             return ThinkGuardAction{0.0f, false, true, GuardTrigger::VisibleRepetition};
@@ -361,15 +384,18 @@ private:
         return false;
     }
 
-    // Check if the trailing `ngram_len` tokens appear >= `k` non-overlapping times
-    // inside the last `window_len` tokens of `hist`.
-    static bool has_window_ngram_repeat(const std::vector<int32_t>& hist,
-                                        int32_t window_len, int32_t ngram_len, int32_t k) {
+    // Count the trailing `ngram_len` tokens' occurrences inside the last `window_len` tokens
+    // of `hist` (the trailing one included), stopping at `k`. When `prev_start` is non-null it
+    // receives the start index of the most recent earlier occurrence, or -1 when there is none.
+    static int32_t count_window_ngram_repeat(const std::vector<int32_t>& hist,
+                                             int32_t window_len, int32_t ngram_len, int32_t k,
+                                             int32_t* prev_start) {
+        if (prev_start) *prev_start = -1;
         const int32_t len = static_cast<int32_t>(hist.size());
-        if (ngram_len <= 0 || k < 2 || len < ngram_len * k) return false;
+        if (ngram_len <= 0 || k < 2 || len < ngram_len * k) return 0;
         const int32_t win_start = std::max(0, len - window_len);
         const int32_t tail_start = len - ngram_len;
-        if (tail_start < win_start) return false;
+        if (tail_start < win_start) return 0;
 
         const int32_t* pat = hist.data() + tail_start;
         const int32_t first_tok = pat[0];
@@ -388,15 +414,16 @@ private:
                     }
                 }
                 if (eq) {
+                    if (prev_start && *prev_start < 0) *prev_start = pos;
                     ++count;
-                    if (count >= k) return true;
+                    if (count >= k) return count;
                     pos -= ngram_len; // non-overlapping step
                     continue;
                 }
             }
             --pos;
         }
-        return false;
+        return count;
     }
 
     bool detect_think_repetition() const {
@@ -407,10 +434,11 @@ private:
                            cfg_.think_rep_window)) {
             return true;
         }
-        if (has_window_ngram_repeat(think_history_,
-                                    cfg_.think_rep_window,
-                                    cfg_.think_rep_ngram,
-                                    cfg_.think_rep_ngram_repeats)) {
+        if (count_window_ngram_repeat(think_history_,
+                                      cfg_.think_rep_window,
+                                      cfg_.think_rep_ngram,
+                                      cfg_.think_rep_ngram_repeats,
+                                      nullptr) >= cfg_.think_rep_ngram_repeats) {
             return true;
         }
         // Also guard against single-token stutter inside thinking
@@ -438,11 +466,20 @@ private:
         if (has_tail_cycle(visible_history_, 1, 1, single_k, cfg_.short_vis_win)) {
             return true;
         }
-        if (has_window_ngram_repeat(visible_history_,
-                                    cfg_.short_vis_win,
-                                    cfg_.short_vis_ngram,
-                                    short_k)) {
-            return true;
+        // Non-contiguous n-gram repeats only end generation when nothing novel was produced
+        // since the previous occurrence (a repeated cell in a table row is not a loop).
+        int32_t prev_start = -1;
+        const int32_t short_count = count_window_ngram_repeat(visible_history_,
+                                                              cfg_.short_vis_win,
+                                                              cfg_.short_vis_ngram,
+                                                              short_k,
+                                                              &prev_start);
+        if (short_count >= short_k) {
+            const int32_t hist_start = visible_tokens_ - static_cast<int32_t>(visible_history_.size());
+            const bool recycled = last_novel_pos_ < hist_start + prev_start + cfg_.short_vis_ngram;
+            if (recycled) {
+                return true;
+            }
         }
 
         // Tier 2: Long n-gram detector (_LONG_VIS_N = 64, K = 8 / tight 4)
@@ -457,9 +494,12 @@ private:
                 entry.count = 1;
             } else if (entry.hash2 == h2) {
                 if (visible_tokens_ - entry.last_pos >= cfg_.long_vis_min_stride) {
+                    // Hits accumulate across the whole response; the hit that ends generation
+                    // must follow a gap with no novel content (a body repeated verbatim).
+                    const bool recycled = last_novel_pos_ < entry.last_pos;
                     entry.last_pos = visible_tokens_;
                     entry.count += 1;
-                    if (entry.count >= long_k) {
+                    if (entry.count >= long_k && recycled) {
                         return true;
                     }
                 }
@@ -476,10 +516,13 @@ private:
     bool think_rep_triggered_ = false;
     bool think_closed_by_guard_ = false;
     bool visible_rep_triggered_ = false;
+    // Visible-output token index (0-based) ending the most recent novel n-gram.
+    int32_t last_novel_pos_ = -1;
 
     std::vector<int32_t> think_history_;
     std::vector<int32_t> visible_history_;
     std::unordered_map<uint64_t, LongNgramHit> long_vis_counts_;
+    std::unordered_set<uint64_t> seen_ngrams_;
 };
 
 // Truncate a speculative round's emitted token count when a not-yet-thinking slot

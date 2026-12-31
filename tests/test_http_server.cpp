@@ -265,6 +265,8 @@ int main(int argc, char** argv) {
         CHECK(r_prom.find("200 OK") != std::string::npos);
         CHECK(r_prom.find("spark_cu_requests_total 4") != std::string::npos);
         CHECK(r_prom.find("spark_cu_mtp_acceptance_rate 0.75") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_rep_guard_stops_total 0\n") != std::string::npos);
+        CHECK(r_prom.find("spark_cu_think_guard_closes_total 0\n") != std::string::npos);
         CHECK(r_prom.find("vllm:spec_decode_draft_acceptance_rate 0.75") != std::string::npos);
         CHECK(r_prom.find("vllm:num_requests_waiting 0") != std::string::npos);
         CHECK(r_prom.find("vllm:prompt_tokens_cached_total 0\n") != std::string::npos);
@@ -2027,6 +2029,58 @@ int main(int argc, char** argv) {
         CHECK(remote_gen_calls.load() == 0);
         srv10.stop();
         std::printf("[PASS] remote image URLs rejected with HTTP 400 before generation\n");
+    }
+
+    // 26. Issue #71: a repetition-guard stop keeps finish_reason "stop" and is reported
+    //     through the vLLM-style choice field `stop_reason` (non-streaming and streaming);
+    //     an ordinary EOS response carries no stop_reason.
+    {
+        auto guard_gen = [&](const GenerationRequest& req,
+                             const TokenEmitFn& emit_token,
+                             GenerationStats& st) {
+            std::vector<int32_t> out_ids;
+            tok.encode_into("truncated table row", out_ids);
+            int emitted = 0;
+            for (int32_t id : out_ids) {
+                ++emitted;
+                if (!emit_token(id)) break;
+            }
+            st.completion_tokens = emitted;
+            st.prompt_tokens = 5;
+            st.finish_reason = "stop";
+            st.rep_guard_stopped = req.messages.size() == 1 && req.messages[0].content == "guard";
+        };
+        HttpServer srv_g(cfg, tok, guard_gen);
+        int gport = srv_g.start(&err);
+        CHECK(gport > 0);
+        auto post_g = [&](const std::string& path, const std::string& body) {
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(gport, req);
+        };
+
+        auto r = post_g("/v1/chat/completions",
+                        "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"messages\":[{\"role\":\"user\",\"content\":\"guard\"}]}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        auto j = json::parse(http_body(r));
+        const auto& c0 = j.at("choices").as_array()[0];
+        CHECK(c0.at("finish_reason").as_string() == "stop");
+        CHECK(c0.at("stop_reason").as_string() == "repetition_guard");
+
+        r = post_g("/v1/chat/completions",
+                   "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"guard\"}]}");
+        CHECK(r.find("\"finish_reason\":\"stop\",\"stop_reason\":\"repetition_guard\"") != std::string::npos);
+        CHECK(r.find("data: [DONE]") != std::string::npos);
+
+        r = post_g("/v1/chat/completions",
+                   "{\"model\":\"mistralai/NemoChonk-Nano-95B-A7B-Preview\",\"messages\":[{\"role\":\"user\",\"content\":\"plain\"}]}");
+        auto j2 = json::parse(http_body(r));
+        const auto& c1 = j2.at("choices").as_array()[0];
+        CHECK(c1.at("finish_reason").as_string() == "stop");
+        CHECK(!c1.get("stop_reason"));
+        srv_g.stop();
+        std::printf("[PASS] repetition-guard stop reported as choice stop_reason (stream + non-stream)\n");
     }
 
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");
