@@ -467,7 +467,7 @@ static std::string raw_http_call(int port, const std::string& raw_req) {
 
 // Scrape from inside each decode step so the HTTP request cannot finish before
 // the sample, even when the mock backend runs faster than the polling thread.
-static int test_live_metrics(const std::string& tekken_path) {
+static int test_live_metrics(const std::string& tekken_path, bool model_label) {
     struct ScrapingBackend : MockBatchBackend {
         int port = 0;
         std::vector<std::string> samples;
@@ -486,6 +486,8 @@ static int test_live_metrics(const std::string& tekken_path) {
     HttpServerConfig cfg;
     cfg.host = "127.0.0.1";
     cfg.port = 0;
+    cfg.metrics_model_label = model_label;
+    cfg.model_id = "m";
     HttpServer srv(cfg, tok, sched);
     backend.port = srv.start(&err);
     CHECK(backend.port > 0);
@@ -505,19 +507,20 @@ static int test_live_metrics(const std::string& tekken_path) {
     sched.stop();
 
     CHECK(backend.samples.size() == 2);
+    const std::string bare = model_label ? "{model_name=\"m\"}" : "";
     const auto& first = backend.samples[0];
-    CHECK(first.find("vllm:num_requests_running 1\n") != std::string::npos);
+    CHECK(first.find("vllm:num_requests_running" + bare + " 1\n") != std::string::npos);
     CHECK(first.find("spark_cu_requests_total 1\n") != std::string::npos);
-    CHECK(first.find("vllm:prompt_tokens_total 8\n") != std::string::npos);
-    CHECK(first.find("vllm:prompt_tokens_cached_total 3\n") != std::string::npos);
-    CHECK(first.find("vllm:request_prefill_time_seconds_count 2\n") != std::string::npos);
-    CHECK(first.find("vllm:request_prefill_time_seconds_sum 0.002\n") != std::string::npos);
-    CHECK(first.find("vllm:request_prefill_kv_computed_tokens_sum 5\n") != std::string::npos);
-    CHECK(first.find("vllm:generation_tokens_total 2\n") != std::string::npos);
-    CHECK(backend.samples[1].find("vllm:generation_tokens_total 3\n") != std::string::npos);
+    CHECK(first.find("vllm:prompt_tokens_total" + bare + " 8\n") != std::string::npos);
+    CHECK(first.find("vllm:prompt_tokens_cached_total" + bare + " 3\n") != std::string::npos);
+    CHECK(first.find("vllm:request_prefill_time_seconds_count" + bare + " 2\n") != std::string::npos);
+    CHECK(first.find("vllm:request_prefill_time_seconds_sum" + bare + " 0.002\n") != std::string::npos);
+    CHECK(first.find("vllm:request_prefill_kv_computed_tokens_sum" + bare + " 5\n") != std::string::npos);
+    CHECK(first.find("vllm:generation_tokens_total" + bare + " 2\n") != std::string::npos);
+    CHECK(backend.samples[1].find("vllm:generation_tokens_total" + bare + " 3\n") != std::string::npos);
     CHECK(done.find("spark_cu_requests_total 2\n") != std::string::npos);
-    CHECK(done.find("vllm:generation_tokens_total 4\n") != std::string::npos);
-    CHECK(done.find("vllm:prompt_tokens_total 8\n") != std::string::npos);
+    CHECK(done.find("vllm:generation_tokens_total" + bare + " 4\n") != std::string::npos);
+    CHECK(done.find("vllm:prompt_tokens_total" + bare + " 8\n") != std::string::npos);
     CHECK(done.find("spark_cu_prefill_tokens_per_second 1000\n") != std::string::npos);
     CHECK(done.find("spark_cu_avg_prefill_tokens_per_second 2500\n") != std::string::npos);
     std::printf("[PASS] Live decode, cache-aware prefill and no double counting at completion\n");
@@ -527,7 +530,8 @@ static int test_live_metrics(const std::string& tekken_path) {
 int main(int argc, char** argv) {
     const std::string tekken_path =
         (argc > 1) ? std::string(argv[1]) : (std::getenv("TEKKEN_JSON") ? std::string(std::getenv("TEKKEN_JSON")) : std::string("../meta/tekken.json"));
-    CHECK(test_live_metrics(tekken_path) == 0);
+    CHECK(test_live_metrics(tekken_path, false) == 0);
+    CHECK(test_live_metrics(tekken_path, true) == 0);
     if (argc > 2 && std::string(argv[2]) == "--metrics-only") return 0;
     // 1. 4 concurrent streaming requests (MAX_BATCH = 4) + prefix cache reuse
     {

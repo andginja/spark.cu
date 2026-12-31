@@ -193,6 +193,7 @@ struct HttpServerConfig {
     std::string host = "0.0.0.0";
     int port = 8000;
     std::string model_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+    bool metrics_model_label = false; // model_name label on the bare vllm:* series
     std::string metrics_namespace = "spark_cu"; // Prometheus prefix for spark_* metrics (see /metrics)
     int32_t max_model_len = 1048576;
     // Serialize calls into GenerateFn with a mutex (safe for single-stream GPU engine).

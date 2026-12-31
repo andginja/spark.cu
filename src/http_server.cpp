@@ -1990,6 +1990,10 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
     while (!ns.empty() && ns.back() == '_') ns.pop_back();
     if (ns.empty() || (ns[0] >= '0' && ns[0] <= '9')) ns = "spark_cu";
     const std::string model_label = prom_escape_label(cfg_.model_id);
+    // Opt-in (--metrics-model-label): label the otherwise bare vllm:* series.
+    // Same single series, so sum() does not double-count.
+    const std::string bare = cfg_.metrics_model_label
+        ? "{model_name=\"" + model_label + "\"}" : std::string();
     // When the configured namespace is itself "vllm", spark metrics carry the
     // vllm_ prefix (vllm_waiting_requests, ...). The five vllm:* aliases and
     // two legacy bare aliases report the same values under distinct names;
@@ -2011,7 +2015,7 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
             << "# TYPE vllm:num_requests_waiting gauge\n"
             // Unlabelled only: emitting a labelled duplicate would double-count
             // in sum() queries. SparkDash scrapes this bare form.
-            << "vllm:num_requests_waiting " << m.waiting_requests << "\n";
+            << "vllm:num_requests_waiting" << bare << " " << m.waiting_requests << "\n";
     }
     oss << "# HELP " << ns << "_requests_total Total recorded requests (including errors)\n"
         << "# TYPE " << ns << "_requests_total counter\n"
@@ -2022,25 +2026,25 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
     if (!suppress_vllm_aliases) {
         oss << "# HELP vllm:prompt_tokens_total Total prompt tokens processed\n"
             << "# TYPE vllm:prompt_tokens_total counter\n"
-            << "vllm:prompt_tokens_total " << m.total_prompt_tokens << "\n";
+            << "vllm:prompt_tokens_total" << bare << " " << m.total_prompt_tokens << "\n";
     }
     oss << "# HELP vllm:prompt_tokens_cached_total Total prompt tokens served from prefix cache\n"
         << "# TYPE vllm:prompt_tokens_cached_total counter\n"
-        << "vllm:prompt_tokens_cached_total " << m.total_cached_prefix_tokens << "\n"
+        << "vllm:prompt_tokens_cached_total" << bare << " " << m.total_cached_prefix_tokens << "\n"
         << "# HELP vllm:request_prefill_time_seconds Cumulative timed prefill duration in seconds\n"
         << "# TYPE vllm:request_prefill_time_seconds summary\n"
-        << "vllm:request_prefill_time_seconds_count " << m.timed_prefills << "\n"
-        << "vllm:request_prefill_time_seconds_sum " << m.total_prefill_ms / 1000.0 << "\n"
+        << "vllm:request_prefill_time_seconds_count" << bare << " " << m.timed_prefills << "\n"
+        << "vllm:request_prefill_time_seconds_sum" << bare << " " << m.total_prefill_ms / 1000.0 << "\n"
         << "# HELP vllm:request_prefill_kv_computed_tokens_sum Total uncached prompt tokens computed during timed prefills\n"
         << "# TYPE vllm:request_prefill_kv_computed_tokens_sum counter\n"
-        << "vllm:request_prefill_kv_computed_tokens_sum " << m.computed_prefill_tokens << "\n"
+        << "vllm:request_prefill_kv_computed_tokens_sum" << bare << " " << m.computed_prefill_tokens << "\n"
         << "# HELP " << ns << "_completion_tokens_total Total completion tokens generated\n"
         << "# TYPE " << ns << "_completion_tokens_total counter\n"
         << ns << "_completion_tokens_total " << m.total_completion_tokens << "\n";
     if (!suppress_vllm_aliases) {
         oss << "# HELP vllm:generation_tokens_total Total generation tokens generated\n"
             << "# TYPE vllm:generation_tokens_total counter\n"
-            << "vllm:generation_tokens_total " << m.total_completion_tokens << "\n";
+            << "vllm:generation_tokens_total" << bare << " " << m.total_completion_tokens << "\n";
     }
     oss << "# HELP " << ns << "_decode_tokens_per_second Latest request decode throughput (tok/s)\n"
         << "# TYPE " << ns << "_decode_tokens_per_second gauge\n"
@@ -2060,7 +2064,7 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
     if (!suppress_vllm_aliases) {
         oss << "# HELP vllm:spec_decode_draft_acceptance_rate Speculative decode draft acceptance rate\n"
             << "# TYPE vllm:spec_decode_draft_acceptance_rate gauge\n"
-            << "vllm:spec_decode_draft_acceptance_rate " << m.mtp_acceptance_rate << "\n";
+            << "vllm:spec_decode_draft_acceptance_rate" << bare << " " << m.mtp_acceptance_rate << "\n";
     }
     oss << "# HELP " << ns << "_mtp_accepted_total Total MTP draft tokens accepted\n"
         << "# TYPE " << ns << "_mtp_accepted_total counter\n"
@@ -2135,7 +2139,7 @@ void HttpServer::handle_metrics(int fd, bool want_json) {
             // Unlabelled only: emitting a labelled duplicate would double-count
             // in sum() queries. SparkDash scrapes this bare form; value is
             // scheduler active + prefilling, or HTTP active count.
-            << "vllm:num_requests_running " << running << "\n";
+            << "vllm:num_requests_running" << bare << " " << running << "\n";
     }
     oss << "# HELP " << ns << "_scheduler_total_completed Scheduler requests completed\n"
         << "# TYPE " << ns << "_scheduler_total_completed counter\n"
