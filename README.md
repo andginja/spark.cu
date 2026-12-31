@@ -1,29 +1,30 @@
 # spark.cu
 
-![spark.cu v12.1 — Bare-Metal CUDA 13 Inference Engine for NVIDIA DGX Spark](assets/benchmark_card.png)
+![spark.cu v12.1.1 — Bare-Metal CUDA 13 Inference Engine for NVIDIA DGX Spark](assets/benchmark_card.png)
 
 **Standalone Bare-Metal C++17 / CUDA 13 LLM Inference Engine Engineered for NVIDIA DGX Spark (`GB10 sm_121a`)**
 
 No Python. No PyTorch. No Docker. No vLLM. One static CUDA 13 binary (`build/spark-cu`) written from scratch (`base_engine: null`) to saturate GB10's `273 GB/s` unified LPDDR5X bus and Blackwell `sm_121a` `W4A4` NVFP4/MXFP4 Tensor Cores.
 
-> **🏆 `spark.cu v12.1` (`v12-crown`) sets a new `#1` All-Time SparkModelBench Ranked Protocol 5 Record on 1× DGX Spark** — **`99.07`** on official Stock `NemoChonk-Nano-95B-A7B-Preview` (`+0.21` pts ahead of `v12.0.0`, `12/12` Quality in **`316.1 s` — `26%` faster** than `v12.0.0`'s `428.3 s`, **`14.24 s`** Staggered C4 `#1`, **`363.2 tok/s`** C8 `#1`, **`10,652 tok/s`** 131K Prefill `#1`, cleaner `1.46038` short NLL) and **`99.44`** on uncensored `Blackfrost-Derisked` (`391.3 tok/s` C8, `12/12` in `332.7 s`), with **`196/200 (98.0%)` GSM8K-200**, **`140–148 tok/s` C1 GM / `119–124 tok/s` real `temp=1.0`** (`DFlash2-v13-Soup50`), **`2×–10.5×` faster cold startup** (PR #80), **`0/5` Thinking-OFF phantom `[TOOL_CALLS]`**, **fixed streaming tool-call SSE JSON** (PR #76), **multi-yield chunked prefill + optional `--api-key`** (Issue #67), and **zero extra quant files**.
+> **🏆 `spark.cu v12.1.1` (`v12-crown`) is `#1` Overall on BOTH SparkIndex 2.3 (`99.6`) and SparkIndex 2.4 (`99.4*`) on 1× DGX Spark** — certified single-session **Protocol 6** (`answers-v3` `1.0 / 1.0`, `6/6` capabilities, [PR #311](https://github.com/Enntity/sparkmodelbench/pull/311)) on official Stock `NemoChonk-Nano-95B-A7B-Preview`: **`146.0 tok/s` C1 P6 GM** (`273.7` JSON, `5×` Stock vLLM), **`14.21 s` Staggered C4 `#1`** with **`4×` faster TTFT (`1.48–3.11 s`)**, **`363.4 tok/s` C8 `#1`** (`372.4` peak; **`391.3 tok/s` C8 / `99.44` P5** on uncensored `Blackfrost-Derisked`), **`12/12` Quality in `340.3 s`**, **`24/24` needles**, **`196/200 (98.0%)` GSM8K-200**, **`119–124 tok/s` real `temp=1.0`** (`DFlash2-v13-Soup50`), **`2×–10.5×` faster cold startup** (PR #80), **`0/5` Thinking-OFF phantom `[TOOL_CALLS]`**, **fixed streaming tool-call SSE JSON** (PR #76), and **zero extra quant files**.
 
 ---
 
-## Official SparkModelBench Ranked Protocol 5 Scoreboard (1× DGX Spark, TP=1)
+## Official SparkModelBench Ranked Protocol 6 Scoreboard (1× DGX Spark, TP=1)
 
-Verified uninterrupted single-session 7-lane runs on `mistralai/NemoChonk-Nano-95B-A7B-Preview` (strict `--no-global-sam`, 1M context + FP8 Pixtral Vision, `v12.1.0` certified build):
+Verified uninterrupted single-session 7-lane runs on `mistralai/NemoChonk-Nano-95B-A7B-Preview` (strict `--no-global-sam`, 1M context + FP8 Pixtral Vision, `v12.1.1` certified build):
 
-| Engine (1× DGX Spark, TP=1) | Protocol | SparkIndex | Quality | Fidelity (NLL · Needles) | Staggered C4 (Wall / Gap) | Concurrency (C1 / C4 / C8) | Cold Prefill (8K / 32K / 131K) | Decode (Code / Prose / Struct · GM) |
+| Engine (1× DGX Spark, TP=1) | Protocol | SI 2.3 / SI 2.4 | Quality | Fidelity (NLL · Needles) | Staggered C4 (Wall / TTFT / Gap) | Concurrency (C1 / C4 / C8) | Cold Prefill (8K / 32K / 131K) | Decode (Code / Prose / Struct · GM) |
 |---|---|---:|---:|---|---|---|---|---|
-| **`spark.cu v12.1` (`v12-crown`, Official Stock)** | **P5 (`--no-global-sam`)** | **`99.07`** 🏆 | **`12/12` (`316.1 s`)** | **`1.46038` short (`lossy: null`) · `24/24` (`56.7 s`)** | **`14.24 s` / `0.04 s`** (`20.0`) | **`99.4 / 249.0 / 363.2`** (`8.0`) | **`10,535 / 11,194 / 10,652`** (`14.8`) | `115.1 / 88.4–110.9 /` **`261.3`** *(up to `148.3` GM)* |
-| **`spark.cu v12.1` (`v12-crown`, Uncensored Blackfrost)** | **P5 (`--no-global-sam`)** | **`99.44`** | **`12/12` (`332.7 s`)** | `1.46166` short (`lossy: null`) · `24/24` (`57.2 s`) | `14.30 s` / `0.04 s` (`20.0`) | **`100.6 / 244.3 / 391.3`** (`8.0`) | `10,497 / 11,181 / 10,664` (`14.8`) | `113.6 / 96.7 /` **`265.9`** (`142.9` GM) |
-| `spark.cu v12.0` (`v12-crown`, Official Stock) | P5 (`--no-global-sam`) | `98.86` *(re-anchored)* | `12/12` (`428.3 s`) | `1.46050` short (`lossy: null`) · `24/24` (`57.9 s`) | `14.41 s` / `0.04 s` (`19.8`) | `101.7 / 243.1 / 353.8` (`7.8`) | `10,250 / 11,067 / 10,435` (`14.6`) | `117.7 / 92.6 / 264.6` (`142.3` GM) |
-| `spark.cu v12.0` (`v12-turbo`) | P5 (`--no-global-sam`) | `99.0` *(v12.0 board)* | `12/12` (`25.0`) | `20.0/20` (`lossy: null`) · `24/24` | `14.64 s` / `0.04 s` | `101.6 / 232.0 / 336.7` | `10,341 / 11,212 / 10,589` | `111.7 /` **`117.5`** `/ 235.5` (`145.7`) |
-| `SparkChonk 0.8.0` (Spark) | Legacy (P4) | `98.6` | `12/12` (`25.0`) | `+0.0127` (`lossy: null`) · `24/24` | `15.2 s` | `— / — / 330.9` | `— /` **`11,646`** `/ —` | `110.3 / 114.4 / 252.7` |
-| `SparkChonk 0.8.0` (P5) | P5 | `97.1` | `12/12` (`25.0`) | `+0.0122 / +0.0112` · `24/24` (`90.5 s`) | `15.23 s` / `0.51 s` | `86.8 / 217.8 / 324.2` | `— / 11,620 / 10,557` | `105.1 / 89.1 / 237.0` (`130.4`) |
-| `spark.cu v12.0` (`v12-lossless`) | P5 (`--no-global-sam`) | `95.8` | `12/12` (`25.0`) | `+0.0120 / +0.0129` (`lossy: null`) · `24/24` | `15.24 s` / `0.057 s` | `94.7 / 215.0 / 319.1` | `10,372 / 11,065 / 10,434` | `104.2 / 81.0 / 200.1` (`119.1`) |
-| `Sparkles v3.23.0` | P5 | `93.9` | `12/12` | `+0.007` (`lossy: null`) · `24/24` | `16.4 s` | `— / — / 318.5` | `— / 8,866 / —` | `101.8 / 113.5 / 157.9` |
+| **`spark.cu v12.1.1` (`v12-crown`, Official Stock)** | **P6 (`--no-global-sam`)** | **`99.6` / `99.4*`** 🏆 | **`12/12` (`340.3 s`)** | `1.46110` short (`lossy: null`) · **`24/24` (`58.4 s`)** | **`14.21 s` / `1.48–3.11 s` / `1.54 s`** (`20.0`) | `93.6 / 246.4 /` **`363.4`** (`8.0`) | `10,371 /` **`11,144`** `/ 10,438` (`14.7`) | `110.6 / 102.8 /` **`273.7`** (**`146.0` GM**) |
+| **`spark.cu v12.1` (`v12-crown`, Uncensored Blackfrost)** | **P5 (`--no-global-sam`)** | **`99.44`** / — | **`12/12` (`332.7 s`)** | `1.46166` short (`lossy: null`) · `24/24` (`57.2 s`) | `14.30 s` / — / `0.04 s` (`20.0`) | **`100.6 / 244.3 / 391.3`** (`8.0`) | `10,497 / 11,181 / 10,664` (`14.8`) | `113.6 / 96.7 /` **`265.9`** (`142.9` GM) |
+| `spark.cu v12.0` (`v12-crown`, Official Stock) | P5 (`--no-global-sam`) | `98.9` / `98.1` | `12/12` (`428.3 s`) | `1.46050` short (`lossy: null`) · `24/24` (`57.9 s`) | `14.41 s` / `6.06–3.09 s` / `0.04 s` | `101.7 / 243.1 / 353.8` (`7.8`) | `10,250 / 11,067 / 10,435` (`14.6`) | `117.7 / 92.6 / 264.6` (`142.3` GM) |
+| `SparkChonk 0.8.0` (Spark) | Legacy (P4) | `98.3` / `98.5` | `12/12` (`25.0`) | `+0.0127` (`lossy: null`) · `24/24` | `15.21 s` / `1.46–4.28 s` | `— / — / 330.9` | `— /` **`11,646`** `/ —` | `110.3 / 114.4 / 252.7` (`147.2` P4) |
+| `SparkChonk 0.8.3` (Spark) | P6 | `96.6` / `97.1` | `12/12` (`25.0`) | `lossy: null` · `24/24` | `15.52 s` / `1.52–4.57 s` / `0.53 s` | `— / — / 321.4` | `— / — / —` | `104.3 / 105.7 / 238.5` (`138.0` GM) |
+| `spark.cu v12.0` (`v12-lossless`) | P5 (`--no-global-sam`) | `95.8` / — | `12/12` (`25.0`) | `+0.0120 / +0.0129` (`lossy: null`) · `24/24` | `15.24 s` / — / `0.057 s` | `94.7 / 215.0 / 319.1` | `10,372 / 11,065 / 10,434` | `104.2 / 81.0 / 200.1` (`119.1`) |
+| `Sparkles v3.23.0` | P4 | `93.0` / — | `12/12` | `+0.007` (`lossy: null`) · `24/24` | `16.4 s` | `— / — / 318.5` | `— / 8,866 / —` | `101.8 / 113.5 / 157.9` |
+
+*`*` SparkIndex 2.4 (`99.4203`) reflects `+12.0` generation credit upon maintainer `answers-v3` review (`1.0` agreement & `1.0` repeatability at C=1 and C=4, `0` errors; `87.4203` pre-review).*
 
 - **Capabilities (`6/6` PASS):** `text`, `chat`, `tools`, `reasoning`, `context` (`1,048,576` tokens), `vision` (native FP8 Pixtral).
 - **Warm Prefix-Cache Replay (`v12.1`):** `5–6 ms` @ 8K · `8–9 ms` @ 32K · `12 ms` @ 64K · `16 ms` @ 131K · **`28–30 ms` @ 262K** (`8.7M+ tok/s`).
