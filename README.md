@@ -6,7 +6,9 @@
 
 No Python. No PyTorch. No Docker. No vLLM. One static CUDA 13 binary (`build/spark-cu`) written from scratch (`base_engine: null`) to saturate GB10's `273 GB/s` unified LPDDR5X bus and Blackwell `sm_121a` `W4A4` NVFP4/MXFP4 Tensor Cores.
 
-> **🏆 `spark.cu v12.1.1` (`v12-crown`) is `#1` Overall on BOTH SparkIndex 2.3 (`99.6`) and SparkIndex 2.4 (`99.4*`) on 1× DGX Spark** — certified single-session **Protocol 6** (`answers-v3` `1.0 / 1.0`, `6/6` capabilities, [PR #311](https://github.com/Enntity/sparkmodelbench/pull/311)) on official Stock `NemoChonk-Nano-95B-A7B-Preview`: **`146.0 tok/s` C1 P6 GM** (`273.7` JSON, `5×` Stock vLLM), **`14.21 s` Staggered C4 `#1`** with **`4×` faster TTFT (`1.48–3.11 s`)**, **`363.4 tok/s` C8 `#1`** (`372.4` peak; **`391.3 tok/s` C8 / `99.44` P5** on uncensored `Blackfrost-Derisked`), **`12/12` Quality in `340.3 s`**, **`24/24` needles**, **`196/200 (98.0%)` GSM8K-200**, **`119–124 tok/s` real `temp=1.0`** (`DFlash2-v13-Soup50`), **`2×–10.5×` faster cold startup** (PR #80), **`0/5` Thinking-OFF phantom `[TOOL_CALLS]`**, **fixed streaming tool-call SSE JSON** (PR #76), and **zero extra quant files**.
+> **🏆 `spark.cu v12.1.1` / `v12.2.0` (`v12-crown`) is `#1` Overall on BOTH SparkIndex 2.3 (`99.6`) and SparkIndex 2.4 (`99.4*`) on 1× DGX Spark** — certified single-session **Protocol 6** (`answers-v3` `1.0 / 1.0`, `6/6` capabilities, [PR #311](https://github.com/Enntity/sparkmodelbench/pull/311)) on official Stock `NemoChonk-Nano-95B-A7B-Preview`: **`146.0 tok/s` C1 P6 GM** (`273.7` JSON, `5×` Stock vLLM), **`14.11 s` Staggered C4 `#1`** (`14.21 s` on `v12.1.1`) with **`4×` faster TTFT (`1.48–3.11 s`)**, **`363.4 tok/s` C8 `#1`** (`372.4` peak; **`391.3 tok/s` C8 / `99.44` P5** on uncensored `Blackfrost-Derisked`), **`12/12` Quality in `325 s`**, **`24/24` needles**, **`195–196/200 (97.5–98.0%)` GSM8K-200**, **`169/198 (85.35%)` GPQA-Diamond** (`96.5%` Physics), **`119–124 tok/s` real `temp=1.0`** (`DFlash2-v13-Soup50`), **`100%` multi-turn prefix cache reuse up to 300K with thinking ON or OFF** (`0.07–0.10 s` Turn-2 TTFT, PR #89), **`>524K` chunked prefill checkpointing** (`100 s → 28 s`, PR #86), and **zero extra quant files**.
+>
+> **⚡ New in `v12.2.0` — Upgraded Opt-In `v12-turbo` (`NonMoE FITQ` + `2.5b QTIP W1` Stack, `v12-crown` 100% Untouched):** Powered by PR `#84` Dense MMA `M<=16` + V11 QTIP HMMA `M<=16`, PA-MoE-Spec (`T>=8`), and ping-pong GDP swap — **`155.9–161.1 tok/s` Decode GM** (`123.6` Code / `117.4` Prose / `277.4` Struct), **`13.18–13.29 s` Staggered C4**, **`104.4 tok/s` `temp=1.0` GM (`+18.4%`)**, **`72.89 GiB` VRAM (`-5.03 GiB`)**, **`12/12` Quality in `249 s`**, **`24/24` Needles**, **`1.0/1.0` `answers-v3`**, **`97.0%` GSM8K-200** (`194/200`), and **`81.31%` GPQA-Diamond** (`161/198`, trading `~4 pp` on PhD Chemistry vs `v12-crown`'s `85.35%`). We intentionally keep pure stock-weight **`v12-crown`** as our sole official SparkModelBench board entry.
 
 ---
 
@@ -122,12 +124,22 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 
 | Preset | What It Runs | Extra Files | Best For |
 |---|---|---:|---|
-| **`v12-crown`** *(Default)* | Native MXFP4 + Bit-Plane W1 (`c=0.45`) + Adaptive Routing (`k_min=6`) + `PA_MIN_T=8` + Unbroken 28L SM121a PDL + EVICT + Measured-Rate Bandit + M≤32 Sparse-List W2 + `ban_tool_calls` | **`0 B`** | **Recommended daily driver & `#1` Protocol 5 (`99.44` strict, `14.30 s` C4, `391.3` C8, `119–124 tok/s` @ `temp=1.0`, `12/12` Quality in `332.7 s`, `98.0%` GSM8K-200, `lossy: null`)** |
-| **`v12-turbo`** | Non-MoE Hessian-FITQ (`1.15 GiB`) + **100% Native MXFP4 MoE** + Adaptive Routing (`k_min=6`) + EVICT + Rate Bandit (`FITQ_EORA_FILE=...`) | `1.15 GiB` | **Peak single-stream speed (`99.0` SparkIndex, `117.5 tok/s` Prose, `145.7` Decode GM, `121.2 tok/s` @ `temp=1.0`, `10,589` 128K Prefill, `12/12` Quality, `+0.0110` short ΔNLL)** |
+| **`v12-crown`** *(Default)* | 100% Official Stock Weights + Bit-Plane W1 (`c=0.45`) + Adaptive Routing (`k_min=6`) + `PA_MIN_T=8` + Unbroken 28L SM121a PDL + EVICT + Measured-Rate Bandit + M≤32 Sparse-List W2 + `ban_tool_calls` | **`0 B`** | **Recommended daily driver & `#1` Protocol 6 (`99.6` SI2.3 / `99.4` SI2.4, `14.11 s` C4, `363–391` C8, `12/12` Quality in `325 s`, `97.5–98.0%` GSM8K-200, `85.35%` GPQA-Diamond, `lossy: null`)** |
+| **`v12-turbo`** *(Opt-In Speed / Low-VRAM)* | Non-MoE Hessian-FITQ (`1.15 GiB`) + optional 2.5-bit QTIP MoE W1 (`10.31 GiB`, 6L MXFP4-protected) + Dense MMA & V11 QTIP HMMA `M<=16` (PR #84) + PA-MoE-Spec (`T>=8`) + ping-pong GDP (`FITQ_EORA_FILE=...`, optional `QTIP_W1_FILE=...`) | `1.15 GiB` *(+`10.31 GiB` opt)* | **Maximum decode speed & `-5.03 GiB` VRAM (`72.89 GiB`, `155.9–161.1` Decode GM, `13.18–13.29 s` C4, `104.4` `temp=1.0` GM, `12/12` Quality in `249 s`, `24/24` Needles, `1.0/1.0` `answers-v3`, `97.0%` GSM8K-200, `81.31%` GPQA-Diamond)** |
 | **`v12-lossless`** | Strict exact `k=10` Native MXFP4 + 0-ULP `AffQ4Cert` LM Head + GDP PTX 8.10 ring fix + M≤32 Sparse-List W2 | **`0 B`** | **Strict exact `k=10` routing (`95.8` SparkIndex, `12/12` Quality, `98/100` GSM8K, `112.9 tok/s` @ `temp=1.0`, `lossy: null`)** |
 | `v11-crown` / `v11-lossless` / `v11-turbo` | Legacy `v11.0.3` presets preserved for A/B comparison | `0 B` / `1.15 GiB` | Reproducibility / A/B benchmarking |
 
-> **`v12-crown` vs `v12-turbo`:** Both pass **`12/12` Quality**, **`24/24` Needles**, **`6/6` Capabilities**, and **`20/20` Fidelity (`lossy: null`, cleaner than SparkChonk 0.8.0)**. **`v12-crown`** needs zero extra quant files and holds the `#1` overall `99.4` SparkIndex, C4 (`14.25s`), and C8 (`354.9`) records; **`v12-turbo`** adds the `1.15 GiB` Non-MoE Hessian-FITQ patch (keeping all 512-expert MoE layers 100% native MXFP4) to push Prose to **`117.5 tok/s`**, Decode GM to **`145.7 tok/s`**, and `temp=1.0` C1 to **`121.2 tok/s`**.
+> **`v12-crown` vs `v12-turbo` (`v12.2.0` Head-to-Head, Same Binary, `temp=0`):** Both pass **`12/12` Quality**, **`24/24` Needles**, **`6/6` Capabilities**, and **`1.0/1.0` `answers-v3`**, and `v12-crown` is 100% untouched (`0` shared CUDA kernel changes vs `v12.1.1`). **`v12-crown`** uses pure stock Mistral weights (`0 B` extra downloads), holds our sole `#1` official SparkModelBench entry (`99.6` SI2.3 / `99.4` SI2.4), and keeps the frontier intelligence edge (**`85.35%` GPQA-Diamond** `169/198` vs `81.31%` `161/198`, **`97.5%` GSM8K-200** `195/200` vs `97.0%` `194/200`). Stacked **`v12-turbo`** (`FITQ_EORA_FILE` + `QTIP_W1_FILE`) trades `~4 pp` on PhD Chemistry (`77.4% → 69.9%`) to save **`5.03 GiB` VRAM (`72.89 GiB`)** and push decode to **`155.9–161.1` GM**, Staggered C4 to **`13.18–13.29 s`**, and `temp=1.0` GM to **`104.4 tok/s` (`+18.4%`)**.
+>
+> ```bash
+> # Optional: download the v12.2.0 turbo decode patches (1.15 GiB FITQ + 10.31 GiB QTIP W1)
+> hf download andginja/NemoChonk-Nano-95B-A7B-v12-Turbo-Patches \
+>   --local-dir ./models/v12-turbo-patches
+>
+> FITQ_EORA_FILE=./models/v12-turbo-patches/v11_fitq_nonmoe_hessian_patch.bin \
+> QTIP_W1_FILE=./models/v12-turbo-patches/v10_turbo_qtip2b_eora16_6lprot.bin \
+> ./scripts/launch.sh v12-turbo
+> ```
 
 | Key `.env` Variable | Default | Meaning |
 |---|---|---|

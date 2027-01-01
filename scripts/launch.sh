@@ -12,8 +12,8 @@
 #   Precedence: shell env > SPARK_ENV_FILE > .env.local > .env > .env.example > built-ins.
 #
 # Flagship v12 Profiles (1x NVIDIA DGX Spark GB10 sm_121a):
-#   v12-crown    (ZERO-EXTRA-FILE #1 FRONTIER): SparkIndex 99.4 — GDP PTX 8.10 ring fix, PA-MoE-Spec + EVICT + 118 tok/s rate bandit, M<=32 sparse W2, C4 14.25s, C8 354.9, 120 tok/s @ temp=1.0 (0 extra quant files)
-#   v12-turbo    (NONMOE HESSIAN-FITQ)        : SparkIndex 99.0 — 1.15 GiB NonMoE Hessian-FITQ + Native MXFP4 MoE, 12/12 Quality, 117.5 tok/s Prose, 121.2 tok/s @ temp=1.0, 10,589 128K prefill (requires FITQ_EORA_FILE)
+#   v12-crown    (ZERO-EXTRA-FILE #1 FRONTIER): #1 Protocol 6 (SI2.3 99.6 / SI2.4 99.4) — Pure Stock Weights, 14.11s C4, 363-391 C8, 97.5-98.0% GSM8K-200, 85.35% GPQA-Diamond (0 extra quant files)
+#   v12-turbo    (FITQ + OPT QTIP W1 STACK)   : Opt-in max speed / -5 GiB VRAM — 155.9-161.1 GM, 13.18s C4, 104.4 temp=1.0 GM, 12/12 Quality, 97.0% GSM8K, 81.31% GPQA-Diamond (requires FITQ_EORA_FILE; optional QTIP_W1_FILE)
 #   v12-lossless (CERTIFIED EXACT k=10)       : SparkIndex 95.8 — Pure Native 4-bit MXFP4 Exact k=10 + 0-ULP Certified Bijective AffQ4 LM Head + 12/12 Quality + 98/100 GSM8K (0 extra quant files)
 #
 # Flagship v11 Profiles (preserved for A/B comparison):
