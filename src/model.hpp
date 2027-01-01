@@ -1079,7 +1079,7 @@ public:
     static_assert(kDflashFusedGraphVariants >= 128, "DFlash fused cache must cover all 7 flag bits");
     static_assert(kDflashTreeGraphVariants >= 2 * 5 * 128, "DFlash tree cache must cover multistem x forks x flags");
     static_assert(kMtpC1FusedGraphVariants >= 16, "MTP fused cache must cover all flag variants");
-    static_assert(kMtpC1SampleGpuVariants >= 16, "MTP sample GPU cache must cover allow/fast/kr");
+    static_assert(kMtpC1SampleGpuVariants >= 32, "MTP sample GPU cache must cover allow/fast/kr/cap_df_taps");
     static_assert(kMtpC1DynMorphVariants >= 16, "DynMorph cache must cover realistic per-slot variants");
     static_assert(kMtpC1WhileGraphVariants >= 16, "while cache must cover max_k x threshold variants");
     static constexpr int kDflashV10BlkVariants        = 13;  // M_blk 4..12

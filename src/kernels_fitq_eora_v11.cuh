@@ -4616,6 +4616,7 @@ inline cudaError_t launch_moe_w1_fitq_eora_v11(
     bool linear_3inst     = false) {
 
     if (M < 1 || M > 16 || N_mid <= 0) return cudaErrorInvalidValue;
+    if (linear_3inst && (seeded_scale3 || rate != V11TrellisRate::RATE_2P0)) return cudaErrorInvalidValue;
     const uint32_t pdl_u = enable_pdl ? 1u : 0u;
     const bool use_list  = (d_u_cnt != nullptr);
     const bool use_dp4a  = (codec == V11TrellisCodec::CODEC_FITQ_SYAV_I8);

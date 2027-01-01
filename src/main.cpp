@@ -3049,7 +3049,9 @@ public:
                 sd.kv_pos + 5 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
                 const int max_rem = effective_max_emit_tokens(sd);
-                if (ss.dflash_pending_ingest > 0 && !ss.dflash_pending_batch &&
+                static const bool v13_hybrid_stoch_st = env_bool("SPARK_V13_HYBRID_STOCH", true);
+                static const bool df_hybrid_env_st = env_bool("SPARK_HYBRID_DFLASH", true);
+                if (v13_hybrid_stoch_st && ss.dflash_pending_ingest > 0 && !ss.dflash_pending_batch &&
                     eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
                     if (ss.dflash_staged_taps + ss.dflash_pending_ingest >= 512) {
                         eng_.dflash_flush_staged_taps(
@@ -3091,7 +3093,8 @@ public:
                 if (alt_won && n_emit >= 2) {
                     eng_.compact_tree_alt_branch_slot(sd.slot_id, sd.kv_pos, n_emit - 1, 4);
                 }
-                if (eng_.dflash_loaded() && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_staged_taps)) {
+                if (v13_hybrid_stoch_st && eng_.dflash_loaded() &&
+                    eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_staged_taps)) {
                     const int alt_r = (alt_won && n_emit >= 2) ? 4 : -1;
                     eng_.dflash_stage_last_taps(sd.slot_id, n_emit, ss.dflash_staged_taps, alt_r);
                     ss.dflash_staged_taps += n_emit;
@@ -3102,30 +3105,38 @@ public:
                     static const int promote_streak = env_int("SPARK_HYBRID_PROMOTE_STREAK", 2);
                     const bool json_promote = ss.content_hint.json_promote_pending;
                     ss.content_hint.json_promote_pending = false;
+                    bool promote_df = false;
                     if (think_just_closed_st) {
                         ss.sync_to_hybrid_ctrl();
                         ss.hybrid_ctrl.df_B_cfg = eng_.dflash_block_size();
                         ss.hybrid_ctrl.evict_cfg.max_b = eng_.dflash_block_size();
-                        (void)ss.hybrid_ctrl.on_think_end();
+                        ss.hybrid_ctrl.hybrid_dflash = df_hybrid_env_st;
+                        promote_df = ss.hybrid_ctrl.on_think_end();
                         ss.sync_from_hybrid_ctrl();
                     } else if (v11_df_router || ss.hybrid_ctrl.evict_prose_enabled) {
                         static const int eagle_promo_mode = env_int("SPARK_V11_EAGLE_PROMO_MODE", 0);
                         ss.sync_to_hybrid_ctrl();
                         ss.hybrid_ctrl.df_B_cfg = eng_.dflash_block_size();
                         ss.hybrid_ctrl.evict_cfg.max_b = eng_.dflash_block_size();
-                        ss.hybrid_ctrl.hybrid_dflash = true;
+                        ss.hybrid_ctrl.hybrid_dflash = df_hybrid_env_st;
                         ss.hybrid_ctrl.promo_mode = eagle_promo_mode;
                         ss.hybrid_ctrl.promote_min_acc = promote_min_acc;
                         ss.hybrid_ctrl.promote_streak = promote_streak;
-                        (void)ss.hybrid_ctrl.on_eagle_round(n_acc, json_promote, eg_round_ms);
+                        promote_df = ss.hybrid_ctrl.on_eagle_round(n_acc, json_promote, eg_round_ms);
                         ss.sync_from_hybrid_ctrl();
                     }
-                    if (ss.dflash_staged_taps >= 512) {
+                    if (promote_df || ss.dflash_staged_taps >= 512) {
                         eng_.dflash_flush_staged_taps(
                             sd.slot_id, ss.dflash_staged_taps,
                             sd.kv_pos + n_emit - ss.dflash_staged_taps);
                         ss.dflash_staged_taps = 0;
                     }
+                } else if (think_just_closed_st) {
+                    ss.sync_to_hybrid_ctrl();
+                    ss.hybrid_ctrl.df_B_cfg = eng_.dflash_block_size();
+                    ss.hybrid_ctrl.evict_cfg.max_b = eng_.dflash_block_size();
+                    ss.hybrid_ctrl.on_think_end();
+                    ss.sync_from_hybrid_ctrl();
                 }
                 ss.mtp_pos += ss.n_sync;
                 for (int j = 0; j < n_emit; ++j) {
@@ -4573,9 +4584,13 @@ private:
         }
         ss.observe_content_hint(tok_, &first_tok, 1);
         static const bool df_hybrid_env = env_bool("SPARK_HYBRID_DFLASH", true);
+        static const bool v13_hybrid_stoch_init = env_bool("SPARK_V13_HYBRID_STOCH", true);
+        const bool stoch_init_ok = (sampling.temperature > 0.0f && v13_hybrid_stoch_init &&
+                                    eng_.options().use_gpu_leviathan && !eng_.options().bushy_tree5 &&
+                                    (eng_.options().spec_tree_nodes >= 5 || eng_.options().mtp_morph || default_stoch_tree5_));
         const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
                                     mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
-                                    sampling.temperature <= 0.0f &&
+                                    (sampling.temperature <= 0.0f || stoch_init_ok) &&
                                     eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while &&
                                     eng_.options().max_mtp_depth < 2);
         if (ss.content_hint.json_promote_pending && hybrid_dflash && eng_.dflash_loaded()) {
