@@ -381,6 +381,7 @@ __device__ __forceinline__ void v11_wht64_bent_inv_warp_f32(
 //    0-Spill, 0.0-ULP Bit-Exact With `src/v11_fitq_eora_format.hpp` & Python!
 // ============================================================================
 
+template <bool LINEAR_3INST = false>
 __device__ __forceinline__ __half2 v11_3instp_decode_state16_h2(
     uint32_t state16, uint32_t lcg_b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
@@ -390,6 +391,9 @@ __device__ __forceinline__ __half2 v11_3instp_decode_state16_h2(
     asm("prmt.b32 %0, %1, %2, 0x7371;" : "=r"(b) : "r"(h), "r"(k3InstpExpC));
     const __half2 x  = __hadd2(*reinterpret_cast<const __half2*>(&a),
                                *reinterpret_cast<const __half2*>(&b));
+    if constexpr (LINEAR_3INST) {
+        return x;
+    }
     const __half2 x2 = __hmul2(x, x);
     const uint32_t ap = (static_cast<uint32_t>(k3InstpCubicAlphaH16) << 16) | k3InstpCubicAlphaH16;
     const uint32_t op = (static_cast<uint32_t>(kFp16OneBits) << 16) | kFp16OneBits;
@@ -592,29 +596,29 @@ __device__ __forceinline__ void v11_dot_g64_syav_stream(
 }
 
 // Single-token MoE W1 compile-time register dot (ZERO SMEM reads, minimal regs!)
-template <int B_WORDS, int SUB = 0>
+template <int B_WORDS, int SUB = 0, bool LINEAR_3INST = false>
 __device__ __forceinline__ void v11_dot_g64_3instp_t1_ptr(
     const uint32_t (&w)[B_WORDS],
     uint32_t lcg_b,
     const uint4* __restrict__ x_g_u4,
     __half2& d0) {
     constexpr int T0 = SUB * 4;
-    const __half2 w0 = v11_3instp_decode_state16_h2(v11_3instp_state16_reg<B_WORDS, T0 + 0>(w), lcg_b);
-    const __half2 w1 = v11_3instp_decode_state16_h2(v11_3instp_state16_reg<B_WORDS, T0 + 1>(w), lcg_b);
-    const __half2 w2 = v11_3instp_decode_state16_h2(v11_3instp_state16_reg<B_WORDS, T0 + 2>(w), lcg_b);
-    const __half2 w3 = v11_3instp_decode_state16_h2(v11_3instp_state16_reg<B_WORDS, T0 + 3>(w), lcg_b);
+    const __half2 w0 = v11_3instp_decode_state16_h2<LINEAR_3INST>(v11_3instp_state16_reg<B_WORDS, T0 + 0>(w), lcg_b);
+    const __half2 w1 = v11_3instp_decode_state16_h2<LINEAR_3INST>(v11_3instp_state16_reg<B_WORDS, T0 + 1>(w), lcg_b);
+    const __half2 w2 = v11_3instp_decode_state16_h2<LINEAR_3INST>(v11_3instp_state16_reg<B_WORDS, T0 + 2>(w), lcg_b);
+    const __half2 w3 = v11_3instp_decode_state16_h2<LINEAR_3INST>(v11_3instp_state16_reg<B_WORDS, T0 + 3>(w), lcg_b);
     const uint4 xv = x_g_u4[SUB];
     d0 = __hfma2(w0, *reinterpret_cast<const __half2*>(&xv.x), d0);
     d0 = __hfma2(w1, *reinterpret_cast<const __half2*>(&xv.y), d0);
     d0 = __hfma2(w2, *reinterpret_cast<const __half2*>(&xv.z), d0);
     d0 = __hfma2(w3, *reinterpret_cast<const __half2*>(&xv.w), d0);
     if constexpr (SUB + 1 < 8) {
-        v11_dot_g64_3instp_t1_ptr<B_WORDS, SUB + 1>(w, lcg_b, x_g_u4, d0);
+        v11_dot_g64_3instp_t1_ptr<B_WORDS, SUB + 1, LINEAR_3INST>(w, lcg_b, x_g_u4, d0);
     }
 }
 
 // Multi-token (cnt=2..4) MoE W1 compile-time register dot against SMEM-cached FP16x8 vectors (ZERO SMEM weight reads, 0 divergence!)
-template <int B_WORDS, int SUB = 0>
+template <int B_WORDS, int SUB = 0, bool LINEAR_3INST = false>
 __device__ __forceinline__ void v11_dot_g64_3instp_m4_ptr(
     const uint32_t (&w)[B_WORDS],
     uint32_t lcg_b,
@@ -625,10 +629,10 @@ __device__ __forceinline__ void v11_dot_g64_3instp_m4_ptr(
     int cnt,
     __half2& d0, __half2& d1, __half2& d2, __half2& d3) {
     constexpr int T0 = SUB * 4;
-    const __half2 w0 = v11_3instp_decode_state16_h2(v11_3instp_state16_reg<B_WORDS, T0 + 0>(w), lcg_b);
-    const __half2 w1 = v11_3instp_decode_state16_h2(v11_3instp_state16_reg<B_WORDS, T0 + 1>(w), lcg_b);
-    const __half2 w2 = v11_3instp_decode_state16_h2(v11_3instp_state16_reg<B_WORDS, T0 + 2>(w), lcg_b);
-    const __half2 w3 = v11_3instp_decode_state16_h2(v11_3instp_state16_reg<B_WORDS, T0 + 3>(w), lcg_b);
+    const __half2 w0 = v11_3instp_decode_state16_h2<LINEAR_3INST>(v11_3instp_state16_reg<B_WORDS, T0 + 0>(w), lcg_b);
+    const __half2 w1 = v11_3instp_decode_state16_h2<LINEAR_3INST>(v11_3instp_state16_reg<B_WORDS, T0 + 1>(w), lcg_b);
+    const __half2 w2 = v11_3instp_decode_state16_h2<LINEAR_3INST>(v11_3instp_state16_reg<B_WORDS, T0 + 2>(w), lcg_b);
+    const __half2 w3 = v11_3instp_decode_state16_h2<LINEAR_3INST>(v11_3instp_state16_reg<B_WORDS, T0 + 3>(w), lcg_b);
     {
         const uint4 xv = x0[SUB];
         d0 = __hfma2(w0, *reinterpret_cast<const __half2*>(&xv.x), d0);
@@ -658,7 +662,7 @@ __device__ __forceinline__ void v11_dot_g64_3instp_m4_ptr(
         d3 = __hfma2(w3, *reinterpret_cast<const __half2*>(&xv.w), d3);
     }
     if constexpr (SUB + 1 < 8) {
-        v11_dot_g64_3instp_m4_ptr<B_WORDS, SUB + 1>(w, lcg_b, x0, x1, x2, x3, cnt, d0, d1, d2, d3);
+        v11_dot_g64_3instp_m4_ptr<B_WORDS, SUB + 1, LINEAR_3INST>(w, lcg_b, x0, x1, x2, x3, cnt, d0, d1, d2, d3);
     }
 }
 
@@ -2851,7 +2855,8 @@ template <
     int  B_WORDS,
     int  MAX_M,
     bool USE_LIST_DEDUP = false,
-    bool SEEDED_SCALE3  = true>
+    bool SEEDED_SCALE3  = true,
+    bool LINEAR_3INST   = false>
 __global__ void __launch_bounds__(128, 6) moe_w1_fitq_eora_v11_hmma_kernel(
     const uint32_t* const*         __restrict__ W_trellis_ptrs, // [E] each [N_mid, 12 * B_WORDS]
     const V11U16HybRowRaw* const*  __restrict__ U16_hyb_ptrs,   // [E] each [N_mid] (24 B/row)
@@ -3261,8 +3266,8 @@ __global__ void __launch_bounds__(128, 6) moe_w1_fitq_eora_v11_hmma_kernel(
                                                 ? (cw & 0xFFFFu)
                                                 : (__funnelshift_r(pw, cw, static_cast<uint32_t>(20 + (t_mma << 2))) & 0xFFFFu);
                                             const uint32_t st1 = (cw >> static_cast<uint32_t>(4 + (t_mma << 2))) & 0xFFFFu;
-                                            const __half2 h0 = v11_3instp_decode_state16_h2(st0, lcg_b);
-                                            const __half2 h1 = v11_3instp_decode_state16_h2(st1, lcg_b);
+                                            const __half2 h0 = v11_3instp_decode_state16_h2<LINEAR_3INST>(st0, lcg_b);
+                                            const __half2 h1 = v11_3instp_decode_state16_h2<LINEAR_3INST>(st1, lcg_b);
                                             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&h0);
                                             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&h1);
                                             const int q0 = (GL << 3) + (k16 << 1);
@@ -3294,8 +3299,8 @@ __global__ void __launch_bounds__(128, 6) moe_w1_fitq_eora_v11_hmma_kernel(
                                             const int wi1 = bp1 >> 5;
                                             const uint32_t st0 = __funnelshift_r(wg[wi0], wg[wi0 + 1], static_cast<uint32_t>(bp0 & 31)) & 0xFFFFu;
                                             const uint32_t st1 = __funnelshift_r(wg[wi1], wg[wi1 + 1], static_cast<uint32_t>(bp1 & 31)) & 0xFFFFu;
-                                            const __half2 h0 = v11_3instp_decode_state16_h2(st0, lcg_b);
-                                            const __half2 h1 = v11_3instp_decode_state16_h2(st1, lcg_b);
+                                            const __half2 h0 = v11_3instp_decode_state16_h2<LINEAR_3INST>(st0, lcg_b);
+                                            const __half2 h1 = v11_3instp_decode_state16_h2<LINEAR_3INST>(st1, lcg_b);
                                             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&h0);
                                             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&h1);
                                             const int q0 = (GL << 3) + (k16 << 1);
@@ -3467,7 +3472,7 @@ __global__ void __launch_bounds__(128, 6) moe_w1_fitq_eora_v11_hmma_kernel(
                     float sc_f; uint32_t lcg_b;
                     v11_unpack_s_g64_dev(raw_s, SEEDED_SCALE3 && (s_base != nullptr), sc_f, lcg_b);
                     __half2 d0 = __float2half2_rn(0.0f);
-                    v11_dot_g64_3instp_t1_ptr<B_WORDS>(w_reg, lcg_b, &sw.simt4.sX[0][g << 3], d0);
+                    v11_dot_g64_3instp_t1_ptr<B_WORDS, 0, LINEAR_3INST>(w_reg, lcg_b, &sw.simt4.sX[0][g << 3], d0);
                     const float2 f0 = __half22float2(d0);
                     a0 = fmaf(f0.x + f0.y, sc_f, a0);
                     if constexpr (B_WORDS > 4) __syncwarp(sub4_mask);
@@ -3513,7 +3518,7 @@ __global__ void __launch_bounds__(128, 6) moe_w1_fitq_eora_v11_hmma_kernel(
                     __half2 d0 = __float2half2_rn(0.0f), d1 = __float2half2_rn(0.0f);
                     __half2 d2 = __float2half2_rn(0.0f), d3 = __float2half2_rn(0.0f);
                     const int xb = g << 3;
-                    v11_dot_g64_3instp_m4_ptr<B_WORDS>(
+                    v11_dot_g64_3instp_m4_ptr<B_WORDS, 0, LINEAR_3INST>(
                         w_reg, lcg_b,
                         &sw.simt4.sX[0][xb], &sw.simt4.sX[c1][xb], &sw.simt4.sX[c2][xb], &sw.simt4.sX[c3][xb],
                         cnt, d0, d1, d2, d3);
@@ -4177,6 +4182,7 @@ __global__ void __launch_bounds__(128, 4) shared_w2_left_wht64_colsp_v11_kernel(
 // ============================================================================
 
 // --- Family A Launcher (Dense 2D 16x16 FITQ-EoRA) ---
+
 // ============================================================================
 // V13 Opt: Single-Pass M=4..16 Blackwell `mma.m16n8k16.f16` TC Kernel for `CODEC_3INSTP_F16`
 //   - 8-group coalesced DRAM burst (128..224B/row) + `+4` SMEM padding (0 bank conflicts!)
@@ -4606,13 +4612,14 @@ inline cudaError_t launch_moe_w1_fitq_eora_v11(
     bool seeded_scale3    = true,
     bool enable_pdl       = true,
     cudaStream_t stream   = 0,
-    int hmma_override     = -1) {
+    int hmma_override     = -1,
+    bool linear_3inst     = false) {
 
     if (M < 1 || M > 16 || N_mid <= 0) return cudaErrorInvalidValue;
     const uint32_t pdl_u = enable_pdl ? 1u : 0u;
     const bool use_list  = (d_u_cnt != nullptr);
     const bool use_dp4a  = (codec == V11TrellisCodec::CODEC_FITQ_SYAV_I8);
-    const bool use_hmma  = (!use_dp4a) && ((hmma_override >= 0) ? (hmma_override != 0) : v11_fitq_moe_w1_hmma_enabled());
+    const bool use_hmma  = linear_3inst || ((!use_dp4a) && ((hmma_override >= 0) ? (hmma_override != 0) : v11_fitq_moe_w1_hmma_enabled()));
 
     // Fix (i): Parallel (3*M)-CTA `V_16 + Bent-WHT64` prep (48 CTAs at M=16 -> 100% GB10 SM saturation!)
     V11MoeW1PrepBuffers prep_active = prep;
@@ -4646,9 +4653,21 @@ inline cudaError_t launch_moe_w1_fitq_eora_v11(
                 M, top_k_or_stride, N_mid, c_eora, tau_z, clamp_scale,
                 w1_alive_mask, d_skip_stats, pdl_u);
         }
+        if (linear_3inst) {
+            if constexpr (BW == 4) {
+                return launch_pdl_v11(
+                    enable_pdl, dim3(grid_ctas), dim3(128), 0u, stream,
+                    moe_w1_fitq_eora_v11_hmma_kernel<4, MM, LS, false, true>,
+                    W_trellis_ptrs, U16_hyb_ptrs, S_g64_ptrs, U_col_sc_ptrs, prep,
+                    d_num_unique, d_unique_exp, d_unique_mask, d_unique_slot,
+                    d_u_cnt, d_u_toks, d_u_slots, H_mid_h, d_h_nz_mask,
+                    M, top_k_or_stride, N_mid, c_eora, tau_z, clamp_scale,
+                    w1_alive_mask, d_skip_stats, pdl_u);
+            }
+        }
         return launch_pdl_v11(
             enable_pdl, dim3(grid_ctas), dim3(128), 0u, stream,
-            moe_w1_fitq_eora_v11_hmma_kernel<BW, MM, LS, false>,
+            moe_w1_fitq_eora_v11_hmma_kernel<BW, MM, LS, false, false>,
             W_trellis_ptrs, U16_hyb_ptrs, S_g64_ptrs, U_col_sc_ptrs, prep,
             d_num_unique, d_unique_exp, d_unique_mask, d_unique_slot,
             d_u_cnt, d_u_toks, d_u_slots, H_mid_h, d_h_nz_mask,

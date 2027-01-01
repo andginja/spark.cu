@@ -1372,8 +1372,14 @@ static inline bool v11_fused_mask_dedup_enabled() {
     return enabled;
 }
 
+static inline bool v13_qtip_v11_hmma_enabled() {
+    static const bool en = env_bool("SPARK_V13_QTIP_V11_HMMA", true);
+    return en;
+}
+
 static inline int v11_qtip_w1_max_m() {
-    static const int cap = std::max(1, std::min(16, env_int("SPARK_V11_QTIP_W1_MAX_M", 8)));
+    static const int def_cap = v13_qtip_v11_hmma_enabled() ? 16 : 8;
+    static const int cap = std::max(1, std::min(16, env_int("SPARK_V11_QTIP_W1_MAX_M", def_cap)));
     return cap;
 }
 
@@ -6427,7 +6433,7 @@ void NemoChonkEngine::ensure_fixed_scratch() {
     // V11 MoE decode/verify scratch sized for up to k_max=16 dynamic entropy routing (+~6.6 MiB total)
     alloc_t(d_moe_w2_tmp_, 512ULL * 768);
     alloc_t(d_moe_h_nz_mask_, static_cast<size_t>(kMaxVerifySlots) * 16 * 128);
-    if (!opts_.fitq_eora_file.empty()) {
+    if (!opts_.fitq_eora_file.empty() || !opts_.qtip_eora_w1_file.empty()) {
         for (int si = 0; si < 2; ++si) {
             alloc_t(d_fitq_dense_z_[si],    16ULL * 64);
             alloc_t(d_fitq_dense_xh_[si],   16ULL * 12288);
@@ -11279,13 +11285,17 @@ void NemoChonkEngine::run_moe(
     const bool is_mtp = (moe_slot < 0);
     // V11 FITQ-EoRA Family B (MoE W1) + Family C (MoE W2)
     const int fitq_moe_max_m = v11_fitq_eff_max_m(opts_.fitq_max_m);
-    const bool use_fitq_w1 = (!is_mtp && w.fitq_w1.loaded && w.fitq_w1.w_trellis_ptrs != nullptr &&
-                              w.fitq_w1.u16_hyb_ptrs != nullptr && w.fitq_w1.v16_shared != nullptr &&
-                              (T <= fitq_moe_max_m || w.exp_w1_slab == nullptr));
+    const bool use_fitq_w1_native = (!is_mtp && w.fitq_w1.loaded && w.fitq_w1.w_trellis_ptrs != nullptr &&
+                                     w.fitq_w1.u16_hyb_ptrs != nullptr && w.fitq_w1.v16_shared != nullptr &&
+                                     (T <= fitq_moe_max_m || w.exp_w1_slab == nullptr));
     const bool use_fitq_w2 = (!is_mtp && w.fitq_w2.loaded && w.fitq_w2.w2_col_ptrs != nullptr &&
                               w.fitq_w2.s2_col_ptrs != nullptr &&
                               (T <= fitq_moe_max_m || !w.has_w2_col));
-    // Wave 5E (Specialist 5): Fix M=16 MoE cliff (-13.5 ms)! Gate QTIP-EoRA W1 to T <= 8 (overridable via SPARK_V11_QTIP_W1_MAX_M) when native MXFP4 W1 is available!
+    const bool use_qtip_v11_hmma = (!is_mtp && !use_fitq_w1_native && v13_qtip_v11_hmma_enabled() &&
+                                    w.qtip_eora.loaded && w.qtip_eora.w_qtip_ptrs != nullptr &&
+                                    w.qtip_eora.u16_hyb_ptrs != nullptr && w.qtip_eora.v16_shared != nullptr &&
+                                    (T <= v11_qtip_w1_max_m() || w.exp_w1_slab == nullptr));
+    const bool use_fitq_w1 = use_fitq_w1_native || use_qtip_v11_hmma;
     const bool use_qtip_eora_w1 = (!use_fitq_w1 && w.qtip_eora.loaded && w.qtip_eora.w_qtip_ptrs != nullptr &&
                                    w.qtip_eora.u16_hyb_ptrs != nullptr && w.qtip_eora.v16_shared != nullptr &&
                                    (T <= v11_qtip_w1_max_m() || w.exp_w1_slab == nullptr));
@@ -11786,19 +11796,37 @@ void NemoChonkEngine::run_moe(
                 d_fitq_moe_z_[sidx], d_fitq_moe_pnorm_[sidx], d_fitq_moe_xh_[sidx],
                 d_fitq_moe_xi8_[sidx], d_fitq_moe_xsc_[sidx], d_fitq_moe_xsum_[sidx]
             };
-            CHONK_CUDA_CHECK(spark_v11::fitq_kernels::launch_moe_w1_fitq_eora_v11(
-                static_cast<spark_v11::fitq_eora::V11TrellisRate>(w.fitq_w1.rate),
-                static_cast<spark_v11::fitq_eora::V11TrellisCodec>(w.fitq_w1.codec),
-                w.fitq_w1.w_trellis_ptrs,
-                reinterpret_cast<const spark_v11::fitq_eora::V11U16HybRowRaw* const*>(w.fitq_w1.u16_hyb_ptrs),
-                w.fitq_w1.s_g64_ptrs, w.fitq_w1.u_col_sc_ptrs, w.fitq_w1.v16_shared,
-                d_lat_in_h_, prep,
-                d_num_u, d_u_exp, d_u_mask, d_u_slot, d_u_cnt, d_u_toks, d_u_slots,
-                d_moe_h_mid_h_, d_moe_h_nz_mask_,
-                T, stride_or_k, N_mid,
-                opts_.fitq_eora_c, 0.0f, cfg_.squared_relu_tanh_clamp_scale,
-                w.w1_alive_mask, nullptr,
-                w.fitq_w1.project_x_perp, w.fitq_w1.seeded_scale3, opts_.enable_pdl, strm));
+            if (use_qtip_v11_hmma) {
+                CHONK_CUDA_CHECK(spark_v11::fitq_kernels::launch_moe_w1_fitq_eora_v11(
+                    spark_v11::fitq_eora::V11TrellisRate::RATE_2P0,
+                    spark_v11::fitq_eora::V11TrellisCodec::CODEC_3INSTP_F16,
+                    reinterpret_cast<const uint32_t* const*>(w.qtip_eora.w_qtip_ptrs),
+                    reinterpret_cast<const spark_v11::fitq_eora::V11U16HybRowRaw* const*>(w.qtip_eora.u16_hyb_ptrs),
+                    reinterpret_cast<const uint16_t* const*>(w.qtip_eora.s_g64_ptrs),
+                    w.qtip_eora.u_col_sc_ptrs, w.qtip_eora.v16_shared,
+                    d_lat_in_h_, prep,
+                    d_num_u, d_u_exp, d_u_mask, d_u_slot, d_u_cnt, d_u_toks, d_u_slots,
+                    d_moe_h_mid_h_, d_moe_h_nz_mask_,
+                    T, stride_or_k, N_mid,
+                    opts_.qtip_eora_c, 0.0f, cfg_.squared_relu_tanh_clamp_scale,
+                    w.w1_alive_mask, nullptr,
+                    w.qtip_eora.project_x_perp, /*seeded_scale3=*/false, opts_.enable_pdl, strm,
+                    /*hmma_override=*/1, /*linear_3inst=*/true));
+            } else {
+                CHONK_CUDA_CHECK(spark_v11::fitq_kernels::launch_moe_w1_fitq_eora_v11(
+                    static_cast<spark_v11::fitq_eora::V11TrellisRate>(w.fitq_w1.rate),
+                    static_cast<spark_v11::fitq_eora::V11TrellisCodec>(w.fitq_w1.codec),
+                    w.fitq_w1.w_trellis_ptrs,
+                    reinterpret_cast<const spark_v11::fitq_eora::V11U16HybRowRaw* const*>(w.fitq_w1.u16_hyb_ptrs),
+                    w.fitq_w1.s_g64_ptrs, w.fitq_w1.u_col_sc_ptrs, w.fitq_w1.v16_shared,
+                    d_lat_in_h_, prep,
+                    d_num_u, d_u_exp, d_u_mask, d_u_slot, d_u_cnt, d_u_toks, d_u_slots,
+                    d_moe_h_mid_h_, d_moe_h_nz_mask_,
+                    T, stride_or_k, N_mid,
+                    opts_.fitq_eora_c, 0.0f, cfg_.squared_relu_tanh_clamp_scale,
+                    w.w1_alive_mask, nullptr,
+                    w.fitq_w1.project_x_perp, w.fitq_w1.seeded_scale3, opts_.enable_pdl, strm));
+            }
         };
         auto dispatch_fitq_w2 = [&](const int32_t* d_num_u, const int32_t* d_u_exp,
                                     const uint8_t* d_u_mask, const int32_t* d_u_cnt,
@@ -23505,9 +23533,14 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
             const bool has_wht64 = (mw.d_wht64_w1_mag_ptrs != nullptr);
             const V11EntropyK16Config& k16_cfg = v11_entropy_k16_cfg();
             const int prof_fitq_moe_max_m = v11_fitq_eff_max_m(opts_.fitq_max_m);
-            const bool prof_use_fitq_w1 = (mw.fitq_w1.loaded && mw.fitq_w1.w_trellis_ptrs != nullptr &&
-                                           mw.fitq_w1.u16_hyb_ptrs != nullptr && mw.fitq_w1.v16_shared != nullptr &&
-                                           (T <= prof_fitq_moe_max_m || mw.exp_w1_slab == nullptr));
+            const bool prof_use_fitq_w1_native = (mw.fitq_w1.loaded && mw.fitq_w1.w_trellis_ptrs != nullptr &&
+                                                  mw.fitq_w1.u16_hyb_ptrs != nullptr && mw.fitq_w1.v16_shared != nullptr &&
+                                                  (T <= prof_fitq_moe_max_m || mw.exp_w1_slab == nullptr));
+            const bool prof_use_qtip_v11_hmma = (!prof_use_fitq_w1_native && v13_qtip_v11_hmma_enabled() &&
+                                                 mw.qtip_eora.loaded && mw.qtip_eora.w_qtip_ptrs != nullptr &&
+                                                 mw.qtip_eora.u16_hyb_ptrs != nullptr && mw.qtip_eora.v16_shared != nullptr &&
+                                                 (T <= v11_qtip_w1_max_m() || mw.exp_w1_slab == nullptr));
+            const bool prof_use_fitq_w1 = prof_use_fitq_w1_native || prof_use_qtip_v11_hmma;
             const bool prof_use_fitq_w2 = (mw.fitq_w2.loaded && mw.fitq_w2.w2_col_ptrs != nullptr &&
                                            mw.fitq_w2.s2_col_ptrs != nullptr &&
                                            (T <= prof_fitq_moe_max_m || !mw.has_w2_col));
@@ -23680,19 +23713,37 @@ void NemoChonkEngine::run_profile_breakdown(const std::vector<int32_t>& prompt_i
                     d_fitq_moe_z_[0], d_fitq_moe_pnorm_[0], d_fitq_moe_xh_[0],
                     d_fitq_moe_xi8_[0], d_fitq_moe_xsc_[0], d_fitq_moe_xsum_[0]
                 };
-                CHONK_CUDA_CHECK(spark_v11::fitq_kernels::launch_moe_w1_fitq_eora_v11(
-                    static_cast<spark_v11::fitq_eora::V11TrellisRate>(mw.fitq_w1.rate),
-                    static_cast<spark_v11::fitq_eora::V11TrellisCodec>(mw.fitq_w1.codec),
-                    mw.fitq_w1.w_trellis_ptrs,
-                    reinterpret_cast<const spark_v11::fitq_eora::V11U16HybRowRaw* const*>(mw.fitq_w1.u16_hyb_ptrs),
-                    mw.fitq_w1.s_g64_ptrs, mw.fitq_w1.u_col_sc_ptrs, mw.fitq_w1.v16_shared,
-                    d_lat_in_h_, prep,
-                    d_num_u, d_u_exp, d_u_mask, d_u_slot, d_u_cnt, d_u_toks, d_u_slots,
-                    d_moe_h_mid_h_, d_moe_h_nz_mask_,
-                    T, stride_or_k, N_mid,
-                    opts_.fitq_eora_c, 0.0f, cfg_.squared_relu_tanh_clamp_scale,
-                    mw.w1_alive_mask, nullptr,
-                    mw.fitq_w1.project_x_perp, mw.fitq_w1.seeded_scale3, opts_.enable_pdl, stream_));
+                if (prof_use_qtip_v11_hmma) {
+                    CHONK_CUDA_CHECK(spark_v11::fitq_kernels::launch_moe_w1_fitq_eora_v11(
+                        spark_v11::fitq_eora::V11TrellisRate::RATE_2P0,
+                        spark_v11::fitq_eora::V11TrellisCodec::CODEC_3INSTP_F16,
+                        reinterpret_cast<const uint32_t* const*>(mw.qtip_eora.w_qtip_ptrs),
+                        reinterpret_cast<const spark_v11::fitq_eora::V11U16HybRowRaw* const*>(mw.qtip_eora.u16_hyb_ptrs),
+                        reinterpret_cast<const uint16_t* const*>(mw.qtip_eora.s_g64_ptrs),
+                        mw.qtip_eora.u_col_sc_ptrs, mw.qtip_eora.v16_shared,
+                        d_lat_in_h_, prep,
+                        d_num_u, d_u_exp, d_u_mask, d_u_slot, d_u_cnt, d_u_toks, d_u_slots,
+                        d_moe_h_mid_h_, d_moe_h_nz_mask_,
+                        T, stride_or_k, N_mid,
+                        opts_.qtip_eora_c, 0.0f, cfg_.squared_relu_tanh_clamp_scale,
+                        mw.w1_alive_mask, nullptr,
+                        mw.qtip_eora.project_x_perp, /*seeded_scale3=*/false, opts_.enable_pdl, stream_,
+                        /*hmma_override=*/1, /*linear_3inst=*/true));
+                } else {
+                    CHONK_CUDA_CHECK(spark_v11::fitq_kernels::launch_moe_w1_fitq_eora_v11(
+                        static_cast<spark_v11::fitq_eora::V11TrellisRate>(mw.fitq_w1.rate),
+                        static_cast<spark_v11::fitq_eora::V11TrellisCodec>(mw.fitq_w1.codec),
+                        mw.fitq_w1.w_trellis_ptrs,
+                        reinterpret_cast<const spark_v11::fitq_eora::V11U16HybRowRaw* const*>(mw.fitq_w1.u16_hyb_ptrs),
+                        mw.fitq_w1.s_g64_ptrs, mw.fitq_w1.u_col_sc_ptrs, mw.fitq_w1.v16_shared,
+                        d_lat_in_h_, prep,
+                        d_num_u, d_u_exp, d_u_mask, d_u_slot, d_u_cnt, d_u_toks, d_u_slots,
+                        d_moe_h_mid_h_, d_moe_h_nz_mask_,
+                        T, stride_or_k, N_mid,
+                        opts_.fitq_eora_c, 0.0f, cfg_.squared_relu_tanh_clamp_scale,
+                        mw.w1_alive_mask, nullptr,
+                        mw.fitq_w1.project_x_perp, mw.fitq_w1.seeded_scale3, opts_.enable_pdl, stream_));
+                }
             };
             auto prof_fitq_w2 = [&](const int32_t* d_num_u, const int32_t* d_u_exp,
                                     const uint8_t* d_u_mask, const int32_t* d_u_cnt,
