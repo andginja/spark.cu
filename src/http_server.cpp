@@ -111,6 +111,16 @@ bool request_log_enabled() {
     return enabled;
 }
 
+// Number of past assistant turns whose reasoning is replayed into the prompt
+// (0 = every turn); SPARK_REASONING_REPLAY_TURNS.
+size_t configured_reasoning_replay_turns() {
+    static const size_t turns = [] {
+        const char* v = std::getenv("SPARK_REASONING_REPLAY_TURNS");
+        return (v && *v) ? static_cast<size_t>(std::strtoul(v, nullptr, 10)) : 0u;
+    }();
+    return turns;
+}
+
 // Function names from the serialized tools array (already filtered by a named tool_choice).
 ToolNameList collect_tool_names(const std::string& tools_json) {
     static const bool enabled = [] {
@@ -1594,8 +1604,9 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
     const int32_t prompt = std::max(0, st.prompt_tokens);
     const int32_t cached = std::min(prompt, std::max(0, st.cached_prefix_tokens));
     const int32_t completion = std::max(0, st.completion_tokens);
-    const char* guard_note = st.rep_guard_stopped ? " rep_guard=stop"
-                              : (st.think_guard_closed ? " think_guard=closed" : "");
+    std::string guard_note = st.rep_guard_stopped ? " rep_guard=stop"
+                           : (st.think_guard_closed ? " think_guard=closed" : "");
+    if (st.tool_calls_rejected > 0) guard_note += " tool_calls_rejected=" + std::to_string(st.tool_calls_rejected);
     if (request_log_enabled()) {
         std::fprintf(stderr,
                     "[spark.cu] req %s finish=%s prompt=%d completion=%d cached=%d "
@@ -1606,7 +1617,7 @@ void HttpServer::record_metrics(const GenerationStats& st, const std::string& re
                     std::max(0.0, st.prefill_ms), std::max(0.0, st.decode_ms),
                     std::max(0.0, st.ttft_ms), std::max(0.0, st.e2e_ms), std::max(0.0, st.queue_ms),
                     st.mtp_accepted, st.mtp_proposed,
-                    st.error.empty() ? guard_note : " error");
+                    st.error.empty() ? guard_note.c_str() : " error");
     }
     std::lock_guard<std::mutex> lk(metrics_mutex_);
     total_requests_ += 1;
@@ -2287,6 +2298,7 @@ void HttpServer::handle_tokenize(int fd, const std::string& body) {
             return;
         }
         GenerationRequest req;
+        req.format_opts.reasoning_replay_turns = configured_reasoning_replay_turns();
         parse_reasoning_and_budget(root, /*is_anthropic=*/false, req);
         if (const auto* v = root.get("continue_final_message"); v && v->is_bool()) {
             req.format_opts.continue_final_message = v->b_val;
@@ -2443,6 +2455,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
     }
 
     GenerationRequest req;
+    req.format_opts.reasoning_replay_turns = configured_reasoning_replay_turns();
     const uint64_t seq = req_seq_.fetch_add(1);
     req.request_id = "cmpl-" + std::to_string(now_epoch_sec()) + "-" + std::to_string(seq);
     req.model = root.has("model") ? root.at("model").as_string_or(cfg_.model_id) : cfg_.model_id;
@@ -2887,6 +2900,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     }
 
     GenerationRequest req;
+    req.format_opts.reasoning_replay_turns = configured_reasoning_replay_turns();
     const uint64_t seq = req_seq_.fetch_add(1);
     req.request_id = "chatcmpl-" + std::to_string(now_epoch_sec()) + "-" + std::to_string(seq);
     req.model = root.has("model") ? root.at("model").as_string_or(cfg_.model_id) : cfg_.model_id;
@@ -3139,7 +3153,10 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         ParsedAssistantOutput parsed;
         std::string matched_stop;
         if (stats.error.empty()) {
-            parsed = tokenizer_.parse_assistant_output(generated_ids);
+            ToolCallStreamParser out_parser(tokenizer_);
+            if (req.sampling.tool_names) out_parser.set_declared_tool_names(*req.sampling.tool_names);
+            parsed = out_parser.parse_all(generated_ids);
+            stats.tool_calls_rejected = out_parser.rejected_tool_calls();
             if (!parsed.content.empty() && !req.sampling.stop.empty() &&
                 truncate_at_stop(parsed.content, req.sampling.stop, matched_stop)) {
                 seq_stopped = true;
@@ -3229,6 +3246,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     bool client_ok = send_sse_data(fd, chunk_prefix + "{\"role\":\"assistant\"},\"finish_reason\":null}]}");
 
     ToolCallStreamParser parser(tokenizer_, seq ^ static_cast<uint64_t>(created));
+    if (req.sampling.tool_names) parser.set_declared_tool_names(*req.sampling.tool_names);
 
     std::string sse_buf;
     sse_buf.reserve(chunk_prefix.size() + 256);
@@ -3292,6 +3310,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     std::string finish_reason = seq_stopped ? "stop"
                                             : (!stats.cancelled && parser.has_tool_calls() ? "tool_calls" : stats.finish_reason);
     if (!seq_stopped && !stats.cancelled && parser.has_tool_calls()) stats.finish_reason = finish_reason;
+    stats.tool_calls_rejected = parser.rejected_tool_calls();
     begin_delivery();
     record_metrics(stats, req.request_id);
     if (!stats.error.empty()) {
@@ -3344,6 +3363,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     }
 
     GenerationRequest req;
+    req.format_opts.reasoning_replay_turns = configured_reasoning_replay_turns();
     const uint64_t seq = req_seq_.fetch_add(1);
     req.request_id = "msg_" + std::to_string(now_epoch_sec()) + "_" + std::to_string(seq);
     req.model = root.has("model") ? root.at("model").as_string_or(cfg_.model_id) : cfg_.model_id;
@@ -3646,7 +3666,10 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         ParsedAssistantOutput parsed;
         std::string matched_stop;
         if (stats.error.empty()) {
-            parsed = tokenizer_.parse_assistant_output(generated_ids);
+            ToolCallStreamParser out_parser(tokenizer_);
+            if (req.sampling.tool_names) out_parser.set_declared_tool_names(*req.sampling.tool_names);
+            parsed = out_parser.parse_all(generated_ids);
+            stats.tool_calls_rejected = out_parser.rejected_tool_calls();
             if (!parsed.content.empty() && !req.sampling.stop.empty() &&
                 truncate_at_stop(parsed.content, req.sampling.stop, matched_stop)) {
                 seq_stopped = true;
@@ -3742,6 +3765,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     };
 
     ToolCallStreamParser parser(tokenizer_, seq ^ static_cast<uint64_t>(now_epoch_sec()));
+    if (req.sampling.tool_names) parser.set_declared_tool_names(*req.sampling.tool_names);
 
     std::string sse_buf;
     sse_buf.reserve(512);
@@ -3848,6 +3872,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         stop_matcher.flush(tail);
         if (!tail.empty()) emit_content(tail);
     }
+    stats.tool_calls_rejected = parser.rejected_tool_calls();
     const bool has_tools = parser.has_tool_calls();
     if (seq_stopped) {
         stats.finish_reason = "stop";

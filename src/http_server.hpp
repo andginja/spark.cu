@@ -82,6 +82,8 @@ struct GenerationStats {
     bool think_guard_closed      = false;
     bool rep_guard_stopped       = false;
     bool cancelled               = false;
+    // Tool calls whose name did not match a declared tool and were returned as text.
+    int32_t tool_calls_rejected = 0;
 };
 
 // Callback invoked by engine for each generated token ID.
