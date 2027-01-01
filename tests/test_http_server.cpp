@@ -2731,6 +2731,7 @@ int main(int argc, char** argv) {
         std::atomic<int> last_ban_flag{-1};
         std::mutex names_mu;
         std::string last_names; // comma-joined SamplingParams::tool_names, "-" when unset
+        std::shared_ptr<const JsonConstraints> last_json;
         auto capture_gen = [&](const GenerationRequest& req,
                                const TokenEmitFn& emit_token,
                                GenerationStats& st) {
@@ -2738,6 +2739,7 @@ int main(int argc, char** argv) {
             {
                 std::lock_guard<std::mutex> lk(names_mu);
                 last_names = req.sampling.tool_names ? "" : "-";
+                last_json = req.sampling.json_constraints;
                 if (req.sampling.tool_names) {
                     for (const auto& n : *req.sampling.tool_names) last_names += n + ",";
                 }
@@ -2837,8 +2839,25 @@ int main(int argc, char** argv) {
         CHECK(names_for(an, "{\"model\":\"m\",\"max_tokens\":16,\"tool_choice\":{\"type\":\"tool\",\"name\":\"b\"},"
                             + an_tools + msgs) == "b,");
 
-        srv_ban.stop();
         std::printf("[PASS] SamplingParams::tool_names plumbing (OpenAI + Anthropic)\n");
+
+        // JSON guard: tool parameters and response_format become grammars; free text stays free.
+        const std::string rf = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"r\",\"schema\":"
+                               "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},\"required\":[\"x\"]}}},";
+        CHECK(names_for(oa, "{\"model\":\"m\"," + msgs) == "-" && !last_json);
+        CHECK(names_for(oa, "{\"model\":\"m\"," + oa_tools + msgs) == "a,b," && last_json && last_json->tool_args.size() == 2 && !last_json->response);
+        CHECK(names_for(an, "{\"model\":\"m\",\"max_tokens\":16," + an_tools + msgs) == "a,b," && last_json && last_json->tool_args.size() == 2);
+        CHECK(names_for(oa, "{\"model\":\"m\"," + rf + msgs) == "-" && last_json && last_json->response && !last_json->tools_allowed);
+        {
+            JsonMatcher m;
+            m.reset(last_json->response);
+            CHECK(!m.would_accept("{}") && m.accept("{\"x\":1}") && m.complete());
+        }
+        CHECK(names_for(oa, "{\"model\":\"m\",\"response_format\":{\"type\":\"json_object\"}," + msgs) == "-" && last_json && last_json->response);
+        CHECK(names_for(oa, "{\"model\":\"m\",\"response_format\":{\"type\":\"text\"}," + msgs) == "-" && !last_json);
+
+        srv_ban.stop();
+        std::printf("[PASS] SamplingParams::json_constraints plumbing (tools + response_format)\n");
     }
 
     // Issue #67: Optional API key authentication (Authorization: Bearer & x-api-key).
