@@ -1307,6 +1307,7 @@ public:
             const int think_tail = final_now && eng_.options().enable_prefix_cache && T_full >= 66
                     ? prefill_think_tail_len(tok_, prompt_ids) : 0;
             bool snapped_before_think_tail = false;
+            int pre_seeded_mtp_pos = 0;
             if (cur_off >= T_full) {
                 // Exact warm prefix-cache hit (0 tokens to prefill!): compute logits from restored last_hidden!
                 eng_.compute_logits_from_slot_last_hidden(slot_id, T_full);
@@ -1331,30 +1332,39 @@ public:
                         eng_.slot_last_hidden(slot_id), /*mtp_valid=*/false, eng_.slot_last_taps(slot_id));
                     cur_off = cut; // Drafter seeding below uses only the last span's hidden rows.
                 }
-                if (final_now && think_tail > 0 && T_full - think_tail > cur_off) {
-                    const int main_len = T_full - think_tail - cur_off;
-                    prefill_to(T_full - think_tail);
+                if (final_now && think_tail > 0 && T_full - think_tail > cur_off && T_full - think_tail >= 64) {
+                    const int main_end = T_full - think_tail;
+                    const int main_len = main_end - cur_off;
+                    prefill_to(main_end);
                     // The drafters read their context window from the hidden rows of the main
                     // span; seed them here, while those rows still exist.
                     const int main_rows = std::min(main_len, eng_.last_prefill_hidden_rows());
                     if (use_peagle3 && main_rows > 0) {
-                        eng_.peagle3_sync_slot(slot_id, std::min(main_rows, 256), T_full - think_tail - std::min(main_rows, 256),
-                                               eng_.peagle3_is_ar() ? (prompt_ids.data() + T_full - think_tail - std::min(main_rows, 256)) : nullptr,
+                        const int sync_n = std::min(main_rows, 256);
+                        eng_.peagle3_sync_slot(slot_id, sync_n, main_end - sync_n,
+                                               eng_.peagle3_is_ar() ? (prompt_ids.data() + main_end - sync_n) : nullptr,
                                                /*from_verify_pool=*/false);
                     }
                     if (use_mtp && main_rows > 1) {
                         const int seed_rows = std::min(main_rows, 512);
                         const int row_off = main_rows - seed_rows;
                         eng_.forward_mtp_slot(
-                            slot_id, prompt_ids.data() + (T_full - think_tail - seed_rows) + 1,
+                            slot_id, prompt_ids.data() + (main_end - seed_rows) + 1,
                             eng_.d_final_hidden() + static_cast<size_t>(row_off) * eng_.config().dim,
                             seed_rows - 1, 0, false,
                             eng_.has_eagle3_3tap() ? (eng_.d_eagle3_taps() + static_cast<size_t>(row_off) * 3 * eng_.config().dim) : nullptr);
+                        pre_seeded_mtp_pos = seed_rows - 1;
+                        // Close the bridge pair (prompt_ids[main_end], h[main_end - 1]) before the tail overwrites slot_last_hidden.
+                        eng_.forward_mtp_slot(
+                            slot_id, prompt_ids.data() + main_end, eng_.slot_last_hidden(slot_id),
+                            1, pre_seeded_mtp_pos, false, eng_.slot_last_taps(slot_id));
+                        pre_seeded_mtp_pos += 1;
                     }
-                    snapped_before_think_tail = eng_.save_prefix_snapshot_from_slot(
-                        slot_id, std::vector<int32_t>(prompt_ids.begin(), prompt_ids.begin() + (T_full - think_tail)),
+                    eng_.save_prefix_snapshot_from_slot(
+                        slot_id, std::vector<int32_t>(prompt_ids.begin(), prompt_ids.begin() + main_end),
                         eng_.slot_last_hidden(slot_id), /*mtp_valid=*/false, eng_.slot_last_taps(slot_id));
-                    cur_off = T_full - think_tail; // Drafter seeding below uses only the last span's hidden rows.
+                    snapped_before_think_tail = true;
+                    cur_off = main_end; // Drafter seeding below advances from pre_seeded_mtp_pos.
                 }
                 if (cur_off < end_off) prefill_to(end_off);
             }
@@ -1427,6 +1437,19 @@ public:
                 if (cur_off >= T_full && ss.chunk_mtp_cache_valid) {
                     ss.mtp_pos = T_full - 1;
                     mtp_synced_exact = true;
+                } else if (pre_seeded_mtp_pos > 0) {
+                    const int avail_rows = std::min(T_full - cur_off, eng_.last_prefill_hidden_rows());
+                    if (avail_rows > 1) {
+                        eng_.forward_mtp_slot(
+                            slot_id,
+                            ss.processed_tokens.data() + cur_off + 1,
+                            eng_.d_final_hidden(),
+                            avail_rows - 1, pre_seeded_mtp_pos, false,
+                            eng_.has_eagle3_3tap() ? eng_.d_eagle3_taps() : nullptr);
+                        ss.mtp_pos = pre_seeded_mtp_pos + (avail_rows - 1);
+                    } else {
+                        ss.mtp_pos = pre_seeded_mtp_pos;
+                    }
                 } else {
                     const int avail_rows = std::min(T_full - cur_off, eng_.last_prefill_hidden_rows());
                     const int seed_rows = std::min(avail_rows, 512);
@@ -1843,27 +1866,62 @@ public:
 
             // With thinking disabled the prompt ends with a prefilled [THINK][/THINK] pair, which
             // the next turn does not repeat (#88). Snapshot before the pair, then prefill it.
+            // Preserve the bounded 512-row MTP fast path for spans > 2048 so C4 / 8K-16K TTFT is unaffected.
             const int think_tail = eng_.options().enable_prefix_cache && T_full >= 66
                 ? prefill_think_tail_len(tok_, eff_ids) : 0;
+            const bool skip_tail_l43 = (sampling.max_tokens <= 1 || load_hint_ > max_mtp_batch_size());
             bool snapped_before_think_tail = false;
+            int pre_seeded_mtp_pos = 0;
             if (think_tail > 0 && T_full - think_tail > kv_start && T_full - think_tail >= 64) {
-                if (!prefill_and_snapshot(T_full - think_tail)) {
-                    res.ok = false; return res;
-                }
-                snapped_before_think_tail = true;
-                if (use_peagle3) {
-                    // The drafter's context window comes from the main span; its rows are gone after the tail.
-                    const int sync_n = std::min(std::min(256, kv_start), eng_.last_prefill_hidden_rows());
-                    if (sync_n > 0) {
-                        eng_.peagle3_sync_slot(slot_id, sync_n, kv_start - sync_n,
-                                               eng_.peagle3_is_ar() ? (eff_ids.data() + kv_start - sync_n) : nullptr,
+                const int main_end = T_full - think_tail;
+                const int main_rem = main_end - kv_start;
+                if (use_mtp && main_rem <= 2048 && (kv_start == 0 || mtp_cache_valid)) {
+                    if (!prefill_and_snapshot(main_end)) {
+                        res.ok = false; return res;
+                    }
+                    if (use_peagle3) {
+                        const int sync_n = std::min(std::min(256, kv_start), eng_.last_prefill_hidden_rows());
+                        if (sync_n > 0) {
+                            eng_.peagle3_sync_slot(slot_id, sync_n, kv_start - sync_n,
+                                                   eng_.peagle3_is_ar() ? (eff_ids.data() + kv_start - sync_n) : nullptr,
+                                                   /*from_verify_pool=*/false);
+                        }
+                    }
+                } else {
+                    if (!prefill_to(main_end, /*compute_logits=*/false, skip_tail_l43, /*need_full_hidden=*/false)) {
+                        res.ok = false; return res;
+                    }
+                    const int main_rows = std::min(main_rem, eng_.last_prefill_hidden_rows());
+                    if (use_peagle3 && main_rows > 0) {
+                        const int sync_n = std::min(main_rows, 256);
+                        eng_.peagle3_sync_slot(slot_id, sync_n, main_end - sync_n,
+                                               eng_.peagle3_is_ar() ? (eff_ids.data() + main_end - sync_n) : nullptr,
                                                /*from_verify_pool=*/false);
                     }
+                    if (use_mtp && main_rows > 1) {
+                        const int seed_rows = std::min(main_rows, 512);
+                        const int row_off = main_rows - seed_rows;
+                        eng_.forward_mtp_slot(
+                            slot_id, eff_ids.data() + (main_end - seed_rows) + 1,
+                            eng_.d_final_hidden() + static_cast<size_t>(row_off) * eng_.config().dim,
+                            seed_rows - 1, 0, false,
+                            eng_.has_eagle3_3tap() ? (eng_.d_eagle3_taps() + static_cast<size_t>(row_off) * 3 * eng_.config().dim) : nullptr);
+                        pre_seeded_mtp_pos = seed_rows - 1;
+                        eng_.forward_mtp_slot(
+                            slot_id, eff_ids.data() + main_end, eng_.slot_last_hidden(slot_id),
+                            1, pre_seeded_mtp_pos, false, eng_.slot_last_taps(slot_id));
+                        pre_seeded_mtp_pos += 1;
+                    }
+                    mtp_cache_valid = false;
+                    eng_.save_prefix_snapshot_from_slot(
+                        slot_id, cache_key(main_end), eng_.slot_last_hidden(slot_id),
+                        /*mtp_valid=*/false, eng_.slot_last_taps(slot_id));
+                    kv_start = main_end;
                 }
+                snapped_before_think_tail = true;
             }
 
             const int T_rem = T_full - kv_start;
-            const bool skip_tail_l43 = (sampling.max_tokens <= 1 || load_hint_ > max_mtp_batch_size());
             const bool keep_full_hidden = (use_mtp && T_rem <= 2048);
             if (T_rem == 0) {
                 // V9 <5 ms Warm Exact Repeat: snapshot already restored KV pages, FP8 GDP state & ps.last_hidden!
@@ -1938,7 +1996,18 @@ public:
             bool mtp_synced_exact = false;
             if (use_mtp) {
                 // Fast prefill MTP sync: full for short prompts (<=2K), bounded trailing 512-tok window for >2K (saves ~100-700 ms TTFT, 0.0000 KL!).
-                if (!keep_full_hidden && T_rem > 0) {
+                if (pre_seeded_mtp_pos > 0) {
+                    const int avail_rows = std::min(T_rem, eng_.last_prefill_hidden_rows());
+                    if (avail_rows > 1) {
+                        eng_.forward_mtp_slot(
+                            slot_id, ss.processed_tokens.data() + kv_start + 1,
+                            eng_.d_final_hidden(), avail_rows - 1, pre_seeded_mtp_pos, false,
+                            eng_.has_eagle3_3tap() ? eng_.d_eagle3_taps() : nullptr);
+                        ss.mtp_pos = pre_seeded_mtp_pos + (avail_rows - 1);
+                    } else {
+                        ss.mtp_pos = pre_seeded_mtp_pos;
+                    }
+                } else if (!keep_full_hidden && T_rem > 0) {
                     const int avail_rows = std::min(T_rem, eng_.last_prefill_hidden_rows());
                     const int seed_rows = std::min(avail_rows, 512);
                     if (seed_rows > 1) {
