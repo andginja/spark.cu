@@ -12,6 +12,7 @@
 #include "env_utils.hpp"
 #include "prefill_chunk.hpp"
 #include "content_hint.hpp"
+#include "tool_name_guard.hpp"
 #include "cpu_affinity.hpp"
 // image_decode.hpp carries nvcc-only pragmas that the host pass of this unit would warn about.
 #pragma GCC diagnostic ignored "-Wunknown-pragmas"
@@ -1947,6 +1948,12 @@ public:
             if (active_slots[b].force_close_think) {
                 slots_[active_slots[b].slot_id].content_hint.mark_forced_think_close();
             }
+            if (active_slots[b].generated_tokens <= 1) {
+                // First decode step: the token sampled by prefill has not been observed yet.
+                auto& ss = slots_[active_slots[b].slot_id];
+                ss.tool_guard.reset();
+                commit_tool_guard(active_slots[b], ss, &active_slots[b].last_token, 1);
+            }
         }
 
         // Batched DFlash keeps pending taps in the per-slot batch pool; when the decode batch
@@ -2021,7 +2028,7 @@ public:
             const int min_match = df_pref ? df_sam_min_match : (is_greedy ? (eagle_active ? sam_eagle_min_match : 4) : 12);
             const int global_min_match = df_pref ? df_sam_min_match : (is_greedy ? (eagle_active ? sam_global_min_match : 4) : 12);
             const int min_draft_len = df_pref ? df_sam_min_draft : (eagle_active ? sam_eagle_min_draft : 3);
-            if (sd.slot_id < kMaxMtpB && !sd.force_close_think && sd.think_end_logit_bias <= 0.0f && max_k >= min_draft_len && ss.sam.slot_sam().size() >= 6) {
+            if (sd.slot_id < kMaxMtpB && !sd.force_close_think && !ss.tool_guard.active() && sd.think_end_logit_bias <= 0.0f && max_k >= min_draft_len && ss.sam.slot_sam().size() >= 6) {
                 const int32_t sam_ban_tok = (sd.ban_tool_calls && tok_.special().tool_calls >= 0)
                                                 ? tok_.special().tool_calls : -1;
                 // V12.1 Wave 1: Per-Request Multi-Branch SamTree (`propose_tree`, strictly `slot_sam_` only — `--no-global-sam` compliant!)
@@ -2092,6 +2099,7 @@ public:
                         }
                         n_emit = chonk::truncate_spec_emit_for_think_budget(
                             emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                        n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                         ss.observe_content_hint(tok_, emitted, n_emit);
                         const bool think_closed_st = handle_think_end_transition(ss);
 
@@ -2222,6 +2230,7 @@ public:
                     }
                     n_emit = chonk::truncate_spec_emit_for_think_budget(
                         emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                    n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                     ss.observe_content_hint(tok_, emitted, n_emit);
                     const bool think_closed_sam = handle_think_end_transition(ss);
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, K + 1);
@@ -2272,7 +2281,7 @@ public:
             auto& ss = slots_[sd.slot_id];
             const int max_rem = effective_max_emit_tokens(sd);
             const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
-            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
+            if (ss.use_mtp && !sd.force_close_think && !ss.tool_guard.active() && sd.sampling.temperature <= 0.0f &&
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 max_rem >= 2 && kv_avail >= 4) {
                 int m_ver = 0;
@@ -2296,6 +2305,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, m_ver);
                 ss.mtp_pos += ss.n_sync;
@@ -2328,7 +2338,7 @@ public:
             auto& ss = slots_[sd.slot_id];
             const int max_rem = effective_max_emit_tokens(sd);
             const int kv_avail = eng_.options().max_seq_len - sd.kv_pos - 1;
-            if (sd.slot_id < 4 && ss.peagle3_ctx_len > 0 && !sd.force_close_think &&
+            if (sd.slot_id < 4 && ss.peagle3_ctx_len > 0 && !sd.force_close_think && !ss.tool_guard.active() &&
                 sd.sampling.temperature <= 0.0f && sd.think_end_logit_bias <= 0.0f &&
                 max_rem >= 2 && kv_avail >= 2) {
                 int k_drafted = 0;
@@ -2350,6 +2360,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_drafted + 1);
                 eng_.peagle3_sync_slot(sd.slot_id, n_emit, ss.peagle3_ctx_len,
@@ -2415,7 +2426,7 @@ public:
                                        (v12_multistem && ss.dflash_cooldown == 0));
             // Thinking-ON Bug #1 Fix: NEVER lock out DFlash2 when sd.think_end_logit_bias > 0.0f!
             // Bias & ban_tok are folded unconditionally into the trunk LM head with 0 graph recapture.
-            if (allow_df_now && !sd.force_close_think &&
+            if (allow_df_now && !sd.force_close_think && !ss.tool_guard.active() &&
                 df_B >= 2 && eng_.dflash_slot_ready(sd.slot_id, sd.kv_pos - ss.dflash_pending_ingest - ss.dflash_staged_taps)) {
                 if (ss.dflash_staged_taps > 0) {
                     eng_.dflash_flush_staged_taps(
@@ -2682,6 +2693,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 const bool think_just_closed_df = ss.content_hint.consume_think_just_closed();
                 if (think_just_closed_df) {
@@ -2838,7 +2850,7 @@ public:
             auto& ss = slots_[sd.slot_id];
             const int tree_n = (eng_.options().spec_tree_nodes >= 6) ? 6 : 5;
             const int mtp_extra = (tree_n == 6) ? 3 : 2;
-            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
+            if (ss.use_mtp && !sd.force_close_think && !ss.tool_guard.active() && sd.sampling.temperature <= 0.0f &&
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + tree_n < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + mtp_extra < eng_.options().max_seq_len) {
@@ -2914,6 +2926,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                 ss.observe_content_hint(tok_, emitted, n_emit);
 
                 int win_node = alt_won ? ((n_emit >= 2) ? alt_idx : 0) : (n_emit - 1);
@@ -2953,7 +2966,7 @@ public:
             eng_.options().bushy_tree5) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
-            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature > 0.0f &&
+            if (ss.use_mtp && !sd.force_close_think && !ss.tool_guard.active() && sd.sampling.temperature > 0.0f &&
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 5 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
@@ -2976,6 +2989,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 const int win_node = (n_emit >= 1 && commit_idx[n_emit - 1] >= 0) ? commit_idx[n_emit - 1] : 0;
                 // Truncate accepted_path to n_emit nibbles if clamped by max_rem/EOS
@@ -3020,7 +3034,7 @@ public:
             (eng_.options().spec_tree_nodes >= 5 || eng_.options().mtp_morph || default_stoch_tree5_)) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
-            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature > 0.0f &&
+            if (ss.use_mtp && !sd.force_close_think && !ss.tool_guard.active() && sd.sampling.temperature > 0.0f &&
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 5 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
@@ -3042,6 +3056,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 int win_node = alt_won ? ((n_emit >= 2) ? 4 : 0) : (n_emit - 1);
                 const uint32_t tree_path = (alt_won && n_emit >= 2) ? (4u << 4) : 0u;
@@ -3081,7 +3096,7 @@ public:
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             // Thinking-ON Bug #1 Fix: NEVER lock out DynMorph when sd.think_end_logit_bias > 0.0f!
-            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
+            if (ss.use_mtp && !sd.force_close_think && !ss.tool_guard.active() && sd.sampling.temperature <= 0.0f &&
                 ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 7 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 5 < eng_.options().max_seq_len) {
@@ -3155,6 +3170,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 const bool think_just_closed_dm = ss.content_hint.consume_think_just_closed();
                 if (dyn_mode == 1) {
@@ -3272,7 +3288,7 @@ public:
             eng_.options().spec_tree_nodes == 0 && !eng_.options().mtp_while && eng_.options().max_mtp_depth < 2) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
-            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
+            if (ss.use_mtp && !sd.force_close_think && !ss.tool_guard.active() && sd.sampling.temperature <= 0.0f &&
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 5 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 3 < eng_.options().max_seq_len) {
@@ -3324,6 +3340,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 if (used_tree == 0) {
                     eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, 5);
@@ -3366,7 +3383,7 @@ public:
             (eng_.options().mtp_while || eng_.options().max_mtp_depth >= 2)) {
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
-            if (ss.use_mtp && !sd.force_close_think && sd.sampling.temperature <= 0.0f &&
+            if (ss.use_mtp && !sd.force_close_think && !ss.tool_guard.active() && sd.sampling.temperature <= 0.0f &&
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + 2 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + 2 < eng_.options().max_seq_len) {
@@ -3400,6 +3417,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, k_drafted + 1);
                 ss.mtp_pos += ss.n_sync;
@@ -3432,7 +3450,7 @@ public:
             const auto& sd = active_slots[0];
             auto& ss = slots_[sd.slot_id];
             const int eff_k = std::max(3, std::min(6, mtp_depth_));
-            if (ss.use_mtp && !sd.force_close_think &&
+            if (ss.use_mtp && !sd.force_close_think && !ss.tool_guard.active() &&
                 sd.think_end_logit_bias <= 0.0f && ss.n_sync >= 1 && ss.n_sync <= kMaxV &&
                 sd.kv_pos + eff_k + 1 < eng_.options().max_seq_len &&
                 ss.mtp_pos + ss.n_sync + eff_k < eng_.options().max_seq_len) {
@@ -3496,6 +3514,7 @@ public:
                 }
                 n_emit = chonk::truncate_spec_emit_for_think_budget(
                     emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
                 ss.observe_content_hint(tok_, emitted, n_emit);
                 eng_.commit_gdp_slot(sd.slot_id, n_emit - 1, eff_k + 1);
                 ss.mtp_pos += ss.n_sync;
@@ -3575,7 +3594,8 @@ public:
                 chonk::NemoChonkEngine::DFlashBatchSlotOut df_out[kMaxDfB]{};
                 bool any_stoch = false;
                 for (int b = 0; b < B; ++b) {
-                    if (active_slots[b].sampling.temperature > 0.0f) any_stoch = true;
+                    if (active_slots[b].sampling.temperature > 0.0f ||
+                        slots_[active_slots[b].slot_id].tool_guard.active()) any_stoch = true;
                 }
                 std::vector<int32_t> df_cids;
                 std::vector<float>   df_cprobs;
@@ -3631,6 +3651,8 @@ public:
                     if (sd.sampling.temperature > 0.0f) {
                         df_out[b].out_df_cand_ids   = df_cids.data() + static_cast<size_t>(b) * df_K * 32;
                         df_out[b].out_df_cand_probs = df_cprobs.data() + static_cast<size_t>(b) * df_K * 32;
+                    }
+                    if (sd.sampling.temperature > 0.0f || ss.tool_guard.active()) {
                         df_out[b].out_t_cand_ids    = t_cids.data() + static_cast<size_t>(b) * df_blk * 512;
                         df_out[b].out_t_cand_vals   = t_cvals.data() + static_cast<size_t>(b) * df_blk * 512;
                     }
@@ -3652,9 +3674,13 @@ public:
                     int32_t emitted[kMaxDfBlk] = {};
                     int n_acc = 0;
 
+                    const bool in_tool_name = ss.tool_guard.active();
                     if (sd.force_close_think) {
                         emitted[0] = sd.think_end_token_id;
                         n_acc = 0;
+                    } else if (in_tool_name) {
+                        emitted[0] = pick_tool_name_token(
+                            sd, ss, df_out[b].out_t_cand_ids, df_out[b].out_t_cand_vals);
                     } else if (sd.sampling.temperature <= 0.0f) {
                         while (n_acc < df_K && df_out[b].target_toks[n_acc] == df_out[b].verify_toks[n_acc + 1]) ++n_acc;
                         for (int i = 0; i < n_acc; ++i) emitted[i] = df_out[b].verify_toks[i + 1];
@@ -3690,6 +3716,7 @@ public:
                     }
                     n_emit = chonk::truncate_spec_emit_for_think_budget(
                         emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+                    n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
 
                     ss.observe_content_hint(tok_, emitted, n_emit);
                     const bool think_closed_dfb = handle_think_end_transition(ss);
@@ -3709,7 +3736,7 @@ public:
                     ss.n_sync = n_emit;
                     ss.last_hidden_row = n_emit - 1;
                     static const int batch_probe_sum_limit = env_int("SPARK_HYBRID_PROBE_SUM", 2);
-                    if (!think_closed_dfb && (v11_df_router || ss.hybrid_ctrl.evict_prose_enabled || df_multistem_v12)) {
+                    if (!think_closed_dfb && !in_tool_name && (v11_df_router || ss.hybrid_ctrl.evict_prose_enabled || df_multistem_v12)) {
                         const bool hybrid_dflash = (df_hybrid_env && ss.use_mtp && eng_.options().load_mtp &&
                                                     mtp_depth_ >= 3 && eng_.options().v10_dyn_morph &&
                                                     sd.sampling.temperature <= 0.0f &&
@@ -3750,7 +3777,7 @@ public:
                     chonk::BatchStepOutput bo;
                     bo.slot_id          = sd.slot_id;
                     bo.token_id         = emitted[0];
-                    bo.mtp_proposed     = df_K;
+                    bo.mtp_proposed     = in_tool_name ? 0 : df_K;
                     bo.mtp_accepted     = std::min(n_acc, n_emit - 1);
                     bo.num_extra_tokens = n_emit - 1;
                     for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
@@ -3776,7 +3803,7 @@ public:
             for (int b = 0; b < B; ++b) {
                 const auto& sd = active_slots[b];
                 auto& ss = slots_[sd.slot_id];
-                if (B == 1 && sd.force_close_think) continue;
+                if (B == 1 && (sd.force_close_think || ss.tool_guard.active())) continue;
                 if (!ss.use_mtp && sd.slot_id < kMaxMtpB &&
                     (sd.sampling.max_tokens - sd.generated_tokens) >= 8 &&
                     sd.kv_pos + base_k_draft + 1 < eng_.options().max_seq_len) {
@@ -3794,7 +3821,7 @@ public:
             }
         }
         bool all_mtp = (B <= max_mtp_b && mtp_depth_ >= 3 && eng_.options().load_mtp);
-        if (B == 1 && active_slots[0].force_close_think) {
+        if (B == 1 && (active_slots[0].force_close_think || slots_[active_slots[0].slot_id].tool_guard.active())) {
             // Single-slot force_close_think -> step_m1_batch(B=1) preserves DFlash2 taps via cap_dflash_m1!
             all_mtp = false;
         }
@@ -3824,7 +3851,7 @@ public:
                 bias_tok[b] = (sd.think_end_logit_bias > 0.0f) ? sd.think_end_token_id : -1;
                 bias_val[b] = sd.think_end_logit_bias;
                 ban_tok[b]  = (sd.ban_tool_calls && tok_.special().tool_calls >= 0) ? tok_.special().tool_calls : -1;
-                if (sd.sampling.temperature > 0.0f) any_stoch = true;
+                if (sd.sampling.temperature > 0.0f || slots_[sd.slot_id].tool_guard.active()) any_stoch = true;
                 if (!slots_[sd.slot_id].allow_shortlist) all_shortlist = false;
             }
             if (B == 1 && eng_.dflash_loaded()) {
@@ -3855,12 +3882,15 @@ public:
                 int32_t chosen = argmax_out[b];
                 if (sd.force_close_think) {
                     chosen = sd.think_end_token_id;
+                } else if (ss.tool_guard.active()) {
+                    chosen = pick_tool_name_token(sd, ss, cand_ids + b * 512, cand_vals + b * 512);
                 } else if (sd.sampling.temperature > 0.0f) {
                     std::vector<std::pair<int32_t, float>> probs;
                     build_top512_probs(cand_ids + b * 512, cand_vals + b * 512, sd.sampling, probs);
                     chosen = sample_from_probs(probs, ss.rng);
                 }
                 bo.token_id = chosen;
+                commit_tool_guard(sd, ss, &chosen, 1);
                 ss.observe_content_hint(tok_, &chosen, 1);
                 const bool think_closed_m1 = handle_think_end_transition(ss);
                 ss.processed_tokens.push_back(sd.last_token);
@@ -3943,7 +3973,8 @@ public:
             for (int b = 0; b < B; ++b) {
                 const auto& sd = active_slots[b];
                 auto& ss = slots_[sd.slot_id];
-                if (sd.slot_id >= kMaxMtpB || sd.force_close_think || sd.think_end_logit_bias > 0.0f) continue;
+                if (sd.slot_id >= kMaxMtpB || sd.force_close_think || sd.think_end_logit_bias > 0.0f ||
+                    ss.tool_guard.active()) continue;
                 if (ss.sam.slot_sam().size() < 6) continue;
                 const int max_rem = effective_max_emit_tokens(sd);
                 const int target_k = std::min(adaptive_target_k, chonk::kMaxBatchedDraftTokens);
@@ -4002,7 +4033,7 @@ public:
                 bin[b].n_draft_override = chonk::fill_batched_suffix_override(
                     bin[b].draft_override, suffix_toks[b], suffix_len[b], k_draft);
             }
-            if (sd.sampling.temperature > 0.0f) {
+            if (sd.sampling.temperature > 0.0f || ss.tool_guard.active()) {
                 bout[b].out_cand_ids = cand_ids[b];
                 bout[b].out_cand_vals = cand_vals[b];
             }
@@ -4019,10 +4050,13 @@ public:
             int32_t emitted[4] = {};
             int n_acc = 0;
 
+            const bool in_tool_name = ss.tool_guard.active();
             if (sd.force_close_think) {
                 // V9 Wave A3: Per-slot force_close_think override without kicking sibling slots out of MTP!
                 emitted[0] = sd.think_end_token_id;
                 n_acc = 0;
+            } else if (in_tool_name) {
+                emitted[0] = pick_tool_name_token(sd, ss, cand_ids[b], cand_vals[b]);
             } else if (sd.sampling.temperature <= 0.0f) {
                 while (n_acc < k_draft && bout[b].target_toks[n_acc] == bout[b].verify_toks[n_acc + 1]) ++n_acc;
                 for (int i = 0; i < n_acc; ++i) emitted[i] = bout[b].verify_toks[i + 1];
@@ -4069,6 +4103,7 @@ public:
             }
             n_emit = chonk::truncate_spec_emit_for_think_budget(
                 emitted, n_emit, sd.think_start_token_id, sd.think_budget_on_start);
+            n_emit = commit_tool_guard(sd, ss, emitted, n_emit);
 
             ss.observe_content_hint(tok_, emitted, n_emit);
             const bool think_closed_bmtp = handle_think_end_transition(ss);
@@ -4076,7 +4111,7 @@ public:
             // Raw accepted/proposed is draft-quality signal: continuing rounds have
             // n_emit == n_acc + 1 (emitted and raw acceptance match); truncation only occurs on
             // terminal EOS/max_tokens rounds and force_close_think rounds are skipped above.
-            if (eng_.options().block_mtp_adaptive && !sd.force_close_think && k_draft > 0 &&
+            if (eng_.options().block_mtp_adaptive && !sd.force_close_think && !in_tool_name && k_draft > 0 &&
                 n_emit == n_acc + 1) {
                 ss.mtp_accept_ema.update(static_cast<float>(n_acc) / static_cast<float>(k_draft));
             }
@@ -4085,7 +4120,7 @@ public:
             ss.mtp_pos += ss.n_sync;
             // Batched-MTP rounds drive the hybrid router like the C1 EAGLE round does, so a slot
             // demoted out of batched DFlash counts its cooldown down and can be re-promoted here.
-            if (!think_closed_bmtp) {
+            if (!think_closed_bmtp && !in_tool_name) {
                 static const bool b_df_router = env_bool("SPARK_V11_DFLASH_ROUTER", true);
                 static const int b_promote_min_acc = env_int("SPARK_HYBRID_PROMOTE_MIN_ACC", 8);
                 static const int b_promote_streak = env_int("SPARK_HYBRID_PROMOTE_STREAK", 2);
@@ -4121,7 +4156,7 @@ public:
             chonk::BatchStepOutput bo;
             bo.slot_id = sd.slot_id;
             bo.token_id = emitted[0];
-            bo.mtp_proposed = k_draft;
+            bo.mtp_proposed = in_tool_name ? 0 : k_draft;
             bo.mtp_accepted = std::min(n_acc, n_emit - 1);
             bo.num_extra_tokens = n_emit - 1;
             for (int e = 0; e < bo.num_extra_tokens; ++e) bo.extra_tokens[e] = emitted[e + 1];
@@ -4159,6 +4194,7 @@ public:
         ss.prompt_key.clear();
         ss.mtp_accept_ema.reset();
         ss.sam.reset();
+        ss.tool_guard.reset();
         eng_.free_slot(slot_id);
     }
 
@@ -4313,6 +4349,7 @@ private:
         bool chunk_mtp_cache_valid = false;
         bool dflash_json_burst = false;
         chonk::ContentHintState content_hint;
+        chonk::ToolNameGuard tool_guard;
         chonk::HybridDrafterController hybrid_ctrl;
         chonk::MtpAcceptanceEma mtp_accept_ema;
         int32_t sync_toks[chonk::NemoChonkEngine::kMaxVerifySlots] = {};
@@ -4362,6 +4399,7 @@ private:
 
         void reset_fields() {
             active = false;
+            tool_guard.reset();
             use_mtp = false;
             allow_shortlist = true;
             mtp_pos = 0;
@@ -4411,6 +4449,44 @@ private:
             return key;
         }
     };
+
+    int commit_tool_guard(const chonk::SlotDescriptor& sd, SlotRunState& ss, const int32_t* emitted, int n_emit) {
+        if (!sd.sampling.tool_names) return n_emit;
+        const auto& sp = tok_.special();
+        return ss.tool_guard.commit_round(
+            emitted, n_emit, sd.sampling.tool_names, sp.tool_calls, sp.args,
+            [&](int32_t id) { return tok_.token_bytes(id, true); });
+    }
+
+    // Next token inside a [TOOL_CALLS]..[ARGS] span. The request's own sample is kept when it fits a
+    // declared name; otherwise the most likely fitting token is used. Resampling the fitting tail
+    // at temperature instead would inflate unlikely names exactly when the model has drifted, and
+    // turn a rejectable call into a valid call of the wrong tool.
+    int32_t pick_tool_name_token(const chonk::SlotDescriptor& sd, SlotRunState& ss,
+                                 const int32_t* ids, const float* vals) {
+        const auto& sp = tok_.special();
+        auto piece_of = [&](int32_t id) { return tok_.token_bytes(id, true); };
+        int32_t own = ids[std::max_element(vals, vals + 512) - vals];
+        if (sd.sampling.temperature > 0.0f) {
+            std::vector<std::pair<int32_t, float>> probs;
+            build_top512_probs(ids, vals, sd.sampling, probs);
+            own = sample_from_probs(probs, ss.rng);
+        }
+        if (ss.tool_guard.allows(own, piece_of(own), sp.args)) return own;
+        if (!ss.tool_guard.may_redirect()) return own; // releases the guard
+        const int32_t best = ss.tool_guard.best(ids, vals, 512, sp.args, piece_of);
+        if (best >= 0) return best;
+        // No candidate fits. With one name left the continuation is known; otherwise keep the
+        // model's own token, which releases the guard.
+        std::string rest;
+        if (ss.tool_guard.unique_remainder(rest)) {
+            if (rest.empty()) return sp.args;
+            std::vector<int32_t> enc;
+            tok_.encode_into(rest, enc);
+            if (!enc.empty()) return enc[0];
+        }
+        return own;
+    }
 
     bool handle_think_end_transition(SlotRunState& ss) const {
         if (!ss.content_hint.consume_think_just_closed()) return false;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tekken.hpp"
+#include "tool_name_guard.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -39,6 +40,8 @@ struct SamplingParams {
     std::string reasoning_effort;
     // Ban [TOOL_CALLS] control token when no tools are provided or tool_choice == "none".
     bool ban_tool_calls = false;
+    // Declared tool names; decode keeps the [TOOL_CALLS]..[ARGS] span on one of them (null = off).
+    ToolNameList tool_names;
 };
 
 struct GenerationRequest {
