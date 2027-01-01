@@ -2609,10 +2609,19 @@ int main(int argc, char** argv) {
         bcfg.port = 0;
         bcfg.model_id = "m";
         std::atomic<int> last_ban_flag{-1};
+        std::mutex names_mu;
+        std::string last_names; // comma-joined SamplingParams::tool_names, "-" when unset
         auto capture_gen = [&](const GenerationRequest& req,
                                const TokenEmitFn& emit_token,
                                GenerationStats& st) {
             last_ban_flag.store(req.sampling.ban_tool_calls ? 1 : 0);
+            {
+                std::lock_guard<std::mutex> lk(names_mu);
+                last_names = req.sampling.tool_names ? "" : "-";
+                if (req.sampling.tool_names) {
+                    for (const auto& n : *req.sampling.tool_names) last_names += n + ",";
+                }
+            }
             st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
             st.completion_tokens = 1;
             st.prefill_ms = 1.0;
@@ -2683,8 +2692,33 @@ int main(int argc, char** argv) {
         CHECK(r.find("200 OK") != std::string::npos);
         CHECK(last_ban_flag.load() == 0);
 
-        srv_ban.stop();
         std::printf("[PASS] SamplingParams::ban_tool_calls plumbing (OpenAI + Anthropic)\n");
+
+        // #83: declared tool names reach the decoder (all tools, only the named one, or none).
+        auto names_for = [&](const std::string& path, const std::string& body) {
+            const auto resp = post_ban(path, body);
+            std::lock_guard<std::mutex> lk(names_mu);
+            return resp.find("200 OK") != std::string::npos ? last_names : std::string("HTTP error");
+        };
+        const std::string msgs = "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+        const std::string oa_tools =
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a\",\"parameters\":{\"type\":\"object\"}}},"
+            "{\"type\":\"function\",\"function\":{\"name\":\"b\",\"parameters\":{\"type\":\"object\"}}}],";
+        const std::string an_tools =
+            "\"tools\":[{\"name\":\"a\",\"input_schema\":{\"type\":\"object\"}},"
+            "{\"name\":\"b\",\"input_schema\":{\"type\":\"object\"}}],";
+        const std::string oa = "/v1/chat/completions", an = "/v1/messages";
+        CHECK(names_for(oa, "{\"model\":\"m\"," + oa_tools + msgs) == "a,b,");
+        CHECK(names_for(oa, "{\"model\":\"m\",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"b\"}},"
+                            + oa_tools + msgs) == "b,");
+        CHECK(names_for(oa, "{\"model\":\"m\",\"tool_choice\":\"none\"," + oa_tools + msgs) == "-");
+        CHECK(names_for(oa, "{\"model\":\"m\"," + msgs) == "-");
+        CHECK(names_for(an, "{\"model\":\"m\",\"max_tokens\":16," + an_tools + msgs) == "a,b,");
+        CHECK(names_for(an, "{\"model\":\"m\",\"max_tokens\":16,\"tool_choice\":{\"type\":\"tool\",\"name\":\"b\"},"
+                            + an_tools + msgs) == "b,");
+
+        srv_ban.stop();
+        std::printf("[PASS] SamplingParams::tool_names plumbing (OpenAI + Anthropic)\n");
     }
 
     // Issue #67: Optional API key authentication (Authorization: Bearer & x-api-key).

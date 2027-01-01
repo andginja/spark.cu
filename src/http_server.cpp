@@ -111,6 +111,26 @@ bool request_log_enabled() {
     return enabled;
 }
 
+// Function names from the serialized tools array (already filtered by a named tool_choice).
+ToolNameList collect_tool_names(const std::string& tools_json) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SPARK_TOOL_NAME_GUARD");
+        return !(v && std::string(v) == "0");
+    }();
+    if (!enabled || tools_json.empty()) return nullptr;
+    auto names = std::make_shared<std::vector<std::string>>();
+    const json::Value root = json::parse(tools_json);
+    if (!root.is_array()) return nullptr;
+    for (const auto& tool : root.a_val) {
+        const auto* fn = tool.is_object() ? tool.get("function") : nullptr;
+        const auto* name = fn && fn->is_object() ? fn->get("name") : nullptr;
+        // An entry we cannot name could still be called: leave the span unconstrained.
+        if (!name || !name->is_string() || name->s_val.empty()) return nullptr;
+        names->push_back(name->s_val);
+    }
+    return names;
+}
+
 // OpenAI `tool_choice: "required"` / Anthropic `"any"` or a named function
 // cannot be expressed by the Mistral v15 chat template alone; steer the final
 // turn without altering the cached system/tools prefix.
@@ -3008,6 +3028,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     req.sampling.ban_tool_calls =
         (req.format_opts.tools_json.empty() && req.format_opts.tools.empty()) ||
         req.format_opts.tool_choice == "none";
+    if (!req.sampling.ban_tool_calls) req.sampling.tool_names = collect_tool_names(req.format_opts.tools_json);
 
     // Messages (text + multimodal image_url/image + assistant tool_calls + tool name/tool_call_id)
     const auto* msgs = root.get("messages");
@@ -3423,6 +3444,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     req.sampling.ban_tool_calls =
         (req.format_opts.tools_json.empty() && req.format_opts.tools.empty()) ||
         req.format_opts.tool_choice == "none";
+    if (!req.sampling.ban_tool_calls) req.sampling.tool_names = collect_tool_names(req.format_opts.tools_json);
 
     // Optional top-level `system` (string OR array of {type:"text", text, cache_control?})
     if (const auto* sys = root.get("system")) {
