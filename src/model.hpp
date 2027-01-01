@@ -1065,7 +1065,7 @@ public:
     static constexpr int kDflashTreeGraphVariants     = 1280;// multistem x forks(5) x 8 flag bits
     static constexpr int kMtpC1FusedGraphVariants     = 16;
     static constexpr int kMtpC1FusedSampleVariants    = 4;
-    static constexpr int kMtpC1SampleGpuVariants      = 16;
+    static constexpr int kMtpC1SampleGpuVariants      = 32;
     static constexpr int kMtpC1Tree5Variants          = 16;
     static constexpr int kMtpC1Tree6Variants          = 4;
     static constexpr int kMtpC1MorphVariants          = 16;
