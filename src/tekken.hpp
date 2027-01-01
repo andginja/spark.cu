@@ -219,6 +219,20 @@ public:
 
     void reset(uint64_t id_seed = 0x5EED15ULL);
 
+    // Names of the tools declared by the request. When set, a tool call whose name is
+    // not declared is repaired or dropped (see `resolve_tool_name`); when empty, every
+    // name is passed through unchanged.
+    void set_declared_tool_names(const std::vector<std::string>& names);
+
+    // Resolve a model-emitted tool-call name against `names` (sorted, unique).
+    // Returns the index of the declared name to use, or -1 when the span is not a tool
+    // name: exact (case-insensitive) match, else the single declared name inside a
+    // whitespace-free span that carries nothing but a `.` / `::` namespace decoration.
+    static int resolve_tool_name(std::string_view name, const std::vector<std::string>& names);
+
+    // Number of tool calls that were emitted as content instead of a tool call.
+    int rejected_tool_calls() const { return rejected_tool_calls_; }
+
     // Feed a single raw token ID. Automatically handles UTF-8 multi-byte reassembly and
     // invokes `cb` synchronously with Content / Reasoning / ToolCallStart / ToolCallArgsDelta / ToolCallEnd.
     void feed_token(int32_t token_id, const EventCallback& cb);
@@ -253,6 +267,8 @@ public:
                                                         std::string_view partial_json);
 
 private:
+    void handle_event(const StreamEvent& ev, const EventCallback& cb);
+
     const TekkenTokenizer& tokenizer_;
     MistralV15StreamParser parser_;
     StreamingUtf8Decoder utf8_;
@@ -260,6 +276,12 @@ private:
     std::string content_;
     std::string reasoning_;
     std::vector<ToolCall> tool_calls_;
+    std::vector<std::string> declared_tool_names_;
+    std::string name_buf_;
+    bool call_rejected_ = false;   // the call with index rejected_call_index_ is content, not a tool call
+    int32_t rejected_call_index_ = -1;
+    int32_t emitted_call_count_  = 0;
+    int rejected_tool_calls_     = 0;
 };
 
 // Native C++17 Mistral Tekken v15 BPE tokenizer (262,144 vocab = 1,000 special + 261,144 BPE).

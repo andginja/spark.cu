@@ -402,6 +402,103 @@ int main(int argc, char** argv) {
             CHECK(first_ant_start.find("\"id\":\"toolu_cid987654\"") != std::string::npos);
         }
 
+        // Tool-call name validation against the declared tools (andginja/spark.cu#83)
+        {
+            const std::vector<std::string> tools{"get_weather", "get_time"};
+            auto make = [&](const std::string& name, const std::string& args) {
+                std::vector<int32_t> seq;
+                seq.push_back(tok.special().tool_calls);
+                tok.encode_into(name, seq);
+                seq.push_back(tok.special().args);
+                tok.encode_into(args, seq);
+                seq.push_back(tok.special().eos);
+                return seq;
+            };
+
+            // Prose in the name span: the call becomes content, nothing is reported as a tool call.
+            {
+                ToolCallStreamParser sp(tok);
+                sp.set_declared_tool_names(tools);
+                auto p = sp.parse_all(make("function_call? I don't have actual tools? get_weather", "{}"));
+                CHECK(p.tool_calls.size() == 0);
+                CHECK(p.content.find("function_call? I don't have actual tools? get_weather") == 0);
+                CHECK(sp.rejected_tool_calls() == 1);
+            }
+            // A declared name with a stray prefix is repaired; the arguments are kept.
+            {
+                ToolCallStreamParser sp(tok);
+                sp.set_declared_tool_names(tools);
+                auto p = sp.parse_all(make("function.get_weather", "{\"city\": \"Paris\"}"));
+                CHECK(p.tool_calls.size() == 1);
+                CHECK(p.tool_calls[0].name == "get_weather");
+                CHECK(p.tool_calls[0].arguments_json == "{\"city\": \"Paris\"}");
+                CHECK(p.content.empty());
+                CHECK(sp.rejected_tool_calls() == 0);
+            }
+            // A span holding two declared names is ambiguous, so it is not a tool call.
+            {
+                ToolCallStreamParser sp(tok);
+                sp.set_declared_tool_names(tools);
+                auto p = sp.parse_all(make("get_weather/get_time", "{}"));
+                CHECK(p.tool_calls.size() == 0);
+                CHECK(sp.rejected_tool_calls() == 1);
+            }
+            // Without declared tools every name passes through unchanged.
+            {
+                ToolCallStreamParser sp(tok);
+                auto p = sp.parse_all(make("function_call? I don't have actual tools?", "{}"));
+                CHECK(p.tool_calls.size() == 1);
+                CHECK(p.tool_calls[0].name == "function_call? I don't have actual tools?");
+                CHECK(p.content.empty());
+            }
+            // Streaming: a rejected first call is content and the next call keeps index 0.
+            {
+                std::vector<int32_t> seq = make("function_call? I'll call get_weather", "{}");
+                seq.pop_back();
+                seq.push_back(tok.special().tool_calls);
+                tok.encode_into("get_weather", seq);
+                seq.push_back(tok.special().args);
+                tok.encode_into("{\"city\": \"Paris\"}", seq);
+                seq.push_back(tok.special().eos);
+
+                ToolCallStreamParser sp(tok);
+                sp.set_declared_tool_names(tools);
+                std::vector<int32_t> start_indices;
+                std::vector<std::string> content_deltas;
+                for (int32_t id : seq) {
+                    sp.feed_token(id, [&](const StreamEvent& ev) {
+                        if (ev.kind == StreamEventKind::ToolCallStart) start_indices.push_back(ev.call_index);
+                        if (ev.kind == StreamEventKind::Content) content_deltas.emplace_back(ev.text);
+                    });
+                }
+                sp.finish([&](const StreamEvent& ev) {
+                    if (ev.kind == StreamEventKind::ToolCallStart) start_indices.push_back(ev.call_index);
+                });
+                CHECK(start_indices.size() == 1 && start_indices[0] == 0);
+                CHECK(sp.tool_calls().size() == 1);
+                CHECK(sp.tool_calls()[0].name == "get_weather");
+                CHECK(sp.tool_calls()[0].arguments_json == "{\"city\": \"Paris\"}");
+                CHECK(sp.rejected_tool_calls() == 1);
+                std::string content;
+                for (const auto& d : content_deltas) content += d;
+                CHECK(content == "function_call? I'll call get_weather {}");
+            }
+            // resolve_tool_name indexes the sorted, unique name list it is given.
+            const std::vector<std::string> sorted{"get_time", "get_weather"};
+            CHECK(ToolCallStreamParser::resolve_tool_name("get_weather", sorted) == 1);
+            CHECK(ToolCallStreamParser::resolve_tool_name("get_time", sorted) == 0);
+            CHECK(ToolCallStreamParser::resolve_tool_name("x.get_time", sorted) == 0);
+            CHECK(ToolCallStreamParser::resolve_tool_name("get_weather ", sorted) == -1);
+            CHECK(ToolCallStreamParser::resolve_tool_name("get_time get_weather", sorted) == -1);
+            CHECK(ToolCallStreamParser::resolve_tool_name("get_time_get_weather", sorted) == -1);
+            CHECK(ToolCallStreamParser::resolve_tool_name("get_weather_v2", sorted) == -1);
+            CHECK(ToolCallStreamParser::resolve_tool_name("myget_weather", sorted) == -1);
+            CHECK(ToolCallStreamParser::resolve_tool_name("Get_Weather", sorted) == 1);
+            CHECK(ToolCallStreamParser::resolve_tool_name("to=function.get_weather", sorted) == 1);
+            CHECK(ToolCallStreamParser::resolve_tool_name("unknown", sorted) == -1);
+            CHECK(ToolCallStreamParser::resolve_tool_name("unknown", {}) == -1);
+        }
+
         // Legacy JSON-array [TOOL_CALLS][{"name":...,"arguments":...}]
         {
             std::vector<int32_t> seq_arr;

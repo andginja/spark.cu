@@ -1967,6 +1967,126 @@ int main(int argc, char** argv) {
         std::printf("[PASS] cancelled tool-call responses remain counted as cancelled, not tool_calls\n");
     }
 
+    // 26. Issue #83: a tool-call name the request did not declare is repaired when it holds exactly
+    //     one declared name, and otherwise returned as content instead of a broken tool call.
+    {
+        std::atomic<int> bad_mode{0};  // 0 = prose name then a real call, 1 = prefixed name
+        auto bad_name_gen = [&](const GenerationRequest& req,
+                                const TokenEmitFn& emit_token,
+                                GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.prefill_ms = 1.0;
+            st.decode_ms = 1.0;
+            std::vector<int32_t> ids;
+            ids.push_back(tok.special().tool_calls);
+            if (bad_mode.load() == 0) {
+                tok.encode_into("function_call? I don't have actual tools? get_weather", ids);
+                ids.push_back(tok.special().args);
+                tok.encode_into("{}", ids);
+                ids.push_back(tok.special().tool_calls);
+                tok.encode_into("get_weather", ids);
+            } else {
+                tok.encode_into("function.get_weather", ids);
+            }
+            ids.push_back(tok.special().args);
+            tok.encode_into("{\"city\":\"Lisbon\"}", ids);
+            ids.push_back(tok.special().eos);
+            int n = 0;
+            for (int32_t id : ids) {
+                ++n;
+                if (!emit_token(id)) break;
+            }
+            st.completion_tokens = n;
+            st.finish_reason = "stop";
+        };
+        HttpServerConfig bcfg;
+        bcfg.host = "127.0.0.1";
+        bcfg.port = 0;
+        bcfg.model_id = "m";
+        bcfg.serialize_generation = false;
+        HttpServer srv_bn(bcfg, tok, bad_name_gen);
+        int bn_port = srv_bn.start(&err);
+        CHECK(bn_port > 0);
+        auto post_bn = [&](const std::string& body) {
+            std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body;
+            return raw_http_call(bn_port, req);
+        };
+        const std::string bn_tools =
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}],";
+        const std::string bn_user = "\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"}]";
+
+        // Prose in the name span: only the real call is reported, the prose comes back as content.
+        bad_mode.store(0);
+        auto r = post_bn("{\"model\":\"m\",\"max_tokens\":64," + bn_tools + bn_user + "}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        {
+            auto j = json::parse(http_body(r));
+            const auto& c0 = j.at("choices").as_array()[0];
+            const auto& msg = c0.at("message");
+            CHECK(msg.at("tool_calls").as_array().size() == 1);
+            CHECK(msg.at("tool_calls").as_array()[0].at("function").at("name").as_string() == "get_weather");
+            CHECK(msg.at("tool_calls").as_array()[0].at("function").at("arguments").as_string() ==
+                  "{\"city\":\"Lisbon\"}");
+            CHECK(msg.at("content").as_string().find("I don't have actual tools?") != std::string::npos);
+            CHECK(c0.at("finish_reason").as_string() == "tool_calls");
+        }
+        r = post_bn("{\"model\":\"m\",\"max_tokens\":64,\"stream\":true," + bn_tools + bn_user + "}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        {
+            int starts = 0;
+            std::string streamed_content;
+            for (size_t pos = r.find("\"content\":\"", 0); pos != std::string::npos;
+                 pos = r.find("\"content\":\"", pos + 11)) {
+                size_t begin = pos + 11;
+                size_t end = r.find('"', begin);
+                if (end != std::string::npos) streamed_content.append(r, begin, end - begin);
+            }
+            CHECK(streamed_content.find("I don't have actual tools?") != std::string::npos);
+            for (size_t pos = r.find("\"name\":"); pos != std::string::npos; pos = r.find("\"name\":", pos + 7)) {
+                ++starts;
+                CHECK(r.compare(pos + 7, 13, "\"get_weather\"") == 0);
+            }
+            CHECK(starts == 1);
+            CHECK(r.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+        }
+
+        // A declared name with a stray prefix is repaired and keeps its arguments.
+        bad_mode.store(1);
+        r = post_bn("{\"model\":\"m\",\"max_tokens\":64," + bn_tools + bn_user + "}");
+        CHECK(r.find("200 OK") != std::string::npos);
+        {
+            auto j = json::parse(http_body(r));
+            const auto& c0 = j.at("choices").as_array()[0];
+            const auto& msg = c0.at("message");
+            CHECK(msg.at("tool_calls").as_array().size() == 1);
+            CHECK(msg.at("tool_calls").as_array()[0].at("function").at("name").as_string() == "get_weather");
+            CHECK(msg.at("tool_calls").as_array()[0].at("function").at("arguments").as_string() ==
+                  "{\"city\":\"Lisbon\"}");
+            CHECK(msg.at("content").as_string_or("") == "");
+            CHECK(c0.at("finish_reason").as_string() == "tool_calls");
+        }
+        // The Anthropic endpoint returns the same turn as a text block plus the real tool_use block.
+        bad_mode.store(0);
+        const std::string bn_anth_tools =
+            "\"tools\":[{\"name\":\"get_weather\",\"input_schema\":{\"type\":\"object\"}}],";
+        const std::string bn_anth_body = "{\"model\":\"m\",\"max_tokens\":64," + bn_anth_tools + bn_user + "}";
+        r = raw_http_call(bn_port,
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(bn_anth_body.size()) + "\r\n\r\n" + bn_anth_body);
+        CHECK(r.find("200 OK") != std::string::npos);
+        {
+            const std::string body = http_body(r);
+            CHECK(body.find("\"type\":\"tool_use\"") != std::string::npos);
+            CHECK(body.find("\"name\":\"get_weather\"") != std::string::npos);
+            CHECK(body.find("I don't have actual tools?") != std::string::npos);
+            CHECK(body.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
+        }
+        srv_bn.stop();
+        std::printf("[PASS] Issue #83: undeclared tool-call names are repaired or returned as content\n");
+    }
+
     // 16b. Malformed image client errors map to HTTP 400 / invalid_request_error
     //      instead of 500 / server_error (non-streaming and streaming error events).
     {

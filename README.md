@@ -136,7 +136,7 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_MAX_BATCH` / `SPARK_BATCH_MTP` | `8` / `8` | Tuned CUDA graph batch size & batched MTP |
 | `SPARK_MAX_SEQ` / `SPARK_KV_TOKENS` | `1048576` / `2097152` | Runtime 1M max sequence length & 2M FP8 KV pool (`11.6 GiB`) — no rebuild required |
 | `SPARK_NO_THINK_GUARD` | `0` | Set `1` (`--no-think-guard`) to disable Think-Guard globally (see [Think-Guard & Idle-GPU Reliability](#think-guard--idle-gpu-reliability-v1103)) |
-| `SPARK_TOOL_NAME_GUARD` | `1` | Keep the `[TOOL_CALLS]`…`[ARGS]` span on a tool name declared in the request (#83); set `0` to disable |
+| `SPARK_TOOL_NAME_GUARD` | `1` | Keep the `[TOOL_CALLS]`…`[ARGS]` span on a tool name declared in the request (#83); set `0` to disable. With the guard on, a name that still does not match a declared tool is repaired when it is a declared name under a `.` / `::` prefix (`function.get_weather`), and otherwise returned as text instead of an unknown tool call; such turns add `tool_calls_rejected=<n>` to the `SPARK_REQUEST_LOG=1` request line |
 | `SPARK_NO_GLOBAL_SAM` | `0` | Set `1` (`--no-global-sam`) for strict isolated benchmarks |
 | `SPARK_BITPLANE_INPLACE` | `0` | Set `1` for lower VRAM (`~55 GiB` instead of `~77 GiB`) |
 | `SPARK_NO_VISION` / `SPARK_EXTRA_FLAGS` | `0` / *(empty)* | Disable Pixtral Vision / pass extra CLI flags verbatim |

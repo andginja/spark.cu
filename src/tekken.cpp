@@ -1787,6 +1787,109 @@ void ToolCallStreamParser::reset(uint64_t id_seed) {
     content_.clear();
     reasoning_.clear();
     tool_calls_.clear();
+    name_buf_.clear();
+    call_rejected_ = false;
+    rejected_call_index_ = -1;
+    emitted_call_count_ = 0;
+    rejected_tool_calls_ = 0;
+}
+
+void ToolCallStreamParser::set_declared_tool_names(const std::vector<std::string>& names) {
+    declared_tool_names_ = names;
+    std::sort(declared_tool_names_.begin(), declared_tool_names_.end());
+    declared_tool_names_.erase(
+        std::unique(declared_tool_names_.begin(), declared_tool_names_.end()),
+        declared_tool_names_.end());
+}
+
+int ToolCallStreamParser::resolve_tool_name(std::string_view name,
+                                           const std::vector<std::string>& names) {
+    if (names.empty()) return -1;
+    auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    auto same_name = [&](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (lower(a[i]) != lower(b[i])) return false;
+        }
+        return true;
+    };
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (same_name(name, names[i])) return static_cast<int>(i);
+    }
+    // A span with whitespace is prose, not a name (see andginja/spark.cu#83).
+    if (name.find_first_of(" \t\r\n") != std::string_view::npos) return -1;
+    int found = -1;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const size_t at = name.find(names[i]);
+        if (at == std::string_view::npos) continue;
+        // The declared name may only carry a `.` / `::` namespace decoration next to
+        // it: `function.get_weather` is repaired, `get_weather_v2` is not.
+        auto is_separator = [](char c) { return c == '.' || c == ':'; };
+        if (at > 0 && !is_separator(name[at - 1])) continue;
+        const size_t after = at + names[i].size();
+        if (after < name.size() && !is_separator(name[after])) continue;
+        if (found >= 0) return -1;  // ambiguous: more than one declared name inside
+        found = static_cast<int>(i);
+    }
+    return found;
+}
+
+void ToolCallStreamParser::handle_event(const StreamEvent& ev, const EventCallback& cb) {
+    StreamEvent out = ev;
+    switch (ev.kind) {
+        case StreamEventKind::Content:
+            content_.append(ev.text.data(), ev.text.size());
+            break;
+        case StreamEventKind::Reasoning:
+            reasoning_.append(ev.text.data(), ev.text.size());
+            break;
+        case StreamEventKind::ToolCallStart: {
+            if (!declared_tool_names_.empty()) {
+                const int resolved = resolve_tool_name(ev.text, declared_tool_names_);
+                if (resolved < 0) {
+                    // Undeclared name: the whole call becomes plain content.
+                    call_rejected_ = true;
+                    rejected_call_index_ = ev.call_index;
+                    ++rejected_tool_calls_;
+                    content_.append(ev.text.data(), ev.text.size());
+                    out.kind = StreamEventKind::Content;
+                    break;
+                }
+                name_buf_ = declared_tool_names_[static_cast<size_t>(resolved)];
+                out.text = name_buf_;
+            }
+            ToolCall tc;
+            tc.id.assign(ev.call_id.data(), ev.call_id.size());
+            tc.name.assign(out.text.data(), out.text.size());
+            tool_calls_.push_back(std::move(tc));
+            out.call_index = emitted_call_count_++;
+            break;
+        }
+        case StreamEventKind::ToolCallArgsDelta:
+            if (call_rejected_ && ev.call_index == rejected_call_index_) {
+                // Rejected call: keep the arguments apart from the name text.
+                name_buf_.assign(1, ' ');
+                name_buf_.append(ev.text.data(), ev.text.size());
+                content_.append(name_buf_);
+                out.kind = StreamEventKind::Content;
+                out.text = name_buf_;
+                break;
+            }
+            if (!tool_calls_.empty()) {
+                tool_calls_.back().arguments_json.append(ev.text.data(), ev.text.size());
+            }
+            out.call_index = emitted_call_count_ - 1;
+            break;
+        case StreamEventKind::ToolCallEnd:
+            if (call_rejected_ && ev.call_index == rejected_call_index_) {
+                call_rejected_ = false;
+                rejected_call_index_ = -1;
+                return;
+            }
+            out.call_index = emitted_call_count_ - 1;
+            break;
+    }
+    if (cb) cb(out);
 }
 
 void ToolCallStreamParser::feed_token(int32_t token_id, const EventCallback& cb) {
@@ -1798,57 +1901,13 @@ void ToolCallStreamParser::feed_token(int32_t token_id, const EventCallback& cb)
         utf8_.flush(piece_buf_);
     }
     parser_.on_token(token_id, piece_buf_, [&](const StreamEvent& ev) {
-        switch (ev.kind) {
-            case StreamEventKind::Content:
-                content_.append(ev.text.data(), ev.text.size());
-                break;
-            case StreamEventKind::Reasoning:
-                reasoning_.append(ev.text.data(), ev.text.size());
-                break;
-            case StreamEventKind::ToolCallStart: {
-                ToolCall tc;
-                tc.id.assign(ev.call_id.data(), ev.call_id.size());
-                tc.name.assign(ev.text.data(), ev.text.size());
-                tool_calls_.push_back(std::move(tc));
-                break;
-            }
-            case StreamEventKind::ToolCallArgsDelta:
-                if (!tool_calls_.empty()) {
-                    tool_calls_.back().arguments_json.append(ev.text.data(), ev.text.size());
-                }
-                break;
-            case StreamEventKind::ToolCallEnd:
-                break;
-        }
-        if (cb) cb(ev);
+        handle_event(ev, cb);
     });
 }
 
 void ToolCallStreamParser::finish(const EventCallback& cb) {
     auto forward = [&](const StreamEvent& ev) {
-        switch (ev.kind) {
-            case StreamEventKind::Content:
-                content_.append(ev.text.data(), ev.text.size());
-                break;
-            case StreamEventKind::Reasoning:
-                reasoning_.append(ev.text.data(), ev.text.size());
-                break;
-            case StreamEventKind::ToolCallStart: {
-                ToolCall tc;
-                tc.id.assign(ev.call_id.data(), ev.call_id.size());
-                tc.name.assign(ev.text.data(), ev.text.size());
-                tool_calls_.push_back(std::move(tc));
-                break;
-            }
-            case StreamEventKind::ToolCallArgsDelta:
-                if (!tool_calls_.empty()) {
-                    tool_calls_.back().arguments_json.append(ev.text.data(), ev.text.size());
-                }
-                break;
-            case StreamEventKind::ToolCallEnd:
-                break;
-        }
-        if (cb) cb(ev);
+        handle_event(ev, cb);
     };
 
     piece_buf_.clear();
