@@ -1398,7 +1398,8 @@ static inline int v11_fitq_eff_max_m(int fitq_max_m) {
 }
 
 static inline int v11_fitq_dense_3instp_max_m() {
-    static const int cap = std::max(0, env_int("SPARK_V11_FITQ_DENSE_3INSTP_MAX_M", 5));
+    static const int def_cap = spark_v11::fitq_kernels::v11_fitq_dense_mma_f16_enabled() ? 16 : 5;
+    static const int cap = std::max(0, env_int("SPARK_V11_FITQ_DENSE_3INSTP_MAX_M", def_cap));
     return cap;
 }
 
@@ -3553,9 +3554,19 @@ void NemoChonkEngine::load_fitq_eora_file(const std::string& path) {
 
     // 1. Load Non-MoE Family A & Family C tensors
     if (opts_.fitq_nonmoe) {
+        const bool skip_gdp_wo    = env_bool("SPARK_V11_FITQ_SKIP_GDP_WO", false);
+        const bool skip_shared_w1 = env_bool("SPARK_V11_FITQ_SKIP_SHARED_W1", false);
+        const bool skip_shared_w2 = env_bool("SPARK_V11_FITQ_SKIP_SHARED_W2", false);
+        const bool skip_dense_w2  = env_bool("SPARK_V11_FITQ_SKIP_DENSE_W2", false);
+        const bool skip_dsa       = env_bool("SPARK_V11_FITQ_SKIP_DSA", false);
         for (const auto* rp : nonmoe_recs) {
             const auto& r = *rp;
             const auto role = static_cast<V11TensorRole>(r.role);
+            if (skip_gdp_wo    && role == V11TensorRole::ROLE_GDP_WO)    continue;
+            if (skip_shared_w1 && role == V11TensorRole::ROLE_SHARED_W1) continue;
+            if (skip_shared_w2 && role == V11TensorRole::ROLE_SHARED_W2) continue;
+            if (skip_dense_w2  && role == V11TensorRole::ROLE_DENSE_W2)  continue;
+            if (skip_dsa       && (role == V11TensorRole::ROLE_DSA_WQKV || role == V11TensorRole::ROLE_DSA_WO)) continue;
             LinearWeight* lw = nullptr;
             if (role == V11TensorRole::ROLE_GDP_WQKVG) {
                 auto it = ckpt_to_gdp.find(r.ckpt_layer_idx);

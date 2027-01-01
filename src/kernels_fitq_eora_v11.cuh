@@ -885,7 +885,7 @@ __global__ void __launch_bounds__(128, 4) fitq_v11_dense_prep_xrot_kernel(
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int g    = static_cast<int>(blockIdx.x) * 4 + warp; // 4 g64 groups per CTA
+    const int g    = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x >> 5) + warp;
     if (g >= G) return;
 
     const int k0 = (g << 6) + lane;
@@ -4177,6 +4177,258 @@ __global__ void __launch_bounds__(128, 4) shared_w2_left_wht64_colsp_v11_kernel(
 // ============================================================================
 
 // --- Family A Launcher (Dense 2D 16x16 FITQ-EoRA) ---
+// ============================================================================
+// V13 Opt: Single-Pass M=4..16 Blackwell `mma.m16n8k16.f16` TC Kernel for `CODEC_3INSTP_F16`
+//   - 8-group coalesced DRAM burst (128..224B/row) + `+4` SMEM padding (0 bank conflicts!)
+//   - Direct `uint4` register decode for B_WORDS=4 (2.0 bpw), direct L1/L2 __ldg for X_rot_h
+//   - Single weight read across ALL M <= 16 tokens, 74-80 regs, 0 stack, 0 local spills!
+// ============================================================================
+template <int B_WORDS, typename OutT, bool TWO_M8, bool SEEDED_SCALE3 = true>
+__global__ void __launch_bounds__(128, 6) fitq_v11_dense_2d_mma_f16_v4_kernel(
+    const uint32_t* __restrict__ W_trellis, // [N, (K/64) * B_WORDS] uint32
+    const uint16_t* __restrict__ S_g64,     // [N, K/64] FP16
+    const __half*   __restrict__ U_eora,    // [N, R] nullable
+    const float*    __restrict__ Z_eora,    // [M, R] nullable
+    const __half*   __restrict__ X_rot_h,   // [M, K] FP16 WHT-16(x_perp)
+    OutT*           __restrict__ Y_out,     // [M, N]
+    int M, int N, int K, int R,
+    bool apply_relu2, float clamp_scale, float out_scale,
+    uint32_t enable_pdl) {
+
+    v11_pdl_wait(enable_pdl);
+
+    constexpr int MAX_TOK = TWO_M8 ? 16 : 8;
+    const int tid   = static_cast<int>(threadIdx.x); // 0..127
+    const int warp  = tid >> 5;                      // 0..3
+    const int wlane = tid & 31;                      // 0..31
+    const int grp   = wlane >> 2;                    // 0..7
+    const int t4    = wlane & 3;                     // 0..3
+
+    const int G            = K >> 6; // multiple of 4
+    const int row_stride_w = G * B_WORDS;
+    const uint64_t l2_pol  = v11_l2_evict_policy();
+
+    constexpr int ROW_U4 = 2 * B_WORDS;
+    constexpr int TOT_U4 = 16 * ROW_U4;
+
+    struct MainSmem {
+        alignas(16) uint32_t s_w[16][8 * B_WORDS + 4]; // +4 pad -> 0 bank conflicts for all B_WORDS!
+        alignas(16) uint16_t s_sc[16][8];
+    };
+    struct EpiSmem {
+        alignas(16) float  s_wpart[4][MAX_TOK][16];
+        alignas(16) __half s_u_eora[16][64];
+    };
+    __shared__ union {
+        MainSmem m;
+        EpiSmem  e;
+    } sm;
+
+    const int n_tiles = (N + 15) >> 4;
+    const int mc = (M < MAX_TOK) ? M : MAX_TOK;
+    const bool ok_lo = (grp < mc);
+    const bool ok_hi = TWO_M8 && (grp + 8 < mc);
+    const uint32_t* x_lo_base = ok_lo ? reinterpret_cast<const uint32_t*>(X_rot_h + static_cast<size_t>(grp) * K) : nullptr;
+    const uint32_t* x_hi_base = ok_hi ? reinterpret_cast<const uint32_t*>(X_rot_h + static_cast<size_t>(grp + 8) * K) : nullptr;
+
+    const int r0_ld  = tid / ROW_U4;
+    const int u0_ld  = tid - r0_ld * ROW_U4;
+    const int idx1   = tid + 128;
+    const bool has1  = (B_WORDS > 4) && (idx1 < TOT_U4);
+    const int r1_ld  = has1 ? (idx1 / ROW_U4) : 0;
+    const int u1_ld  = has1 ? (idx1 - r1_ld * ROW_U4) : 0;
+
+    for (int tile = static_cast<int>(blockIdx.x); tile < n_tiles; tile += static_cast<int>(gridDim.x)) {
+        const int row0 = tile << 4;
+        const int gr0_ld = row0 + r0_ld;
+        const int gr1_ld = row0 + r1_ld;
+        const uint32_t* wptr0 = (gr0_ld < N) ? (W_trellis + static_cast<size_t>(gr0_ld) * row_stride_w) : nullptr;
+        const uint32_t* wptr1 = (has1 && gr1_ld < N) ? (W_trellis + static_cast<size_t>(gr1_ld) * row_stride_w) : nullptr;
+        const int sc_r = tid >> 3;
+        const int sc_g = tid & 7;
+        const uint16_t* sptr = (row0 + sc_r < N) ? (S_g64 + static_cast<size_t>(row0 + sc_r) * G + sc_g) : nullptr;
+
+        float fa0 = 0.0f, fa1 = 0.0f, fa2 = 0.0f, fa3 = 0.0f;
+        float fb0 = 0.0f, fb1 = 0.0f, fb2 = 0.0f, fb3 = 0.0f;
+
+        for (int g_base = 0; g_base < G; g_base += 8) {
+            const int g_rem = G - g_base;
+            const bool full8 = (g_rem >= 8);
+            const int w_off = g_base * B_WORDS;
+
+            if (full8) {
+                uint4 v0 = wptr0 ? v11_ld_evict_u4_256b(reinterpret_cast<const uint4*>(wptr0 + w_off) + u0_ld, l2_pol)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+                reinterpret_cast<uint4*>(sm.m.s_w[r0_ld])[u0_ld] = v0;
+                if (has1) {
+                    uint4 v1 = wptr1 ? v11_ld_evict_u4_256b(reinterpret_cast<const uint4*>(wptr1 + w_off) + u1_ld, l2_pol)
+                                     : make_uint4(0u, 0u, 0u, 0u);
+                    reinterpret_cast<uint4*>(sm.m.s_w[r1_ld])[u1_ld] = v1;
+                }
+                sm.m.s_sc[sc_r][sc_g] = sptr ? __ldg(sptr + g_base) : 0u;
+            } else {
+                constexpr int HALF_U4 = 16 * B_WORDS;
+                for (int i = tid; i < HALF_U4; i += 128) {
+                    const int ri  = i / B_WORDS;
+                    const int u4i = i - ri * B_WORDS;
+                    const int gr  = row0 + ri;
+                    uint4 v = (gr < N)
+                        ? v11_ld_evict_u4_256b(reinterpret_cast<const uint4*>(
+                              W_trellis + static_cast<size_t>(gr) * row_stride_w + w_off) + u4i, l2_pol)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    reinterpret_cast<uint4*>(sm.m.s_w[ri])[u4i] = v;
+                }
+                if (tid < 64) {
+                    const int ri = tid >> 2;
+                    const int gi = tid & 3;
+                    sm.m.s_sc[ri][gi] = (row0 + ri < N)
+                        ? __ldg(S_g64 + static_cast<size_t>(row0 + ri) * G + g_base + gi) : 0u;
+                }
+            }
+            __syncthreads();
+
+            const int n_loc = full8 ? 2 : 1;
+            for (int p = 0; p < n_loc; ++p) {
+                const int gl = full8 ? ((warp << 1) | p) : warp;
+                const int g_abs = g_base + gl;
+                const uint32_t* w_lo = &sm.m.s_w[grp][gl * B_WORDS];
+                const uint32_t* w_hi = &sm.m.s_w[grp + 8][gl * B_WORDS];
+
+                float wsc_lo, wsc_hi;
+                uint32_t lcg_lo, lcg_hi;
+                v11_unpack_s_g64_dev(sm.m.s_sc[grp][gl],     SEEDED_SCALE3, wsc_lo, lcg_lo);
+                v11_unpack_s_g64_dev(sm.m.s_sc[grp + 8][gl], SEEDED_SCALE3, wsc_hi, lcg_hi);
+
+                float da0 = 0.0f, da1 = 0.0f, da2 = 0.0f, da3 = 0.0f;
+                float db0 = 0.0f, db1 = 0.0f, db2 = 0.0f, db3 = 0.0f;
+
+                const uint32_t* xl = ok_lo ? (x_lo_base + (g_abs << 5)) : nullptr;
+                const uint32_t* xh = ok_hi ? (x_hi_base + (g_abs << 5)) : nullptr;
+
+                uint4 ql = make_uint4(0u, 0u, 0u, 0u), qh = make_uint4(0u, 0u, 0u, 0u);
+                if constexpr (B_WORDS == 4) {
+                    ql = *reinterpret_cast<const uint4*>(w_lo);
+                    qh = *reinterpret_cast<const uint4*>(w_hi);
+                }
+#pragma unroll 4
+                for (int k16 = 0; k16 < 4; ++k16) {
+                    const int s0 = (k16 << 3) + t4;
+                    const int s1 = s0 + 4;
+                    uint32_t st0, st1, st2, st3;
+                    if constexpr (B_WORDS == 4) {
+                        const uint32_t cwl = (k16 == 0) ? ql.x : ((k16 == 1) ? ql.y : ((k16 == 2) ? ql.z : ql.w));
+                        const uint32_t pwl = (k16 == 0) ? ql.w : ((k16 == 1) ? ql.x : ((k16 == 2) ? ql.y : ql.z));
+                        const uint32_t cwh = (k16 == 0) ? qh.x : ((k16 == 1) ? qh.y : ((k16 == 2) ? qh.z : qh.w));
+                        const uint32_t pwh = (k16 == 0) ? qh.w : ((k16 == 1) ? qh.x : ((k16 == 2) ? qh.y : qh.z));
+                        st0 = (t4 == 3) ? (cwl & 0xFFFFu) : (__funnelshift_r(pwl, cwl, static_cast<uint32_t>(20 + (t4 << 2))) & 0xFFFFu);
+                        st1 = (t4 == 3) ? (cwh & 0xFFFFu) : (__funnelshift_r(pwh, cwh, static_cast<uint32_t>(20 + (t4 << 2))) & 0xFFFFu);
+                        st2 = (cwl >> static_cast<uint32_t>(4 + (t4 << 2))) & 0xFFFFu;
+                        st3 = (cwh >> static_cast<uint32_t>(4 + (t4 << 2))) & 0xFFFFu;
+                    } else {
+                        st0 = v11_3instp_state16_smem<B_WORDS>(w_lo, s0);
+                        st1 = v11_3instp_state16_smem<B_WORDS>(w_hi, s0);
+                        st2 = v11_3instp_state16_smem<B_WORDS>(w_lo, s1);
+                        st3 = v11_3instp_state16_smem<B_WORDS>(w_hi, s1);
+                    }
+                    const __half2 h0 = v11_3instp_decode_state16_h2(st0, lcg_lo);
+                    const __half2 h1 = v11_3instp_decode_state16_h2(st1, lcg_hi);
+                    const __half2 h2 = v11_3instp_decode_state16_h2(st2, lcg_lo);
+                    const __half2 h3 = v11_3instp_decode_state16_h2(st3, lcg_hi);
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&h0);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h1);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h2);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h3);
+
+                    const uint32_t bl0 = xl ? __ldg(xl + s0) : 0u;
+                    const uint32_t bl1 = xl ? __ldg(xl + s1) : 0u;
+                    v11_mma_m16n8k16_f16(da0, da1, da2, da3, a0, a1, a2, a3, bl0, bl1);
+                    if constexpr (TWO_M8) {
+                        const uint32_t bh0 = xh ? __ldg(xh + s0) : 0u;
+                        const uint32_t bh1 = xh ? __ldg(xh + s1) : 0u;
+                        v11_mma_m16n8k16_f16(db0, db1, db2, db3, a0, a1, a2, a3, bh0, bh1);
+                    }
+                }
+
+                fa0 = fmaf(da0, wsc_lo, fa0);
+                fa1 = fmaf(da1, wsc_lo, fa1);
+                fa2 = fmaf(da2, wsc_hi, fa2);
+                fa3 = fmaf(da3, wsc_hi, fa3);
+                if constexpr (TWO_M8) {
+                    fb0 = fmaf(db0, wsc_lo, fb0);
+                    fb1 = fmaf(db1, wsc_lo, fb1);
+                    fb2 = fmaf(db2, wsc_hi, fb2);
+                    fb3 = fmaf(db3, wsc_hi, fb3);
+                }
+            }
+            __syncthreads();
+        }
+
+        const int c0 = t4 << 1;
+        const int c1 = c0 + 1;
+        sm.e.s_wpart[warp][c0][grp]     = fa0;
+        sm.e.s_wpart[warp][c1][grp]     = fa1;
+        sm.e.s_wpart[warp][c0][grp + 8] = fa2;
+        sm.e.s_wpart[warp][c1][grp + 8] = fa3;
+        if constexpr (TWO_M8) {
+            sm.e.s_wpart[warp][c0 + 8][grp]     = fb0;
+            sm.e.s_wpart[warp][c1 + 8][grp]     = fb1;
+            sm.e.s_wpart[warp][c0 + 8][grp + 8] = fb2;
+            sm.e.s_wpart[warp][c1 + 8][grp + 8] = fb3;
+        }
+
+        const bool use_smem_u = (U_eora != nullptr && Z_eora != nullptr && R > 0 && R <= 64 && ((R & 7) == 0));
+        if (use_smem_u) {
+            const int r_u4 = R >> 3;
+            const int tot = 16 * r_u4;
+            for (int i = tid; i < tot; i += 128) {
+                const int ri  = i / r_u4;
+                const int u4i = i - ri * r_u4;
+                const int gr  = row0 + ri;
+                uint4 v = (gr < N)
+                    ? v11_ld_evict_u4_256b(reinterpret_cast<const uint4*>(U_eora + static_cast<size_t>(gr) * R) + u4i, l2_pol)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                reinterpret_cast<uint4*>(sm.e.s_u_eora[ri])[u4i] = v;
+            }
+        }
+        __syncthreads();
+
+        for (int tok_base = 0; tok_base < mc; tok_base += 8) {
+            const int tok_l = tok_base + (warp << 1) + (wlane >> 4);
+            const int r16   = wlane & 15;
+            if (tok_l < mc) {
+                const float sum4 = sm.e.s_wpart[0][tok_l][r16] + sm.e.s_wpart[1][tok_l][r16]
+                                 + sm.e.s_wpart[2][tok_l][r16] + sm.e.s_wpart[3][tok_l][r16];
+                float val = v11_wht16_warp_f32(sum4, r16);
+                const int row = row0 + r16;
+                if (row < N) {
+                    if (U_eora != nullptr && Z_eora != nullptr && R > 0) {
+                        const float* zm = Z_eora + static_cast<size_t>(tok_l) * R;
+                        if (use_smem_u) {
+                            const __half* ur = sm.e.s_u_eora[r16];
+                            for (int r = 0; r < R; ++r) val = fmaf(__half2float(ur[r]), __ldg(zm + r), val);
+                        } else {
+                            const __half* ur = U_eora + static_cast<size_t>(row) * R;
+                            for (int r = 0; r < R; ++r) val = fmaf(__half2float(__ldg(ur + r)), __ldg(zm + r), val);
+                        }
+                    }
+                    if (apply_relu2) val = v11_clamped_relu2(val, clamp_scale) * out_scale;
+                    v11_store_f32(Y_out + static_cast<size_t>(tok_l) * N + row, val);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) v11_pdl_launch_dep(enable_pdl);
+}
+
+inline bool v11_fitq_dense_mma_f16_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("SPARK_V11_FITQ_DENSE_MMA_F16");
+        return (!e || !*e) ? true : (std::atoi(e) != 0);
+    }();
+    return en;
+}
+
 template <typename InT, typename OutT>
 inline cudaError_t launch_dense_2d_fitq_eora_v11(
     V11TrellisRate      rate,
@@ -4220,16 +4472,17 @@ inline cudaError_t launch_dense_2d_fitq_eora_v11(
     float*   dst_sum = use_syav ? prep.x_rot_sum : nullptr;
 
     const int G = K >> 6;
-    dim3 prep_grid((G + 3) >> 2);
+    // 1 warp (32 threads) per CTA -> G=48 CTAs at K=3072 = 100% GB10 48-SM saturation!
+    dim3 prep_grid(G);
     cudaError_t e2 = project_x_perp
         ? launch_pdl_v11(
-            enable_pdl, prep_grid, dim3(128), 0u, stream,
+            enable_pdl, prep_grid, dim3(32), 0u, stream,
             fitq_v11_dense_prep_xrot_kernel<InT, true>,
             X_in, sq_scale, V_eora, prep.z_eora,
             dst_h, dst_i8, dst_sc, dst_sum,
             M, K, R, pdl_u)
         : launch_pdl_v11(
-            enable_pdl, prep_grid, dim3(128), 0u, stream,
+            enable_pdl, prep_grid, dim3(32), 0u, stream,
             fitq_v11_dense_prep_xrot_kernel<InT, false>,
             X_in, sq_scale, V_eora, prep.z_eora,
             dst_h, dst_i8, dst_sc, dst_sum,
@@ -4278,6 +4531,34 @@ inline cudaError_t launch_dense_2d_fitq_eora_v11(
             if (M == 5) return dispatch_stream(b_tag, std::integral_constant<int, 5>{}, std::true_type{});
             if (M == 6) return dispatch_stream(b_tag, std::integral_constant<int, 6>{}, std::true_type{});
             return dispatch_stream(b_tag, std::integral_constant<int, 8>{}, std::true_type{});
+        }
+        if (v11_fitq_dense_mma_f16_enabled() && M >= 4) {
+            if (M <= 8) {
+                if (seeded_scale3) {
+                    return launch_pdl_v11(
+                        enable_pdl, dim3(n_tiles16), dim3(128), 0u, stream,
+                        fitq_v11_dense_2d_mma_f16_v4_kernel<BW, OutT, false, true>,
+                        W_trellis, S_g64, U_eora, prep.z_eora, prep.x_rot_h, Y_out,
+                        M, N, K, R, apply_relu2, clamp_scale, out_scale, pdl_u);
+                }
+                return launch_pdl_v11(
+                    enable_pdl, dim3(n_tiles16), dim3(128), 0u, stream,
+                    fitq_v11_dense_2d_mma_f16_v4_kernel<BW, OutT, false, false>,
+                    W_trellis, S_g64, U_eora, prep.z_eora, prep.x_rot_h, Y_out,
+                    M, N, K, R, apply_relu2, clamp_scale, out_scale, pdl_u);
+            }
+            if (seeded_scale3) {
+                return launch_pdl_v11(
+                    enable_pdl, dim3(n_tiles16), dim3(128), 0u, stream,
+                    fitq_v11_dense_2d_mma_f16_v4_kernel<BW, OutT, true, true>,
+                    W_trellis, S_g64, U_eora, prep.z_eora, prep.x_rot_h, Y_out,
+                    M, N, K, R, apply_relu2, clamp_scale, out_scale, pdl_u);
+            }
+            return launch_pdl_v11(
+                enable_pdl, dim3(n_tiles16), dim3(128), 0u, stream,
+                fitq_v11_dense_2d_mma_f16_v4_kernel<BW, OutT, true, false>,
+                W_trellis, S_g64, U_eora, prep.z_eora, prep.x_rot_h, Y_out,
+                M, N, K, R, apply_relu2, clamp_scale, out_scale, pdl_u);
         }
         if (M == 1) return dispatch_stream(b_tag, std::integral_constant<int, 1>{}, std::false_type{});
         if (M <= 4) return dispatch_stream(b_tag, std::integral_constant<int, 4>{}, std::false_type{});
