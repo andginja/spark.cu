@@ -317,6 +317,14 @@ static bool is_ascii_token(const chonk::TekkenTokenizer& tok, int32_t id) {
 // V10.4: Prompt-level Band-0 eligibility check — detects both raw non-ASCII UTF-8 tokens
 // AND JSON-escaped non-Latin codepoints (\uXXXX with cp >= 0x0250 outside 0x2000..0x206F / 0x20AC)
 // even when split across BPE token boundaries (e.g. multilingual-evidence Korean JSON tool outputs!).
+// Length of the [THINK][/THINK] pair that closes thinking in a fresh prompt when
+// thinking is disabled, or 0 when the prompt does not end with it (#88).
+static int prefill_think_tail_len(const chonk::TekkenTokenizer& tok, const std::vector<int32_t>& ids) {
+    const auto& sp = tok.special();
+    const int n = static_cast<int>(ids.size());
+    return n >= 3 && ids[n - 2] == sp.think && ids[n - 1] == sp.think_end ? 2 : 0;
+}
+
 static bool prompt_allows_shortlist(const chonk::TekkenTokenizer& tok, const std::vector<int32_t>& ids) {
     int esc_state = 0; // 0=idle, 1=saw '\', 2..5=reading 4 hex digits after "\u"
     uint32_t hex_acc = 0u;
@@ -1292,6 +1300,13 @@ public:
             const bool final_now = (end_off >= T_full);
             const bool skip_tail_l43 = (sampling.max_tokens <= 1 || load_hint_ > max_mtp_batch_size());
 
+            // A request with thinking disabled ends with a prefilled [THINK][/THINK] pair
+            // (#88). The next turn renders the same history without that pair, so a
+            // snapshot taken after it never matches again. Save the snapshot before
+            // the pair, then prefill it.
+            const int think_tail = final_now && eng_.options().enable_prefix_cache && T_full >= 66
+                    ? prefill_think_tail_len(tok_, prompt_ids) : 0;
+            bool snapped_before_think_tail = false;
             if (cur_off >= T_full) {
                 // Exact warm prefix-cache hit (0 tokens to prefill!): compute logits from restored last_hidden!
                 eng_.compute_logits_from_slot_last_hidden(slot_id, T_full);
@@ -1315,6 +1330,31 @@ public:
                         slot_id, std::vector<int32_t>(prompt_ids.begin(), prompt_ids.begin() + cut),
                         eng_.slot_last_hidden(slot_id), /*mtp_valid=*/false, eng_.slot_last_taps(slot_id));
                     cur_off = cut; // Drafter seeding below uses only the last span's hidden rows.
+                }
+                if (final_now && think_tail > 0 && T_full - think_tail > cur_off) {
+                    const int main_len = T_full - think_tail - cur_off;
+                    prefill_to(T_full - think_tail);
+                    // The drafters read their context window from the hidden rows of the main
+                    // span; seed them here, while those rows still exist.
+                    const int main_rows = std::min(main_len, eng_.last_prefill_hidden_rows());
+                    if (use_peagle3 && main_rows > 0) {
+                        eng_.peagle3_sync_slot(slot_id, std::min(main_rows, 256), T_full - think_tail - std::min(main_rows, 256),
+                                               eng_.peagle3_is_ar() ? (prompt_ids.data() + T_full - think_tail - std::min(main_rows, 256)) : nullptr,
+                                               /*from_verify_pool=*/false);
+                    }
+                    if (use_mtp && main_rows > 1) {
+                        const int seed_rows = std::min(main_rows, 512);
+                        const int row_off = main_rows - seed_rows;
+                        eng_.forward_mtp_slot(
+                            slot_id, prompt_ids.data() + (T_full - think_tail - seed_rows) + 1,
+                            eng_.d_final_hidden() + static_cast<size_t>(row_off) * eng_.config().dim,
+                            seed_rows - 1, 0, false,
+                            eng_.has_eagle3_3tap() ? (eng_.d_eagle3_taps() + static_cast<size_t>(row_off) * 3 * eng_.config().dim) : nullptr);
+                    }
+                    snapped_before_think_tail = eng_.save_prefix_snapshot_from_slot(
+                        slot_id, std::vector<int32_t>(prompt_ids.begin(), prompt_ids.begin() + (T_full - think_tail)),
+                        eng_.slot_last_hidden(slot_id), /*mtp_valid=*/false, eng_.slot_last_taps(slot_id));
+                    cur_off = T_full - think_tail; // Drafter seeding below uses only the last span's hidden rows.
                 }
                 if (cur_off < end_off) prefill_to(end_off);
             }
@@ -1409,7 +1449,10 @@ public:
             }
 
             if (eng_.options().enable_prefix_cache && T_full >= 64) {
-                if (T_full - ss.chunk_initial_cached >= 32) {
+                if (snapped_before_think_tail) {
+                    // The snapshot the next turn can match was already saved before the think pair.
+                    ss.last_snapped_len = T_full;
+                } else if (T_full - ss.chunk_initial_cached >= 32) {
                     if (eng_.save_prefix_snapshot_from_slot(
                             slot_id, ss.cache_key(), eng_.slot_last_hidden(slot_id),
                             use_mtp && mtp_synced_exact, eng_.slot_last_taps(slot_id))) {
@@ -1798,6 +1841,27 @@ public:
                 res.ok = false; return res;
             }
 
+            // With thinking disabled the prompt ends with a prefilled [THINK][/THINK] pair, which
+            // the next turn does not repeat (#88). Snapshot before the pair, then prefill it.
+            const int think_tail = eng_.options().enable_prefix_cache && T_full >= 66
+                ? prefill_think_tail_len(tok_, eff_ids) : 0;
+            bool snapped_before_think_tail = false;
+            if (think_tail > 0 && T_full - think_tail > kv_start && T_full - think_tail >= 64) {
+                if (!prefill_and_snapshot(T_full - think_tail)) {
+                    res.ok = false; return res;
+                }
+                snapped_before_think_tail = true;
+                if (use_peagle3) {
+                    // The drafter's context window comes from the main span; its rows are gone after the tail.
+                    const int sync_n = std::min(std::min(256, kv_start), eng_.last_prefill_hidden_rows());
+                    if (sync_n > 0) {
+                        eng_.peagle3_sync_slot(slot_id, sync_n, kv_start - sync_n,
+                                               eng_.peagle3_is_ar() ? (eff_ids.data() + kv_start - sync_n) : nullptr,
+                                               /*from_verify_pool=*/false);
+                    }
+                }
+            }
+
             const int T_rem = T_full - kv_start;
             const bool skip_tail_l43 = (sampling.max_tokens <= 1 || load_hint_ > max_mtp_batch_size());
             const bool keep_full_hidden = (use_mtp && T_rem <= 2048);
@@ -1922,7 +1986,10 @@ public:
             // Always snapshot the full end-of-prompt state (Turn 1 AND Turn 2+ suffix prefills!) right before decode
             // so [THINK]-stripping multi-turn agent loops hit Turn N-1's full prompt snapshot on EVERY subsequent turn!
             if (eng_.options().enable_prefix_cache && T_full >= 64) {
-                if (T_full - initial_cached_prefix >= 32) {
+                if (snapped_before_think_tail) {
+                    // The snapshot the next turn can match was already saved before the think pair.
+                    ss.last_snapped_len = T_full;
+                } else if (T_full - initial_cached_prefix >= 32) {
                     if (eng_.save_prefix_snapshot_from_slot(
                             slot_id, ss.cache_key(), eng_.slot_last_hidden(slot_id),
                             use_mtp && mtp_synced_exact, eng_.slot_last_taps(slot_id))) {
