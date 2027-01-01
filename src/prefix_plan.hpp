@@ -15,6 +15,13 @@ static constexpr int kSnapMinPrompt = 256;     // shorter prompts are cheaper to
 static constexpr int kSnapMinGenerated = 64;   // shorter replies are cheaper to prefill than to track
 static constexpr int kSnapMaxBoundary = 3;     // evenly spaced snapshots inside one long prefill
 
+// Match the quarter-pool page limit in save_prefix_snapshot_into. Only the span
+// reaching that limit needs a cut, and only if the full prompt won't fit.
+inline int plan_budget_cut(int start, int end, int total, int pool_tokens) {
+    const int budget = (pool_tokens / kSnapAlign / 4) * kSnapAlign;
+    return start < budget && budget <= end && budget < total ? budget : 0;
+}
+
 // Page-aligned position where this prompt diverges from a cached one (shared system prompt/tools, edited
 // history), or 0 if a snapshot there would save too little over resuming at `start`.
 inline int plan_fork_cut(int start, int total, int shared_prefix) {

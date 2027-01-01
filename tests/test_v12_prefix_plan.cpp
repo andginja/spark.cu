@@ -171,6 +171,26 @@ int main() {
         }
     }
 
+    // 5. A scheduler span can cross the snapshot budget after a partial restore.
+    {
+        constexpr int pool = 2097152, budget = 524288;
+        CHECK(plan_budget_cut(0, 192, 256, 15 * 64) == 192); // round down in pages
+        CHECK(plan_budget_cut(0, 128, 256, 3 * 64) == 0);
+        for (int total : {budget - 1, budget, budget + 1, 650000}) {
+            for (int start : {0, 32704, 511354, budget, budget + 1}) {
+                int saves = 0;
+                for (int off = start; off < total; off += 32768) {
+                    const int end = std::min(off + 32768, total);
+                    if (const int cut = plan_budget_cut(off, end, total, pool)) {
+                        CHECK(cut == budget && off < cut && cut <= end);
+                        ++saves;
+                    }
+                }
+                CHECK(saves == (start < budget && budget < total));
+            }
+        }
+    }
+
     std::printf("[PASS] test_v12_prefix_plan: all alignment and in-flight snapshot invariants verified!\n");
     return 0;
 }
