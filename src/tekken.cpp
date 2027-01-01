@@ -2724,6 +2724,18 @@ FormattedChatPrompt TekkenTokenizer::format_chat_v15_multimodal(
     bool first_user_seen = false;
     const size_t num_msgs = messages.size();
 
+    // Which past assistant turns keep their reasoning: the most recent
+    // `reasoning_replay_turns` turns that carry reasoning (0 = all of them).
+    std::vector<bool> replay_reasoning(num_msgs, true);
+    if (opts.reasoning_replay_turns > 0) {
+        size_t kept = 0;
+        for (size_t k = num_msgs; k-- > 0;) {
+            const ChatMessage& m = messages[k];
+            if (m.role != "assistant" || m.reasoning_content.empty()) continue;
+            replay_reasoning[k] = ++kept <= opts.reasoning_replay_turns;
+        }
+    }
+
     for (size_t idx = 0; idx < num_msgs; ++idx) {
         const ChatMessage& msg = messages[idx];
         const bool is_last = (idx + 1 == num_msgs);
@@ -2750,7 +2762,7 @@ FormattedChatPrompt TekkenTokenizer::format_chat_v15_multimodal(
             emit_text_with_images(msg, idx);
             tokens.push_back(special_.inst_end);
         } else if (msg.role == "assistant") {
-            if (!msg.reasoning_content.empty()) {
+            if (!msg.reasoning_content.empty() && replay_reasoning[idx]) {
                 tokens.push_back(special_.think);
                 encode_into(msg.reasoning_content, tokens);
                 tokens.push_back(special_.think_end);

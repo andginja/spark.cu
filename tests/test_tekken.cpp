@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace chonk;
@@ -224,6 +225,34 @@ int main(int argc, char** argv) {
         auto cont_ids = tok.format_chat_v15(
             {{"user", "Hi", "", {}, ""}, {"assistant", "Partial", "", {}, ""}}, cont_opts);
         CHECK(tok.decode(cont_ids, false) == "<s>[INST]Hi[/INST]Partial");
+
+        // reasoning_replay_turns keeps only the most recent N reasoning blocks.
+        {
+            std::vector<ChatMessage> convo;
+            convo.push_back({"user", "q1", "", {}, ""});
+            convo.push_back({"assistant", "a1", "r1", {}, ""});
+            convo.push_back({"user", "q2", "", {}, ""});
+            convo.push_back({"assistant", "a2", "", {}, ""});  // no reasoning: never counts
+            convo.push_back({"user", "q3", "", {}, ""});
+            convo.push_back({"assistant", "a3", "r3", {}, ""});
+            convo.push_back({"user", "q4", "", {}, ""});
+            auto count = [&](size_t turns) {
+                ChatFormatOptions o;
+                o.reasoning_replay_turns = turns;
+                const std::string text = tok.decode(tok.format_chat_v15(convo, o), false);
+                const size_t n = text.find("[THINK]r1[/THINK]") != std::string::npos;
+                return std::make_pair(text.find("[THINK]r3[/THINK]") != std::string::npos, n);
+            };
+            CHECK(count(0).first && count(0).second);          // default: every turn
+            CHECK(count(3).first && count(3).second);
+            CHECK(count(2).first && count(2).second);          // the turn without reasoning does not count
+            CHECK(count(1).first && !count(1).second);         // only the latest turn
+            ChatFormatOptions one;
+            one.reasoning_replay_turns = 1;
+            const std::string only_last = tok.decode(tok.format_chat_v15(convo, one), false);
+            CHECK(only_last.find("a1</s>") != std::string::npos);  // the answers themselves stay
+            CHECK(only_last.find("a3</s>") != std::string::npos);
+        }
 
         std::printf("[PASS] Mistral v15 chat template (system/tools/model_settings low|high|max/think/tool_calls/tool_results)\n");
     }

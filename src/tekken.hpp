@@ -102,6 +102,11 @@ struct ChatFormatOptions {
     // If true (thinking explicitly disabled), append [THINK][/THINK] after [/INST] so
     // generation starts immediately with visible content on token 1 (0 wasted completion tokens).
     bool prefill_empty_think = false;
+    // Replay the reasoning of a past assistant turn only for the most recent N such
+    // turns (0 = every turn). Older reasoning is left out of the prompt; intended as a
+    // mitigation for the verbatim reasoning/tool-call loops reported in long agent
+    // sessions.
+    size_t reasoning_replay_turns = 0;
     // Optional: include [CALL_ID] token in tool calls/results (false = standard Tekken v15 wire format).
     bool include_call_id = false;
 };

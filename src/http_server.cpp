@@ -111,6 +111,16 @@ bool request_log_enabled() {
     return enabled;
 }
 
+// Number of past assistant turns whose reasoning is replayed into the prompt
+// (0 = every turn); SPARK_REASONING_REPLAY_TURNS.
+size_t configured_reasoning_replay_turns() {
+    static const size_t turns = [] {
+        const char* v = std::getenv("SPARK_REASONING_REPLAY_TURNS");
+        return (v && *v) ? static_cast<size_t>(std::strtoul(v, nullptr, 10)) : 0u;
+    }();
+    return turns;
+}
+
 // Function names from the serialized tools array (already filtered by a named tool_choice).
 ToolNameList collect_tool_names(const std::string& tools_json) {
     static const bool enabled = [] {
@@ -2288,6 +2298,7 @@ void HttpServer::handle_tokenize(int fd, const std::string& body) {
             return;
         }
         GenerationRequest req;
+        req.format_opts.reasoning_replay_turns = configured_reasoning_replay_turns();
         parse_reasoning_and_budget(root, /*is_anthropic=*/false, req);
         if (const auto* v = root.get("continue_final_message"); v && v->is_bool()) {
             req.format_opts.continue_final_message = v->b_val;
@@ -2444,6 +2455,7 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
     }
 
     GenerationRequest req;
+    req.format_opts.reasoning_replay_turns = configured_reasoning_replay_turns();
     const uint64_t seq = req_seq_.fetch_add(1);
     req.request_id = "cmpl-" + std::to_string(now_epoch_sec()) + "-" + std::to_string(seq);
     req.model = root.has("model") ? root.at("model").as_string_or(cfg_.model_id) : cfg_.model_id;
@@ -2888,6 +2900,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     }
 
     GenerationRequest req;
+    req.format_opts.reasoning_replay_turns = configured_reasoning_replay_turns();
     const uint64_t seq = req_seq_.fetch_add(1);
     req.request_id = "chatcmpl-" + std::to_string(now_epoch_sec()) + "-" + std::to_string(seq);
     req.model = root.has("model") ? root.at("model").as_string_or(cfg_.model_id) : cfg_.model_id;
@@ -3350,6 +3363,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     }
 
     GenerationRequest req;
+    req.format_opts.reasoning_replay_turns = configured_reasoning_replay_turns();
     const uint64_t seq = req_seq_.fetch_add(1);
     req.request_id = "msg_" + std::to_string(now_epoch_sec()) + "_" + std::to_string(seq);
     req.model = root.has("model") ? root.at("model").as_string_or(cfg_.model_id) : cfg_.model_id;
