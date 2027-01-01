@@ -618,10 +618,11 @@ struct EngineOptions {
             o.sam_tree_v12 = false;
             o.v13_mxfp4_split = false;
         } else if (name == "v12-turbo") {
-            // V12-Turbo NonMoE Hessian-FITQ + Native MXFP4 MoE Champion:
-            //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (1.15 GiB VRAM; MoE stays native MXFP4)
-            //   - Includes all V12-Crown prefill, PA-aware EVICT + Rate Bandit, and M<=32 decode wins!
+            // V12-Turbo NonMoE Hessian-FITQ (+ optional QTIP W1 V11-HMMA M<=16 stack) Champion:
+            //   - Pair with --fitq-eora v11_fitq_nonmoe_hessian_patch.bin (1.15 GiB) and optional --qtip-eora-w1 (10.31 GiB)
+            //   - Includes all V12-Crown prefill, PA-MoE-Spec (T>=8), ping-pong GDP swap, EVICT + Rate Bandit, and M<=32 decode wins!
             o = from_preset("v11-turbo");
+            o.gdp_pingpong_swap_v12 = true;
         } else {
             throw std::invalid_argument("unknown preset: " + name);
         }

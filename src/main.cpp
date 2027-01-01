@@ -4995,7 +4995,7 @@ int main(int argc, char** argv) {
                 // v12.1-crown enables PA-MoE-Spec for T>=8 (SPARK_V12_PA_MIN_T=8 default):
                 // T<=7 (EAGLE-3, lean B=4/6 Prose/Thinking-ON) stays 100% exact k=10 + unbroken 28L fused dedup PDL,
                 // while B=8/12/16 unlocks 148+ tok/s Decode GM and 196/200 (98.0%) GSM8K-200!
-                setenv("SPARK_V12_PA_MOE_SPEC", (preset_name == "v12-crown") ? "1" : "0", 0);
+                setenv("SPARK_V12_PA_MOE_SPEC", (preset_name == "v12-crown" || preset_name == "v12-turbo") ? "1" : "0", 0);
                 setenv("SPARK_V12_PA_MIN_T", "8", 0);
                 setenv("SPARK_V12_EVICT_DFLASH", (preset_name == "v12-crown" || preset_name == "v12-turbo") ? "1" : "0", 0);
             }

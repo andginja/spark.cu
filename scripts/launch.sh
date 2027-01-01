@@ -178,7 +178,11 @@ case "$MODE" in
     FLAGS=(--preset v12-lossless --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
   v12-turbo)
     require_fitq_eora
-    FLAGS=(--preset v12-turbo --fitq-eora "$FITQ_EORA_FILE" --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
+    QTIP_OPT_FLAGS=()
+    if [ -n "${QTIP_W1_FILE:-}" ] && [ -f "$QTIP_W1_FILE" ]; then
+      QTIP_OPT_FLAGS=(--qtip-eora-w1 "$QTIP_W1_FILE" --qtip-eora-c 0.45)
+    fi
+    FLAGS=(--preset v12-turbo --fitq-eora "$FITQ_EORA_FILE" "${QTIP_OPT_FLAGS[@]}" --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
   v11-crown)
     FLAGS=(--preset v11-crown --mtp 4 --batch-mtp "$V10_BMTP" "${E3_FLAGS[@]}" "${DF_FLAGS[@]}") ;;
   v11-lossless)
