@@ -1296,16 +1296,27 @@ public:
                 // Exact warm prefix-cache hit (0 tokens to prefill!): compute logits from restored last_hidden!
                 eng_.compute_logits_from_slot_last_hidden(slot_id, T_full);
             } else {
-                eng_.prefill_slot(
-                    slot_id,
-                    prompt_ids.data() + cur_off,
-                    end_off - cur_off,
-                    nullptr, nullptr, 0,
-                    /*compute_logits=*/final_now,
-                    /*kv_pos_start=*/cur_off,
-                    /*skip_tail_l43_hint=*/(!final_now) || skip_tail_l43,
-                    /*save_final_snap=*/false,
-                    /*need_full_hidden=*/false);
+                auto prefill_to = [&](int stop) {
+                    // Keep DFlash ingestion enabled across both parts of a final span.
+                    eng_.prefill_slot(
+                        slot_id, prompt_ids.data() + cur_off, stop - cur_off,
+                        nullptr, nullptr, 0, /*compute_logits=*/stop == T_full, /*kv_pos_start=*/cur_off,
+                        /*skip_tail_l43_hint=*/!final_now || skip_tail_l43,
+                        /*save_final_snap=*/false, /*need_full_hidden=*/false);
+                };
+                // Capture recurrent state at the budget, then finish the same scheduler span.
+                static_assert(chonk::kSnapAlign == chonk::NemoChonkEngine::kKvPageSize);
+                const auto& opts = eng_.options();
+                const int cut = opts.enable_prefix_cache && opts.prefix_cache_slots > 0
+                    ? chonk::plan_budget_cut(cur_off, end_off, T_full, eng_.kv_pool_total_tokens()) : 0;
+                if (cut) {
+                    prefill_to(cut);
+                    eng_.save_prefix_snapshot_from_slot(
+                        slot_id, std::vector<int32_t>(prompt_ids.begin(), prompt_ids.begin() + cut),
+                        eng_.slot_last_hidden(slot_id), /*mtp_valid=*/false, eng_.slot_last_taps(slot_id));
+                    cur_off = cut; // Drafter seeding below uses only the last span's hidden rows.
+                }
+                if (cur_off < end_off) prefill_to(end_off);
             }
 
             if (!final_now) {
