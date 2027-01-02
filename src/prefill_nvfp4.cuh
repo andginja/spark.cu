@@ -25,6 +25,7 @@
 #include "kernels_mxfp4_w25.cuh"
 #include "kernels_fp8.cuh"
 #include "kernels_int4.cuh"
+#include "tune_cache_lt.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -1935,6 +1936,7 @@ public:
         cold_w_ring_        = nullptr;
         cold_w_ring_bytes_  = 0;
         cold_w_ring_cursor_ = 0;
+        lt_save_tune_cache();
         if (d_y_tmp || d_w_ring_tmp) {
             cudaStreamSynchronize(stream);
             if (d_y_tmp)      cudaFree(d_y_tmp);
@@ -2916,6 +2918,13 @@ private:
         const uint8_t* W_e2m1, const uint8_t* X_e2m1, __nv_bfloat16* Y_bf16,
         cudaStream_t stream) {
 
+        const TuneKey tune_key{"nvfp4", M, N, K, ldc, 0, workspace_bytes_};
+        if (const int known = lt_remembered_candidate(tune_key, heurs, returned); known >= 0) {
+            plan.algo  = heurs[known].algo;
+            plan.tuned = true;
+            return;
+        }
+
         cudaEvent_t local_ev[4] = {nullptr, nullptr, nullptr, nullptr};
         cudaEvent_t* ev = autotune_ev_;
         bool use_local = (autotune_ev_[0] == nullptr || autotune_ev_[1] == nullptr ||
@@ -3122,6 +3131,7 @@ private:
 
         if (best_idx >= 0) {
             plan.algo = heurs[best_idx].algo;
+            lt_remember(tune_key, plan.algo);
             if (nvfp4_algo_log_enabled()) {
                 log_winning_algo(M, N, K, ldc, plan.algo, best_idx, returned, best_ratio, best_ms);
             }
