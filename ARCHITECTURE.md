@@ -121,6 +121,7 @@ spark.cu/
 │   ├── mtp_adaptive.hpp          # Adaptive draft depth, EVICT block selector, drafter bandit (host-only)
 │   ├── suffix_automaton.hpp, batched_suffix.hpp, draft_context.hpp, dflash_batch_state.hpp
 │   ├── think_guard.hpp, stop_sequences.hpp, content_hint.hpp
+│   ├── sleep_supervisor.hpp      # --sleep-idle-seconds: runs the engine as a child, stops it when idle (host-only)
 │   ├── scratch_policy.hpp, scratch_vram_budget.hpp, vmm_slab.hpp
 │   ├── cpu_affinity.hpp, env_utils.hpp, mxfp8_chunk.hpp, prefill_chunk.hpp, vision_positions_policy.hpp
 │   ├── v10_qtip_eora_format.hpp, v11_fitq_eora_format.hpp   # Binary formats for optional quant patches

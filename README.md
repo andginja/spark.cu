@@ -156,6 +156,7 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_API_KEY` | *(empty)* | Optional API key (`--api-key`) checked via `Authorization: Bearer` or `x-api-key` (`/health`, `/metrics`, `OPTIONS` exempt; kept in env, never on `argv`) |
 | `SPARK_METRICS_NAMESPACE` | `spark_cu` | Prometheus prefix for spark-specific metrics (matches the direct binary default) — see [Observability — `/metrics`](#observability--metrics) |
 | `SPARK_ENABLE_STREAM_TELEMETRY` | `0` | Set `1` to enable the loopback-only `GET /v1/streams` diagnostic endpoint (`--enable-stream-telemetry`) |
+| `SPARK_SLEEP_IDLE_SECONDS` | `0` | Unload the model after this many seconds without an inference request and load it again at the next one (`--sleep-idle-seconds`); `0` keeps it loaded. See [Sleep When Idle](#sleep-when-idle) |
 | `SPARK_SAM_MIN_MATCH` / `SPARK_SAM_MIN_DRAFT` | `8` / `6` | Minimum SAM match/draft lengths during EAGLE/MTP decode |
 | `SPARK_SAM_GLOBAL_MIN_MATCH` | `8` | Separate minimum match length for the global SAM |
 | `SPARK_HYBRID_START_DFLASH` | `0` | Set `1` to start hybrid DFlash2/EAGLE decode in DFlash mode instead of EAGLE-first |
@@ -217,6 +218,18 @@ A guard stop keeps `finish_reason: "stop"` for OpenAI compatibility and is repor
 All generation endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/completions` — both `stream: true` and `stream: false`, as well as `/v1/completions` prompt logprobs) continuously monitor client TCP socket liveness (`POLLRDHUP` / `POLLHUP` / `POLLERR` + non-blocking `MSG_PEEK` EOF detection) while queued, during chunked prefill, while buffering tool calls/UTF-8, and during decode:
 
 - If a client cancels, times out, or drops its TCP connection, `RequestHandle::cancel()` triggers within `<= 100 ms`, immediately aborting remaining prefill chunks or decode steps, freeing the GPU slot (`free_slot`), and returning `ContinuousBatchScheduler` directly to idle `condition_variable::wait()` with **0% GPU utilization** and idle power draw.
+
+---
+
+## Sleep When Idle
+
+A loaded model holds 55 to 90 GiB of the Spark's unified memory, also while nobody uses it. With `SPARK_SLEEP_IDLE_SECONDS=900` (or `--sleep-idle-seconds 900`) the model is unloaded after 15 minutes without an inference request, and the next request loads it again. That request waits for the load, so give clients a timeout above your cold start time.
+
+- The process on the public port runs the engine as a child process. To sleep it ends the child, so the driver returns all of its memory.
+- `GET /health`, `GET /v1/models` and `GET /metrics` neither wake the model nor keep it awake. Asleep, `/health` reports `"status":"asleep"`, and the other two return their last answer from before the sleep.
+- A running request is never cut off: the idle time starts when the last one has ended.
+- Sleeping drops the prefix cache and restarts the counters in `/metrics`, like any restart.
+- `--enable-stream-telemetry` cannot be combined with it, because `/v1/streams` trusts loopback clients and every forwarded client would look like one.
 
 ---
 
