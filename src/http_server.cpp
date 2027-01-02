@@ -141,6 +141,48 @@ ToolNameList collect_tool_names(const std::string& tools_json) {
     return names;
 }
 
+bool json_guard_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SPARK_JSON_GUARD");
+        return !(v && std::string(v) == "0");
+    }();
+    return enabled;
+}
+
+// Grammars for the declared tools' parameters and for `response_format`.
+std::shared_ptr<const JsonConstraints> collect_json_constraints(const GenerationRequest& req, const json::Value& root,
+                                                               const SpecialTokenIds& sp) {
+    if (!json_guard_enabled()) return nullptr;
+    auto c = std::make_shared<JsonConstraints>();
+    if (req.sampling.tool_names) {
+        const json::Value tools = json::parse(req.format_opts.tools_json);
+        for (const auto& tool : tools.a_val) {
+            const auto& fn = tool.at("function");
+            const auto* params = fn.get("parameters");
+            auto g = params && params->is_object() && !params->o_val.empty() ? JsonGrammar::compile(*params) : JsonGrammar::any_object();
+            // Arguments are an object even when the schema forgets to say so.
+            if (g->root() == 0) g = JsonGrammar::any_object();
+            c->tool_args.emplace(fn.at("name").s_val, std::move(g));
+        }
+        c->tools_allowed = true;
+    }
+    const auto* rf = root.get("response_format");
+    if (rf && rf->is_object() && !req.format_opts.continue_final_message) {
+        const auto* type = rf->get("type");
+        const std::string t = type ? type->as_string_or("") : "";
+        if (t == "json_object") {
+            c->response = JsonGrammar::any_object();
+        } else if (const auto* js = rf->get("json_schema"); js && js->is_object()) {
+            if (const auto* sch = js->get("schema"); sch && sch->is_object()) c->response = JsonGrammar::compile(*sch);
+        }
+        const int32_t last = req.prompt_ids.empty() ? -1 : req.prompt_ids.back();
+        c->starts_in_think = last == sp.think;
+        c->think_allowed = last != sp.think_end;
+    }
+    if (c->tool_args.empty() && !c->response) return nullptr;
+    return c;
+}
+
 // OpenAI `tool_choice: "required"` / Anthropic `"any"` or a named function
 // cannot be expressed by the Mistral v15 chat template alone; steer the final
 // turn without altering the cached system/tools prefix.
@@ -3037,6 +3079,9 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
                     ? canonicalize_json_keys(*sch)
                     : to_json_string(*sch);
             }
+        } else if (const auto* ty = rf->get("type"); ty && ty->as_string_or("") == "json_object" && json_guard_enabled()) {
+            // Tell the model too: a guard alone would force prose into a JSON shell.
+            req.format_opts.json_schema_json = "{\"type\": \"object\"}";
         }
     }
     req.sampling.ban_tool_calls =
@@ -3091,6 +3136,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     // Pre-tokenize prompt and validate context window BEFORE queuing generation!
     auto formatted = tokenizer_.format_chat_v15_multimodal(req.messages, req.format_opts);
     req.prompt_ids = std::move(formatted.tokens);
+    req.sampling.json_constraints = collect_json_constraints(req, root, tokenizer_.special());
     req.image_spans = std::move(formatted.image_spans);
     collect_prompt_images(req.messages, req.image_spans, req.images);
     if (const char* remote = remote_image_url_error(req.images)) {
@@ -3599,6 +3645,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
     // Pre-tokenize prompt and check Anthropic context overflow BEFORE queuing!
     auto formatted = tokenizer_.format_chat_v15_multimodal(req.messages, req.format_opts);
     req.prompt_ids = std::move(formatted.tokens);
+    req.sampling.json_constraints = collect_json_constraints(req, root, tokenizer_.special());
     req.image_spans = std::move(formatted.image_spans);
     collect_prompt_images(req.messages, req.image_spans, req.images);
     if (const char* remote = remote_image_url_error(req.images)) {

@@ -42,6 +42,7 @@ jobs:
           ./build/test_json_min
           ./build/test_think_guard
           ./build/test_tool_name_guard
+          ./build/test_json_guard
           ./build/test_stop_sequences
           ./build/test_v12_evict
           ./build/test_v12_prefix_plan

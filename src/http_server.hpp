@@ -2,6 +2,7 @@
 
 #include "tekken.hpp"
 #include "tool_name_guard.hpp"
+#include "json_guard.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -42,6 +43,8 @@ struct SamplingParams {
     bool ban_tool_calls = false;
     // Declared tool names; decode keeps the [TOOL_CALLS]..[ARGS] span on one of them (null = off).
     ToolNameList tool_names;
+    // JSON schemas for tool arguments and `response_format` (null = nothing to enforce).
+    std::shared_ptr<const JsonConstraints> json_constraints;
 };
 
 struct GenerationRequest {
