@@ -43,6 +43,7 @@ jobs:
           ./build/test_think_guard
           ./build/test_tool_name_guard
           ./build/test_stop_sequences
+          ./build/test_tune_cache
           ./build/test_v12_evict
           ./build/test_v12_prefix_plan
           ./build/test_v12_sam_tree
