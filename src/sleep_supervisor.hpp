@@ -32,6 +32,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -198,6 +199,7 @@ private:
     }
 
     void start_engine() {
+        // Another process can take the port before the engine binds it. That counts as a failed load; the next request retries.
         engine_port_ = free_loopback_port();
         std::vector<std::string> args = opts_.engine_args;
         for (const std::string& a : {std::string("--host"), std::string("127.0.0.1"), std::string("--port"),
@@ -255,11 +257,11 @@ private:
         for (;;) {
             const int fd = ::accept(listen_fd_, nullptr, nullptr);
             if (fd < 0) {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (closing_) return;
-                if (errno == EMFILE || errno == ENFILE) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (closing_) return;
                 }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10)); // no busy loop on a lasting error
                 continue;
             }
             tune(fd);
@@ -267,17 +269,24 @@ private:
                 std::lock_guard<std::mutex> lk(mu_);
                 ++connections_;
             }
-            std::thread([this, fd]() {
-                try {
-                    handle(fd);
-                } catch (...) {
-                    // A failed allocation in one connection must not end the supervisor.
-                }
+            const auto done = [this, fd]() {
                 ::close(fd);
                 std::lock_guard<std::mutex> lk(mu_);
                 --connections_;
                 cv_.notify_all();
-            }).detach();
+            };
+            try {
+                std::thread([this, fd, done]() {
+                    try {
+                        handle(fd);
+                    } catch (...) {
+                        // A failed allocation in one connection must not end the supervisor.
+                    }
+                    done();
+                }).detach();
+            } catch (const std::system_error&) {
+                done(); // no thread to be had: this client is dropped, the server stays
+            }
         }
     }
 
@@ -312,10 +321,8 @@ private:
         if (!sent) reply(fd, "502 Bad Gateway", error_json("the engine did not answer", "server_error"));
     }
 
-    static bool needs_engine(const Head& h) {
-        return h.method == "POST" && (h.path == "/v1/chat/completions" || h.path == "/v1/completions" ||
-                                      h.path == "/v1/messages" || h.path == "/tokenize" || h.path == "/v1/tokenize");
-    }
+    // Every POST, also one this file does not know: the engine must not be stopped in the middle of a new endpoint.
+    static bool needs_engine(const Head& h) { return h.method == "POST"; }
 
     // Waits until the engine is up and counts the request as use; false when a load failed or the server is closing.
     bool begin_use() {

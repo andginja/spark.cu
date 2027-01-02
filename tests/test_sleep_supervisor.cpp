@@ -159,11 +159,17 @@ int main(int argc, char** argv) {
         // A request longer than the idle time is not cut.
         CHECK(has(ask(port, chat, "slow"), "tick tick tick tick tick tick tick tick tick tick tick tick"));
 
+        // An endpoint the supervisor does not know counts as use too, and wakes the model.
+        CHECK(has(ask(port, "POST /v1/new", "slow"), "tick tick tick tick tick tick tick tick tick tick tick tick"));
+        CHECK(eventually([&]() { return s.state() == State::Asleep; }));
+        CHECK(has(ask(port, "POST /v1/new", "hi"), "bytes 2"));
+        CHECK(s.starts() == 3);
+
         // An engine that dies is started again by the next request.
         ask(port, chat, "crash");
         CHECK(eventually([&]() { return s.state() == State::Asleep; }));
         CHECK(has(ask(port, chat, "back"), "bytes 4"));
-        CHECK(s.starts() == 3);
+        CHECK(s.starts() == 4);
 
         // Stopping the server stops the engine, also with a silent client connected.
         const pid_t last = s.engine_pid();

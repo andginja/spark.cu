@@ -5278,7 +5278,15 @@ int main(int argc, char** argv) {
         else if (a == "--profile-prefill") profile_prefill_mode = true;
         else if (a == "--serve") serve_mode = true;
         else if (a == "--enable-stream-telemetry") enable_stream_telemetry = true;
-        else if (a == "--sleep-idle-seconds" && i + 1 < argc) sleep_idle_seconds = std::stoi(argv[++i]);
+        else if (a == "--sleep-idle-seconds" && i + 1 < argc) {
+            char* end = nullptr;
+            const long v = std::strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || v < 0) {
+                std::fprintf(stderr, "Error: --sleep-idle-seconds needs a whole number of seconds, got '%s'.\n", argv[i]);
+                return 1;
+            }
+            sleep_idle_seconds = static_cast<int>(std::min(v, 2000000L));
+        }
         else if (a == "--sleep-child") { // internal: this process is the engine behind --sleep-idle-seconds
 #ifdef __linux__
             ::prctl(PR_SET_PDEATHSIG, SIGTERM);
@@ -5342,6 +5350,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!serve_mode && sleep_idle_seconds > 0) {
+        std::fprintf(stderr, "Warning: --sleep-idle-seconds has no effect without --serve.\n");
+    }
     if (serve_mode && sleep_idle_seconds > 0) {
         if (enable_stream_telemetry) {
             std::fprintf(stderr, "Error: --enable-stream-telemetry cannot be combined with --sleep-idle-seconds.\n");
@@ -5350,7 +5361,7 @@ int main(int argc, char** argv) {
         chonk::SleepSupervisorOptions sopts;
         sopts.host = host;
         sopts.port = port;
-        sopts.idle_ms = std::min(sleep_idle_seconds, 2000000) * 1000;
+        sopts.idle_ms = sleep_idle_seconds * 1000;
         sopts.api_key = api_key;
         sopts.engine_args.emplace_back(argv[0]);
         for (int i = 1; i < argc; ++i) {
