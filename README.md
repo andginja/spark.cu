@@ -167,7 +167,7 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_V11_DFLASH_FUSED_NV4` / `SPARK_V11_DFLASH_GRAPH_INGEST` | `1` / `1` | Fused NV4 DFlash / graphed tap ingest (empty env values keep defaults) |
 | `SPARK_V11_DOSA_DPOS` / `SPARK_V11_DOSA_SUPERBOX` / `SPARK_V11_DOSA_MIN_SEQ` | `1` / `1` / `8192` | DoSA++ runtime gates (long-context threshold in tokens) |
 | `SPARK_PREFILL_PREALLOC_CAP` / `SPARK_SKIP_PREFILL_WARMUP` | *(auto)* / `0` | Prefill scratch preallocation cap / skip load-time prefill warmup |
-| `SPARK_TUNE_CACHE` | *(empty)* | File in which to remember the cuBLASLt algorithms the startup autotuner picked. Later starts with the same cuBLAS, driver and GPU reuse them instead of timing every candidate again; delete the file to tune afresh |
+| `SPARK_TUNE_CACHE` | *(empty)* | File in which to remember the cuBLASLt algorithms the startup autotuner picked. Later starts with the same cuBLAS, driver and GPU reuse them instead of timing every candidate again, and only where cuBLASLt still offers the same algorithm. Picks made while the machine was busy are kept too: delete the file to tune afresh |
 | `SPARK_V11_PF_*` | *(preset)* | v11 prefill A/B toggles (Split-2 GDP, DSA MQA MXFP8, W2 T128 TMA, exact tap skip, dual-stream, `WHT16_SHW2/GDPWO` ...; empty string means default) |
 
 ### Recommended `.env` Configurations (GB10 128 GB UMA Headroom)
