@@ -150,6 +150,7 @@ Copy `.env.example` to `.env` (gitignored) to customize paths or flags. Preceden
 | `SPARK_NO_THINK_GUARD` | `0` | Set `1` (`--no-think-guard`) to disable Think-Guard globally (see [Think-Guard & Idle-GPU Reliability](#think-guard--idle-gpu-reliability-v1103)) |
 | `SPARK_TOOL_NAME_GUARD` | `1` | Keep the `[TOOL_CALLS]`…`[ARGS]` span on a tool name declared in the request (#83); set `0` to disable. With the guard on, a name that still does not match a declared tool is repaired when it is a declared name under a `.` / `::` prefix (`function.get_weather`), and otherwise returned as text instead of an unknown tool call; such turns add `tool_calls_rejected=<n>` to the `SPARK_REQUEST_LOG=1` request line |
 | `SPARK_REASONING_REPLAY_TURNS` | `0` | Replay the reasoning of only the most recent N assistant turns that carry reasoning (0 = every turn). Older reasoning is left out of the prompt; a mitigation for the verbatim reasoning and tool-call loops reported in very long agent sessions (not yet verified against such a session) |
+| `SPARK_DISABLED_THINKING_BUDGET` | `0` | Give a request that turns thinking off this many reasoning tokens at `low` effort, returned in the reasoning field, instead of a pre-closed `[THINK]`. The model can otherwise reason inside the visible answer (#74) |
 | `SPARK_NO_GLOBAL_SAM` | `0` | Set `1` (`--no-global-sam`) for strict isolated benchmarks |
 | `SPARK_BITPLANE_INPLACE` | `0` | Set `1` for lower VRAM (`~55 GiB` instead of `~77 GiB`) |
 | `SPARK_NO_VISION` / `SPARK_EXTRA_FLAGS` | `0` / *(empty)* | Disable Pixtral Vision / pass extra CLI flags verbatim |
@@ -192,7 +193,7 @@ Think-Guard applies a soft-landing `[/THINK]` logit-bias schedule (`50% -> +2.0`
 
 | `reasoning_effort` | Default Thinking Budget | Notes |
 |---|---:|---|
-| `none` / `off` / `disabled` | `0` | Immediate `[THINK]` close (direct answer) |
+| `none` / `off` / `disabled` | `0` | Immediate `[THINK]` close (direct answer), prompt effort `low`. See `SPARK_DISABLED_THINKING_BUDGET` |
 | `minimal` | `768` | Fast lightweight reasoning |
 | `low` | `1,536` | Short reasoning |
 | `medium` | `3,072` | Balanced reasoning |

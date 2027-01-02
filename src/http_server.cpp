@@ -121,6 +121,12 @@ size_t configured_reasoning_replay_turns() {
     return turns;
 }
 
+// Reasoning tokens granted to a request that turns thinking off (0 = none); SPARK_DISABLED_THINKING_BUDGET.
+int32_t configured_disabled_thinking_budget() {
+    const char* v = std::getenv("SPARK_DISABLED_THINKING_BUDGET");
+    return (v && *v) ? static_cast<int32_t>(std::strtol(v, nullptr, 10)) : 0;
+}
+
 // Function names from the serialized tools array (already filtered by a named tool_choice).
 ToolNameList collect_tool_names(const std::string& tools_json) {
     static const bool enabled = [] {
@@ -1166,7 +1172,16 @@ void parse_reasoning_and_budget(const json::Value& root,
     }
 
     if (req.sampling.thinking_budget == 0) {
-        req.format_opts.reasoning_effort = "";
+        // The model knows only low, high and max, and takes a missing effort for its default, high. It then goes on
+        // reasoning after the closed [THINK][/THINK], as visible content (#74). "low" is the least it can be told.
+        req.format_opts.reasoning_effort = "low";
+        if (const int32_t budget = configured_disabled_thinking_budget(); budget > 0) {
+            // Even at "low" some answers still reason in the open. A short real [THINK] span keeps that in the reasoning field.
+            req.sampling.thinking_budget = budget;
+            req.sampling.reasoning_effort = "low";
+            req.format_opts.prefill_empty_think = false;
+            return;
+        }
         req.format_opts.prefill_empty_think = true;
         if (req.sampling.reasoning_effort.empty()) req.sampling.reasoning_effort = "none";
     }
