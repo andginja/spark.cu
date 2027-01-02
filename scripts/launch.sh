@@ -257,6 +257,9 @@ fi
 if [ "${SPARK_ENABLE_STREAM_TELEMETRY:-0}" = "1" ]; then
   EXTRA+=(--enable-stream-telemetry)
 fi
+if [ "${SPARK_SLEEP_IDLE_SECONDS:-0}" != "0" ]; then
+  EXTRA+=(--sleep-idle-seconds "$SPARK_SLEEP_IDLE_SECONDS")
+fi
 if [ -n "${SPARK_EXTRA_FLAGS:-}" ]; then
   read -r -a CUSTOM_FLAGS <<< "$SPARK_EXTRA_FLAGS"
   EXTRA+=("${CUSTOM_FLAGS[@]}")

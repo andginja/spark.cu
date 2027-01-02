@@ -3,6 +3,7 @@
 #include "json_min.hpp"
 #include "tekken.hpp"
 #include "http_server.hpp"
+#include "sleep_supervisor.hpp"
 #include "scheduler.hpp"
 #include "suffix_automaton.hpp"
 #include "batched_suffix.hpp"
@@ -28,6 +29,9 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -4791,6 +4795,7 @@ int main(int argc, char** argv) {
     float temperature = 0.0f;
     bool serve_mode = false;
     bool enable_stream_telemetry = false;
+    int sleep_idle_seconds = 0;
     bool profile_mode = false;
     bool profile_prefill_mode = false;
     bool use_draft_shortlist = true;
@@ -5273,6 +5278,20 @@ int main(int argc, char** argv) {
         else if (a == "--profile-prefill") profile_prefill_mode = true;
         else if (a == "--serve") serve_mode = true;
         else if (a == "--enable-stream-telemetry") enable_stream_telemetry = true;
+        else if (a == "--sleep-idle-seconds" && i + 1 < argc) {
+            char* end = nullptr;
+            const long v = std::strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || v < 0) {
+                std::fprintf(stderr, "Error: --sleep-idle-seconds needs a whole number of seconds, got '%s'.\n", argv[i]);
+                return 1;
+            }
+            sleep_idle_seconds = static_cast<int>(std::min(v, 2000000L));
+        }
+        else if (a == "--sleep-child") { // internal: this process is the engine behind --sleep-idle-seconds
+#ifdef __linux__
+            ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+        }
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if (a == "--api-key" && i + 1 < argc) api_key = argv[++i];
@@ -5297,6 +5316,7 @@ int main(int argc, char** argv) {
                 "       [--metrics-namespace <name> (default spark_cu)]\n"
                 "       [--metrics-model-label (add model_name to the bare vllm:* metrics)]\n"
                 "       [--enable-stream-telemetry (loopback-only GET /v1/streams; default off)]\n"
+                "       [--sleep-idle-seconds N (unload the model after N idle seconds, load it at the next request; default 0 = off)]\n"
                 "       [--sparse-w2|--no-sparse-w2] [--relu2-tau <f>] [--gdp-v8|--no-gdp-v8] [--pdl|--no-pdl]\n"
                 "       [--prefill-v8|--no-prefill-v8] [--dsa-v8|--no-dsa-v8] [--vmm-kv|--no-vmm-kv]\n"
                 "       [--keep-gdp-wo-fp8|--no-keep-gdp-wo-fp8] [--keep-last-dense-fp8|--no-keep-last-dense-fp8]\n"
@@ -5328,6 +5348,31 @@ int main(int argc, char** argv) {
     if (model_dir.empty()) {
         std::fprintf(stderr, "Error: --model <dir> is required.\n");
         return 1;
+    }
+
+    if (!serve_mode && sleep_idle_seconds > 0) {
+        std::fprintf(stderr, "Warning: --sleep-idle-seconds has no effect without --serve.\n");
+    }
+    if (serve_mode && sleep_idle_seconds > 0) {
+        if (enable_stream_telemetry) {
+            std::fprintf(stderr, "Error: --enable-stream-telemetry cannot be combined with --sleep-idle-seconds.\n");
+            return 1;
+        }
+        chonk::SleepSupervisorOptions sopts;
+        sopts.host = host;
+        sopts.port = port;
+        sopts.idle_ms = sleep_idle_seconds * 1000;
+        sopts.api_key = api_key;
+        sopts.engine_args.emplace_back(argv[0]);
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view a = argv[i];
+            if (a == "--sleep-idle-seconds" || a == "--host" || a == "--port") { ++i; continue; }
+            sopts.engine_args.emplace_back(argv[i]);
+        }
+        std::signal(SIGINT, signal_handler);
+        std::signal(SIGTERM, signal_handler);
+        std::signal(SIGPIPE, SIG_IGN);
+        return chonk::SleepSupervisor(std::move(sopts)).run(g_stop_requested);
     }
 
     try {
