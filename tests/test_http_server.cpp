@@ -3007,6 +3007,62 @@ int main(int argc, char** argv) {
         std::printf("[PASS] Streaming /v1/chat/completions SSE frame JSON integrity (%d frames)\n", parsed_frames);
     }
 
+    // Anthropic usage: input_tokens leaves out cached tokens; OpenAI's prompt_tokens keeps them.
+    {
+        std::atomic<int32_t> cached{0};
+        std::atomic<int32_t> prompt{0};
+        auto cached_gen = [&](const GenerationRequest& req,
+                              const TokenEmitFn& emit_token,
+                              GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.cached_prefix_tokens = cached.load() < 0 ? st.prompt_tokens : cached.load();
+            prompt.store(st.prompt_tokens);
+            std::vector<int32_t> ids;
+            tok.encode_into("Hi", ids);
+            ids.push_back(tok.special().eos);
+            for (int32_t id : ids) {
+                ++st.completion_tokens;
+                if (!emit_token(id)) break;
+            }
+            st.finish_reason = "stop";
+        };
+        HttpServer srv_usage(cfg, tok, cached_gen);
+        const int usage_port = srv_usage.start(&err);
+        CHECK(usage_port > 0);
+        auto post = [&](const std::string& path, const std::string& extra) {
+            const std::string body = "{\"model\":\"m\",\"max_tokens\":16," + extra +
+                "\"messages\":[{\"role\":\"user\",\"content\":\"Hello there\"}]}";
+            return raw_http_call(usage_port, "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n" + body);
+        };
+        // Nothing cached, part of the prompt, all of it (-1), and more than the prompt.
+        for (const int32_t reused : {0, 2, -1, 1000000}) {
+            cached.store(reused);
+            auto j = json::parse(http_body(post("/v1/messages", "")));
+            const int64_t total = prompt.load();
+            CHECK(total > 2);
+            const int64_t hit = reused < 0 ? total : std::min<int64_t>(reused, total);
+            CHECK(j.at("usage").at("input_tokens").as_int() == total - hit);
+            CHECK(j.at("usage").at("cache_read_input_tokens").as_int() == hit);
+            CHECK(j.at("usage").at("output_tokens").as_int() > 0);
+
+            const std::string sse = post("/v1/messages", "\"stream\":true,");
+            const size_t ev = sse.find("event: message_delta\n");
+            CHECK(ev != std::string::npos);
+            const size_t data = sse.find("data: ", ev) + 6;
+            j = json::parse(sse.substr(data, sse.find('\n', data) - data));
+            CHECK(j.at("usage").at("input_tokens").as_int() == total - hit);
+            CHECK(j.at("usage").at("cache_read_input_tokens").as_int() == hit);
+            CHECK(j.at("usage").at("output_tokens").as_int() > 0);
+
+            j = json::parse(http_body(post("/v1/chat/completions", "")));
+            CHECK(j.at("usage").at("prompt_tokens").as_int() == prompt.load());
+        }
+        srv_usage.stop();
+        std::printf("[PASS] Anthropic usage leaves cached tokens out of input_tokens\n");
+    }
+
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");
     return 0;
 }

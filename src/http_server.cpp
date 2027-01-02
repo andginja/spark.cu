@@ -1189,6 +1189,16 @@ std::string ensure_json_object(std::string_view raw) {
     return "{}";
 }
 
+// Anthropic `usage`: unlike OpenAI's `prompt_tokens`, `input_tokens` leaves out the
+// tokens read from the cache. Clients add the two to get the whole prompt.
+std::string anthropic_usage_json(const GenerationStats& stats) {
+    const int32_t prompt = std::max(0, stats.prompt_tokens);
+    const int32_t cached = std::clamp(stats.cached_prefix_tokens, 0, prompt);
+    return "{\"input_tokens\":" + std::to_string(prompt - cached) +
+           ",\"cache_read_input_tokens\":" + std::to_string(cached) +
+           ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}";
+}
+
 } // namespace
 
 // Runtime opt-in controls for `--canonical-tools` & prefix-match header probing
@@ -3723,9 +3733,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         }
         resp += "],\"stop_reason\":" + json_quote(stop_reason) +
                 ",\"stop_sequence\":" + (seq_stopped ? json_quote(matched_stop) : std::string("null")) +
-                ",\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
-                ",\"cache_read_input_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) +
-                ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
+                ",\"usage\":" + anthropic_usage_json(stats) + "}";
         const int32_t cached_toks = std::max(0, stats.cached_prefix_tokens);
         const std::string cache_hdrs = format_spark_cache_headers(
             std::max(probed_prefix, cached_toks), cached_toks, cc_block_count);
@@ -3899,9 +3907,7 @@ void HttpServer::handle_anthropic_messages(int fd, const std::string& body) {
         std::string md =
             "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":" + json_quote(stop_reason) +
             ",\"stop_sequence\":" + (seq_stopped ? json_quote(matched_stop) : std::string("null")) +
-            "},\"usage\":{\"input_tokens\":" + std::to_string(stats.prompt_tokens) +
-            ",\"cache_read_input_tokens\":" + std::to_string(std::max(0, stats.cached_prefix_tokens)) +
-            ",\"output_tokens\":" + std::to_string(stats.completion_tokens) + "}}";
+            "},\"usage\":" + anthropic_usage_json(stats) + "}";
         client_ok = send_anthropic_sse(fd, "message_delta", md);
         if (client_ok) client_ok = send_anthropic_sse(fd, "message_stop", "{\"type\":\"message_stop\"}");
     }
